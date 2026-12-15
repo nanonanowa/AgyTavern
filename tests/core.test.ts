@@ -1,0 +1,197 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { TavernStore } from '../src/shared/storage.js';
+import { cleanStPresetText, parseStPresetFile } from '../src/shared/st-importer.js';
+import {
+  buildPreInvocationTail,
+  buildSessionStartBundle,
+  SIX_DIM_ARCHIVE_TEMPLATE,
+} from '../src/shared/prompt-engine.js';
+import { runSessionStart } from '../src/hooks/session-start.js';
+import { runPreInvocation } from '../src/hooks/pre-invocation.js';
+
+describe('AgyTavern Core & Hooks', () => {
+  it('cleans ST comments, catgodml macros, and legacy adversarial markers', () => {
+    const raw = `{{// 注释内容}}\n{{trim}}<|sep|><|merge|><<<|catgodml|menu:测试>>>\n[Reset Role]\n保持活人感与真实情绪`;
+    const cleaned = cleanStPresetText(raw);
+    expect(cleaned).toBe('保持活人感与真实情绪');
+  });
+
+  it('parses a SillyTavern OpenAI preset JSON into toggleable system modules', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-preset-'));
+    try {
+      const fp = path.join(tmpRoot, 'sample-preset.json');
+      fs.writeFileSync(
+        fp,
+        JSON.stringify({
+          prompts: [
+            {
+              identifier: 'style_vivid',
+              name: '活人感与真实情绪',
+              role: 'system',
+              content: '{{// comment}}<<<|catgodml|menu:demo>>>保持人物真实呼吸感与自然对话节奏。',
+            },
+            {
+              identifier: 'format_tag',
+              name: '📏<game>标签（别关）',
+              role: 'system',
+              content: '按结构化叙事正文输出。',
+            },
+            {
+              identifier: 'disabled_mod',
+              name: '未启用模块',
+              role: 'system',
+              content: '不应当出现在启用列表。',
+            },
+          ],
+          prompt_order: [
+            {
+              character_id: 100001,
+              order: [
+                { identifier: 'style_vivid', enabled: true },
+                { identifier: 'format_tag', enabled: true },
+                { identifier: 'disabled_mod', enabled: false },
+              ],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const preset = parseStPresetFile(fp);
+      expect(preset.modules.length).toBe(2);
+      expect(preset.modules.every((m) => m.placement === 'system')).toBe(true);
+      expect(preset.modules.some((m) => m.name.includes('活人感'))).toBe(true);
+      expect(preset.modules.every((m) => !m.content.includes('<<<|catgodml|'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps SessionStart static and gates PreInvocation strictly on invocationNum === 0', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-test-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'test_char',
+        name: '林晚',
+        description: '冷静克制的图书管理员。',
+        personality: '外冷内热',
+        scenario: '雨夜旧书馆',
+        firstMessage: '雨滴敲打着窗棂。',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: [
+          {
+            uid: '1',
+            comment: '常驻书馆设定',
+            content: '旧书馆地下室藏着禁忌手稿。',
+            keys: [],
+            secondaryKeys: [],
+            constant: true,
+            enabled: true,
+            selective: false,
+            order: 10,
+            position: 'before_char',
+            depth: 4,
+            useRegex: false,
+          },
+          {
+            uid: '2',
+            comment: '银怀表',
+            content: '银怀表指针会逆向走动。',
+            keys: ['怀表'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 20,
+            position: 'in_chat',
+            depth: 1,
+            useRegex: false,
+          },
+        ],
+        importedAt: new Date().toISOString(),
+      });
+
+      const camp = store.createCampaign({ name: '雨夜书馆', cardId: card.id, userName: '陈墨' });
+
+      // 1. SessionStart injects static card + constant lore
+      const startOut = runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
+      expect(startOut.injectSteps?.length).toBeGreaterThan(0);
+      const startJoined = startOut.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(startJoined).toContain('旧书馆地下室藏着禁忌手稿');
+      expect(startJoined).not.toContain('银怀表指针会逆向走动');
+
+      // 2. PreInvocation invocationNum=0 triggers dynamic lore ONCE
+      const pre0 = runPreInvocation(
+        { conversationId: 'conv-1', invocationNum: 0, lastUserInput: '我掏出了那块银怀表。' },
+        tmpRoot,
+      );
+      expect(pre0.injectSteps?.[0].systemMessage.systemMessage).toContain('银怀表指针会逆向走动');
+
+      // 3. Follow-up invocationNum=1 MUST return empty object (debounced)
+      const pre1 = runPreInvocation(
+        { conversationId: 'conv-1', invocationNum: 1, lastUserInput: '我掏出了那块银怀表。' },
+        tmpRoot,
+      );
+      expect(pre1.injectSteps).toBeUndefined();
+
+      // 4. Subsequent turn does not re-inject already-injected lore entry
+      const preNext = runPreInvocation(
+        { conversationId: 'conv-1', invocationNum: 0, lastUserInput: '再次看了一眼怀表。' },
+        tmpRoot,
+      );
+      expect(preNext.injectSteps?.[0].systemMessage.systemMessage).not.toContain('银怀表指针会逆向走动');
+
+      // 5. Commit turns & advance Arc with 6-dim archive + handoff tail
+      store.appendTurn(camp.id, {
+        mode: 'theater',
+        userMessage: '推开门',
+        game: '门轴发出低沉的吱呀声。',
+        options: ['😏 凑近看看', '🥺 轻声打招呼', '😂 开个玩笑'],
+        comment: '氛围不错喵',
+      });
+      store.saveArchiveDraft(camp.id, SIX_DIM_ARCHIVE_TEMPLATE);
+      const committed = store.commitArchiveAndAdvanceArc(camp.id, SIX_DIM_ARCHIVE_TEMPLATE, {
+        advanceArc: true,
+        keepTailTurns: 15,
+      });
+      expect(committed.meta.arcNumber).toBe(2);
+      expect(committed.tailCount).toBe(1);
+
+      // 6. Next Arc SessionStart automatically carries archive + tail turns
+      const nextStart = buildSessionStartBundle({
+        campaign: committed.meta,
+        card,
+        preset: null,
+        worldbooks: [],
+        archiveMarkdown: store.getArchive(camp.id),
+        handoffTail: store.getHandoffTail(camp.id),
+      });
+      const nextText = nextStart.chunks.join('\n');
+      expect(nextText).toContain('6 维活态导演档案');
+      expect(nextText).toContain('门轴发出低沉的吱呀声');
+
+      // 7. Tail builder sanity check
+      const tail = buildPreInvocationTail({
+        campaign: committed.meta,
+        card,
+        preset: null,
+        worldbooks: [],
+        lastUserInput: '/rp-compact',
+        recentTurns: [],
+        alreadyInjectedKeys: new Set(),
+        estimatedArcTokens: 120000,
+      });
+      expect(tail.text).toContain('/rp-compact');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

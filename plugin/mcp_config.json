@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agy-tavern": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/server/index.js"]
+    }
+  }
+}

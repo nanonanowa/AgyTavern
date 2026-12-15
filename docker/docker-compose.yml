@@ -1,0 +1,32 @@
+services:
+  agy-rp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      extra_hosts:
+        - "host.docker.internal:host-gateway"
+      args:
+        HTTP_PROXY: ${RP_PROXY_URL:-}
+        HTTPS_PROXY: ${RP_PROXY_URL:-}
+        NO_PROXY: 127.0.0.1,localhost,::1,host.docker.internal
+    container_name: agy-tavern-rp
+    hostname: agy-rp
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      RP_PROXY_URL: ${RP_PROXY_URL:-}
+    ports:
+      # Bind ONLY to loopback by default (add extra binds in gitignored docker-compose.override.yml)
+      - "127.0.0.1:2222:22"
+    volumes:
+      # Persistent RP home (stores isolated ~/.gemini login, RP conversations, and ~/.antigravity-hub-server)
+      - ./rp-home:/home/rp
+      # Persistent SSH host keys so client known_hosts never breaks across rebuilds
+      - ./ssh-host-keys:/etc/ssh/host_keys
+      # Reuse host SSH authorized_keys read-only
+      - ${HOST_SSH_AUTHORIZED_KEYS:-~/.ssh/authorized_keys}:/etc/rp-ssh/authorized_keys:ro
+      # AgyTavern project workspace (rw, UID 1000 matches host user)
+      - ..:/workspace/AgyTavern
+      # SillyTavern user data mounted READ-ONLY for safe card/worldbook/preset importing
+      - ${ST_DATA_DIR:-../../SillyTavern/data/default-user}:/mnt/st-data:ro

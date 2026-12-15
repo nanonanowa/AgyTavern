@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.plugin-dist/
+.agents/plugins/agy-tavern/
+data/
+docker/rp-home/
+docker/ssh-host-keys/
+docker/.env
+docker/docker-compose.override.yml
+*.log
+.DS_Store

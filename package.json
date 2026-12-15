@@ -1,0 +1,31 @@
+{
+  "name": "agy-tavern",
+  "version": "0.1.0",
+  "description": "Native Antigravity RP Studio & Reader Plugin (Custom Agent + MCP App + 6-Dim Arc Compaction + ST Importer)",
+  "type": "module",
+  "scripts": {
+    "build:server": "tsc -p tsconfig.json",
+    "build:ui": "vite build",
+    "build": "npm run build:server && npm run build:ui && node scripts/install-plugin.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "import:preset": "node scripts/import-preset.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0",
+    "vitest": "^3.1.1"
+  }
+}
