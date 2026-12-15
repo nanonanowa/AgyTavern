@@ -3,11 +3,13 @@ import {
   buildPreInvocationTail,
   estimateArcContextTokens,
 } from '../shared/prompt-engine.js';
+import { readTranscriptTelemetry } from '../shared/telemetry.js';
 
 interface PreInvocationPayload {
   conversationId?: string;
   invocationNum?: number;
   lastUserInput?: string;
+  transcriptPath?: string;
 }
 
 async function readStdin(): Promise<string> {
@@ -69,7 +71,14 @@ export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: 
     (card?.scenario.length || 0) +
     archive.length +
     4000;
-  const estimatedTokens = estimateArcContextTokens(staticChars, arcTurns, handoffTail);
+  const liveTelemetry = readTranscriptTelemetry(
+    payload.transcriptPath || convState.transcriptPath,
+    payload.conversationId,
+  );
+  const estimatedTokens =
+    liveTelemetry && liveTelemetry.realContextTokens > 0
+      ? liveTelemetry.realContextTokens
+      : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
 
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
   const tail = buildPreInvocationTail({
@@ -85,6 +94,9 @@ export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: 
 
   convState.turnCounter += 1;
   convState.lastInjectedAt = new Date().toISOString();
+  if (payload.transcriptPath) {
+    convState.transcriptPath = payload.transcriptPath;
+  }
   for (const k of tail.newlyTriggeredKeys) {
     convState.injectedLoreUids[k] = convState.turnCounter;
   }

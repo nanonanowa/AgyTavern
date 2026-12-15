@@ -22,6 +22,7 @@ import {
   estimateArcContextTokens,
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../shared/prompt-engine.js';
+import { readTranscriptTelemetry, type LiveTranscriptTelemetry } from '../shared/telemetry.js';
 import type { RpMode, StoryTurn } from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -101,9 +102,31 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  const estimatedArcTokens = activeCampaign
+  let liveTelemetry: LiveTranscriptTelemetry | null = null;
+  if (activeCampaign) {
+    const hookState = store.getHookState();
+    const matchingConvs = Object.entries(hookState.conversations || {})
+      .filter(
+        ([, c]) =>
+          c.campaignId === activeCampaign.id && c.arcNumber === activeCampaign.arcNumber,
+      )
+      .sort((a, b) => (b[1].lastInjectedAt || '').localeCompare(a[1].lastInjectedAt || ''));
+    for (const [convId, convMeta] of matchingConvs) {
+      const tel = readTranscriptTelemetry(convMeta.transcriptPath, convId);
+      if (tel) {
+        liveTelemetry = tel;
+        break;
+      }
+    }
+  }
+
+  const fallbackEstimatedTokens = activeCampaign
     ? estimateArcContextTokens(staticChars, currentArcTurns, handoffTail)
     : 0;
+  const estimatedArcTokens =
+    liveTelemetry && liveTelemetry.realContextTokens > 0
+      ? liveTelemetry.realContextTokens
+      : fallbackEstimatedTokens;
 
   return {
     config,
@@ -134,6 +157,7 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     archiveDraft,
     handoffTail,
     estimatedArcTokens,
+    liveTelemetry,
     sixDimTemplate: SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
   };

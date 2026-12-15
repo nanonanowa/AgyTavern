@@ -133,6 +133,7 @@ export interface HookRuntimeState {
       injectedLoreUids: Record<string, number>;
       turnCounter: number;
       lastInjectedAt: string;
+      transcriptPath?: string;
     }
   >;
 }

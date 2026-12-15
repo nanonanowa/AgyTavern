@@ -10,6 +10,7 @@ import {
   collectAllLoreEntries,
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../src/shared/prompt-engine.js';
+import { readTranscriptTelemetry } from '../src/shared/telemetry.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 
@@ -245,6 +246,24 @@ describe('AgyTavern Core & Hooks', () => {
         ],
       );
       expect(deduped.length).toBe(1);
+
+      // 9. Reads exact real tokens & prefix-cache hit rate from Antigravity transcript.jsonl (incl. OOC turns)
+      const transcriptFp = path.join(tmpRoot, 'transcript.jsonl');
+      fs.writeFileSync(
+        transcriptFp,
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: 'OOC discuss 1' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-low', input_tokens: 11000, cache_read_tokens: 0, output_tokens: 1000 }),
+          JSON.stringify({ type: 'USER_INPUT', content: 'Theater turn 1' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-low', input_tokens: 2000, cache_read_tokens: 12000, output_tokens: 1500 }),
+        ].join('\n'),
+        'utf8',
+      );
+      const tel = readTranscriptTelemetry(transcriptFp);
+      expect(tel).not.toBeNull();
+      expect(tel!.totalUserTurns).toBe(2);
+      expect(tel!.realContextTokens).toBe(15500);
+      expect(tel!.cacheHitRatePct).toBe(86);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

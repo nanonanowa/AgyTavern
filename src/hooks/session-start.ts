@@ -4,6 +4,7 @@ import { buildSessionStartBundle } from '../shared/prompt-engine.js';
 interface SessionStartPayload {
   conversationId?: string;
   workspacePaths?: string[];
+  transcriptPath?: string;
   cwd?: string;
 }
 
@@ -57,6 +58,7 @@ export function runSessionStart(payload: SessionStartPayload, workspaceRoot?: st
       injectedLoreUids,
       turnCounter: 0,
       lastInjectedAt: new Date().toISOString(),
+      ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
     };
     store.saveHookState(state);
   }

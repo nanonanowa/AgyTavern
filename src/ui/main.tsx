@@ -140,6 +140,16 @@ interface StudioState {
   archiveDraft: string;
   handoffTail: Array<{ floor: number; arc: number; userMessage: string; game: string }>;
   estimatedArcTokens: number;
+  liveTelemetry?: {
+    realContextTokens: number;
+    promptTokens: number;
+    lastInputTokens: number;
+    lastCacheReadTokens: number;
+    lastOutputTokens: number;
+    cacheHitRatePct: number | null;
+    totalUserTurns: number;
+    model: string;
+  } | null;
   sixDimTemplate: string;
   stCatalog: {
     stRoot: string | null;
@@ -195,6 +205,8 @@ function AgyTavernApp() {
       cards: next.cards?.length || 0,
       wbs: next.worldbooks?.length || 0,
       presets: next.presets?.length || 0,
+      realTok: next.liveTelemetry?.realContextTokens || 0,
+      userTurns: next.liveTelemetry?.totalUserTurns || 0,
     });
     if (isPoll && sig === syncSigRef.current) return;
     const prevDraftLen = prevDraftLenRef.current;
@@ -391,7 +403,9 @@ function AgyTavernApp() {
   };
 
   const camp = state?.activeCampaign || null;
-  const estK = Math.round((state?.estimatedArcTokens || 0) / 1000);
+  const rawTokens = state?.estimatedArcTokens || 0;
+  const estK = rawTokens >= 100000 ? String(Math.round(rawTokens / 1000)) : (rawTokens / 1000).toFixed(1);
+  const liveTel = state?.liveTelemetry || null;
   const warnK = camp?.warnTokenK || 110;
   const meterPct = Math.min(100, Math.round(((state?.estimatedArcTokens || 0) / Math.max(1, warnK * 1000)) * 100));
   const meterClass = meterPct >= 100 ? 'danger' : meterPct >= 75 ? 'warn' : '';
@@ -521,7 +535,14 @@ function AgyTavernApp() {
                 <div className="ctx-bar">
                   <div className="ctx-meter">
                     <span>
-                      当前上下文：<strong>~{estK}k</strong> / {warnK}k tok（{state?.currentArcTurns.length || 0} 轮）
+                      {liveTel ? '实时上下文（含 OOC）：' : '估算上下文：'}
+                      <strong>{liveTel ? `${estK}k` : `~${estK}k`}</strong> / {warnK}k tok（
+                      {liveTel
+                        ? `共 ${liveTel.totalUserTurns} 轮 · 剧场 ${state?.currentArcTurns.length || 0} 楼${
+                            liveTel.cacheHitRatePct !== null ? ` · 缓存 ${liveTel.cacheHitRatePct}%` : ''
+                          }`
+                        : `${state?.currentArcTurns.length || 0} 轮`}
+                      ）
                     </span>
                     <div className="ctx-bar-track">
                       <div className={`ctx-bar-fill ${meterClass}`} style={{ width: `${meterPct}%` }} />
