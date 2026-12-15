@@ -163,7 +163,12 @@ interface StudioState {
 
 function AgyTavernApp() {
   const appRef = useRef<App | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+  const floorElsRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const railDotElsRef = useRef<Record<string, HTMLButtonElement | null>>({});
   const readerEndRef = useRef<HTMLDivElement | null>(null);
+  const prevTurnCountRef = useRef(0);
+  const flashTimerRef = useRef<number | undefined>(undefined);
   const [connected, setConnected] = useState(false);
   const [loadPhase, setLoadPhase] = useState<'connecting' | 'syncing' | 'ready' | 'error'>('connecting');
   const [canSendMessage, setCanSendMessage] = useState(false);
@@ -178,6 +183,15 @@ function AgyTavernApp() {
   const [keepTailDraft, setKeepTailDraft] = useState(15);
   const [warnKDraft, setWarnKDraft] = useState(110);
   const [unfoldedFloors, setUnfoldedFloors] = useState<Record<number, boolean>>({});
+  const [activeNavKey, setActiveNavKey] = useState<string>('');
+  const [flashNavKey, setFlashNavKey] = useState<string>('');
+  const [hoveredDot, setHoveredDot] = useState<{
+    key: string;
+    label: string;
+    badge?: string;
+    preview: string;
+    y: number;
+  } | null>(null);
   const [logSearch, setLogSearch] = useState('');
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [inspector, setInspector] = useState<InspectorState | null>(null);
@@ -317,9 +331,11 @@ function AgyTavernApp() {
   }, [connected, applyIncomingState]);
 
   useEffect(() => {
-    if (tab === 'reader' && state?.currentArcTurns?.length) {
+    const count = state?.currentArcTurns?.length || 0;
+    if (tab === 'reader' && count > prevTurnCountRef.current && count > 0) {
       readerEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
+    prevTurnCountRef.current = count;
   }, [tab, state?.currentArcTurns?.length]);
 
   const openInspector = useCallback(async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
@@ -419,6 +435,116 @@ function AgyTavernApp() {
         : state.activeCard.firstMessage
       : '';
 
+  const navItems: Array<{
+    key: string;
+    label: string;
+    badge?: string;
+    preview: string;
+    kind: 'opening' | 'theater' | 'ooc';
+    starred?: boolean;
+    folded?: boolean;
+  }> = [];
+  if (camp && greetingText) {
+    navItems.push({
+      key: 'opening',
+      label: '#0 开场白',
+      badge: state?.activeCard?.name,
+      preview: greetingText.replace(/\s+/g, ' ').slice(0, 64),
+      kind: 'opening',
+    });
+  }
+  if (camp && state?.currentArcTurns) {
+    for (const t of state.currentArcTurns) {
+      const badgeParts = [t.starred ? '★' : '', t.status?.location, t.status?.mood].filter(Boolean);
+      const rawPreview = t.status?.summary || t.userMessage || t.game || '';
+      navItems.push({
+        key: `floor-${t.floor}`,
+        label: `#${t.floor}`,
+        badge: badgeParts.join(' · ') || (t.mode === 'chat' ? 'OOC' : undefined),
+        preview: rawPreview.replace(/\s+/g, ' ').slice(0, 64),
+        kind: t.mode === 'chat' ? 'ooc' : 'theater',
+        starred: t.starred,
+        folded: Boolean(t.folded && !unfoldedFloors[t.floor]),
+      });
+    }
+  }
+  const showFloorRail = Boolean(state && tab === 'reader' && camp && navItems.length >= 2);
+  const currentActiveKey =
+    (activeNavKey && navItems.some((n) => n.key === activeNavKey) ? activeNavKey : '') ||
+    (navItems.length > 0 ? navItems[navItems.length - 1].key : '');
+  const activeNavIdx = navItems.findIndex((n) => n.key === currentActiveKey);
+
+  const jumpToNavKey = useCallback((key: string) => {
+    const el = floorElsRef.current[key];
+    if (!el) return;
+    setActiveNavKey(key);
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setFlashNavKey(key);
+    if (flashTimerRef.current !== undefined) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setFlashNavKey(''), 900);
+  }, []);
+
+  useEffect(() => {
+    if (!showFloorRail) return;
+    const scroller = mainScrollRef.current;
+    if (!scroller) return;
+    let raf = 0;
+    const updateActive = () => {
+      raf = 0;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const anchorY = scrollerRect.top + Math.min(140, scrollerRect.height * 0.28);
+      let bestKey = navItems[0]?.key || '';
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const item of navItems) {
+        const el = floorElsRef.current[item.key];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        // Prefer the section spanning anchorY; otherwise nearest top
+        if (rect.top <= anchorY && rect.bottom >= anchorY) {
+          bestKey = item.key;
+          bestDist = 0;
+          break;
+        }
+        const dist = Math.abs(rect.top - anchorY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestKey = item.key;
+        }
+      }
+      if (bestKey) setActiveNavKey(bestKey);
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(updateActive);
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    updateActive();
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [showFloorRail, state?.currentArcTurns?.length, greetingText]);
+
+  useEffect(() => {
+    if (!showFloorRail || !currentActiveKey) return;
+    railDotElsRef.current[currentActiveKey]?.scrollIntoView({ block: 'nearest' });
+  }, [showFloorRail, currentActiveKey]);
+
+  useEffect(() => {
+    if (!showFloorRail) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      const delta = e.key === 'ArrowUp' ? -1 : 1;
+      const nextIdx = Math.max(0, Math.min(navItems.length - 1, activeNavIdx + delta));
+      const target = navItems[nextIdx];
+      if (target) jumpToNavKey(target.key);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showFloorRail, activeNavIdx, navItems, jumpToNavKey]);
+
   return (
     <div className="app-shell">
       <div className="topbar">
@@ -487,7 +613,8 @@ function AgyTavernApp() {
         </div>
       )}
 
-      <div className="main-scroll">
+      <div className="main-wrap">
+        <div className="main-scroll" ref={mainScrollRef}>
         {!state ? (
           <div className="boot-screen">
             <div className="boot-orb">✦</div>
@@ -522,7 +649,7 @@ function AgyTavernApp() {
         ) : null}
 
         {state && tab === 'reader' && (
-          <div className="reader-column">
+          <div className={`reader-column ${showFloorRail ? 'with-rail' : ''}`}>
             {!camp ? (
               <div className="empty-state">
                 <p>还没有激活的剧目。</p>
@@ -586,7 +713,12 @@ function AgyTavernApp() {
                 </div>
 
                 {greetingText && (
-                  <div className="floor-card opening">
+                  <div
+                    ref={(el) => {
+                      floorElsRef.current['opening'] = el;
+                    }}
+                    className={`floor-card opening ${flashNavKey === 'opening' ? 'flash-target' : ''}`}
+                  >
                     <div className="floor-header">
                       <div className="floor-meta">
                         <span className="tag gold">#0 开场白</span>
@@ -649,7 +781,13 @@ function AgyTavernApp() {
                   const isLast = idx === (state.currentArcTurns.length - 1);
                   const isFolded = Boolean(turn.folded && !unfoldedFloors[turn.floor]);
                   return (
-                    <div key={turn.id} className="floor-card">
+                    <div
+                      key={turn.id}
+                      ref={(el) => {
+                        floorElsRef.current[`floor-${turn.floor}`] = el;
+                      }}
+                      className={`floor-card ${flashNavKey === `floor-${turn.floor}` ? 'flash-target' : ''}`}
+                    >
                       <div className="floor-header">
                         <div className="floor-meta">
                           <span className="tag gold">#{turn.floor}</span>
@@ -1539,6 +1677,91 @@ function AgyTavernApp() {
                 <div className="empty-state">尚未执行过压缩归档，暂无已归档的历史楼层。</div>
               )}
             </div>
+          </div>
+        )}
+        </div>
+
+        {showFloorRail && (
+          <nav className="floor-rail" aria-label="楼层快速导航">
+            <button
+              className="rail-step-btn"
+              disabled={activeNavIdx <= 0}
+              title="上一楼（Alt+↑）"
+              onClick={() => {
+                const prev = navItems[Math.max(0, activeNavIdx - 1)];
+                if (prev) jumpToNavKey(prev.key);
+              }}
+            >
+              ↑
+            </button>
+            <div className="floor-rail-list" onMouseLeave={() => setHoveredDot(null)}>
+              {navItems.map((item) => {
+                const isActive = item.key === currentActiveKey;
+                const dotClasses = [
+                  'rail-dot',
+                  item.kind === 'opening' ? 'opening' : '',
+                  item.kind === 'ooc' ? 'ooc' : '',
+                  item.starred ? 'starred' : '',
+                  item.folded ? 'folded' : '',
+                  isActive ? 'active' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                return (
+                  <button
+                    key={item.key}
+                    ref={(el) => {
+                      railDotElsRef.current[item.key] = el;
+                    }}
+                    className="rail-dot-btn"
+                    aria-label={`跳转到 ${item.label}`}
+                    onClick={() => jumpToNavKey(item.key)}
+                    onMouseEnter={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setHoveredDot({
+                        key: item.key,
+                        label: item.label,
+                        badge: item.badge,
+                        preview: item.preview,
+                        y: rect.top + rect.height / 2,
+                      });
+                    }}
+                  >
+                    <span className={dotClasses} />
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              className="rail-step-btn"
+              disabled={activeNavIdx < 0 || activeNavIdx >= navItems.length - 1}
+              title="下一楼（Alt+↓）"
+              onClick={() => {
+                const next = navItems[Math.min(navItems.length - 1, activeNavIdx + 1)];
+                if (next) jumpToNavKey(next.key);
+              }}
+            >
+              ↓
+            </button>
+          </nav>
+        )}
+
+        {showFloorRail && hoveredDot && (
+          <div
+            className="rail-tooltip"
+            style={{
+              top: `${Math.max(88, Math.min(window.innerHeight - 54, hoveredDot.y))}px`,
+            }}
+          >
+            <div className="rail-tooltip-head">
+              <span>{hoveredDot.label}</span>
+              {hoveredDot.badge && (
+                <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                  {hoveredDot.badge}
+                </span>
+              )}
+            </div>
+            {hoveredDot.preview && <div className="rail-tooltip-body">{hoveredDot.preview}</div>}
           </div>
         )}
       </div>
