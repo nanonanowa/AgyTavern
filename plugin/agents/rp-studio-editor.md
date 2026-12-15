@@ -4,11 +4,12 @@ description: "AgyTavern 制卡/改卡/世界书维护与 Taste 提炼专用 Agen
 mainAgent: true
 subagent: true
 commandExecutionPolicy: sandbox
+inheritMcp: true
+inheritCustomizations: true
 tools:
   - read_file
   - edit_file
   - write_file
-  - call_mcp_tool
 ---
 
 # AgyTavern 制卡与档案维护助手 (`rp-studio-editor`)

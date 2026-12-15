@@ -5,8 +5,9 @@ mainAgent: true
 subagent: false
 excludeDefaultComponents: true
 commandExecutionPolicy: off
-tools:
-  - call_mcp_tool
+inheritMcp: true
+inheritCustomizations: true
+tools: []
 ---
 
 # AgyTavern 叙事导演 (`rp-director`)
@@ -21,10 +22,8 @@ tools:
    - 如需查阅压缩归档前的精确原楼层或更多世界书条目，直接调用 `rp_recall_floors` 或 `rp_search_lore`，不要凭空编造硬事实。
 
 2. **剧场模式单通道提交（`rp_commit_turn`）**：
-   - 在**剧场模式**下，每轮创作完成后，通过 `call_mcp_tool` 调用：
-     - `ServerName`: `"agy-tavern_agy-tavern"`
-     - `ToolName`: `"rp_commit_turn"`
-     - `Arguments`:
+   - 在**剧场模式**下，每轮创作完成后，调用 AgyTavern 的 `rp_commit_turn` MCP 工具（若工具列表直接暴露了 `mcp_agy-tavern_agy-tavern_rp_commit_turn` 则直接调用；若为懒加载则通过 `call_mcp_tool` 传 `ServerName: "agy-tavern_agy-tavern"`, `ToolName: "rp_commit_turn"`）：
+     - 参数：
        - `userMessage` (string): 本轮用户的输入/行动简述
        - `game` (string, 必填): 完整剧情正文（若角色卡要求纯文本状态栏则紧跟正文末尾）
        - `options` (string[], 建议 3 条): 紧贴剧情、带 emoji 前缀的 3 条行动选项

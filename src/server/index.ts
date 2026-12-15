@@ -209,6 +209,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
       _meta: {
+        'antigravity/alwaysLoad': true,
         ui: {
           resourceUri: APP_URI,
         },
@@ -244,6 +245,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           summary: { type: 'string', description: '1-line summary of what happened this floor.' },
         },
       },
+      _meta: { 'antigravity/alwaysLoad': true },
     },
     {
       name: 'rp_recall_floors',
@@ -259,6 +261,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           limit: { type: 'number', description: 'Max floors to return (default 6, max 15).' },
         },
       },
+      _meta: { 'antigravity/alwaysLoad': true },
     },
     {
       name: 'rp_search_lore',
@@ -271,6 +274,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           limit: { type: 'number', description: 'Max entries to return (default 8).' },
         },
       },
+      _meta: { 'antigravity/alwaysLoad': true },
     },
     {
       name: 'rp_save_archive_draft',
@@ -283,6 +287,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           draftMarkdown: { type: 'string', description: 'Full updated 6-dimensional archive Markdown.' },
         },
       },
+      _meta: { 'antigravity/alwaysLoad': true },
     },
     // ---- App-only tools (invisible to the model) ----
     {
