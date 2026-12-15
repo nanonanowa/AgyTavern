@@ -151,6 +151,49 @@ export class TavernStore {
     return normalized;
   }
 
+  deletePreset(id: string): boolean {
+    const safeId = sanitizeId(id, 'preset');
+    const fp = this.assertInDataDir(path.join(this.dataDir, 'presets', `${safeId}.json`));
+    const existing = this.getPreset(safeId);
+    let removed = false;
+    if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+      removed = true;
+    }
+    if (existing?.processorFile) {
+      const procPath = this.resolvePresetProcessorPath(existing.processorFile);
+      if (procPath && fs.existsSync(procPath)) {
+        try {
+          fs.unlinkSync(procPath);
+        } catch {
+          // ignore companion unlink failure
+        }
+      }
+    }
+    const remaining = this.listPresets();
+    const fallbackId = remaining[0]?.id || '';
+    const cfg = this.getConfig();
+    if (cfg.activePresetId === safeId) {
+      this.saveConfig({ activePresetId: fallbackId });
+    }
+    for (const camp of this.listCampaigns()) {
+      if (camp.presetId === safeId) {
+        this.saveCampaign({ ...camp, presetId: fallbackId });
+      }
+    }
+    return removed;
+  }
+
+  resolvePresetProcessorPath(processorFile?: string): string | null {
+    if (!processorFile || !processorFile.trim()) return null;
+    const baseName = path.basename(processorFile.trim());
+    if (!/\.(mjs|js)$/i.test(baseName)) return null;
+    const presetsDir = path.resolve(this.dataDir, 'presets');
+    const candidate = path.resolve(presetsDir, baseName);
+    if (!candidate.startsWith(presetsDir + path.sep)) return null;
+    return candidate;
+  }
+
   // ---- Character Cards ----
   listCards(): CharacterCardData[] {
     const dir = path.join(this.dataDir, 'cards');
@@ -292,6 +335,21 @@ export class TavernStore {
     return meta;
   }
 
+  deleteCampaign(campaignId: string): boolean {
+    const dir = this.campaignDir(campaignId);
+    let removed = false;
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed = true;
+    }
+    const cfg = this.getConfig();
+    if (cfg.activeCampaignId === sanitizeId(campaignId, 'camp')) {
+      const remaining = this.listCampaigns();
+      this.saveConfig({ activeCampaignId: remaining[0]?.id || '' });
+    }
+    return removed;
+  }
+
   // ---- Turns (JSONL per Arc) ----
   private arcFilePath(campaignId: string, arc: number): string {
     return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'turns', `arc-${arc}.jsonl`));
@@ -408,6 +466,42 @@ export class TavernStore {
       path.join(this.campaignDir(campaignId), 'handoff-tail.json'),
       [],
     );
+  }
+
+  getCampaignVars(campaignId: string): Record<string, unknown> {
+    if (!campaignId) return {};
+    return this.readJsonSafe<Record<string, unknown>>(
+      path.join(this.campaignDir(campaignId), 'vars.json'),
+      {},
+    );
+  }
+
+  saveCampaignVars(
+    campaignId: string,
+    vars: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const clean = vars && typeof vars === 'object' && !Array.isArray(vars) ? vars : {};
+    this.writeJsonAtomic(path.join(this.campaignDir(campaignId), 'vars.json'), clean);
+    return clean;
+  }
+
+  mergeCampaignVars(
+    campaignId: string,
+    patch: Record<string, unknown>,
+  ): Record<string, unknown> {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return this.getCampaignVars(campaignId);
+    }
+    const current = this.getCampaignVars(campaignId);
+    const next: Record<string, unknown> = { ...current };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) {
+        delete next[k];
+      } else {
+        next[k] = v;
+      }
+    }
+    return this.saveCampaignVars(campaignId, next);
   }
 
   /**

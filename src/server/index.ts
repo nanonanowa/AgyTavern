@@ -23,7 +23,8 @@ import {
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../shared/prompt-engine.js';
 import { readTranscriptTelemetry, type LiveTranscriptTelemetry } from '../shared/telemetry.js';
-import type { RpMode, StoryTurn } from '../shared/types.js';
+import { runPostCommitProcessor } from '../shared/processor.js';
+import type { RpMode, StoryPanel, StoryTurn } from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
@@ -158,7 +159,8 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     handoffTail,
     estimatedArcTokens,
     liveTelemetry,
-    sixDimTemplate: SIX_DIM_ARCHIVE_TEMPLATE,
+    campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id) : {},
+    sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
   };
 }
@@ -248,25 +250,46 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_commit_turn',
       description:
-        'Commit the completed RP story turn (prose, 3 action options, director comment, optional status snapshot) to the active campaign and update the AgyTavern side panel reader.',
+        'Commit a completed RP story turn to the active campaign and update the AgyTavern side panel reader. Only `game` is required; all other fields (`options`, `comment`, `tags`, `panels`, status fields) are optional and controlled by the active preset contract.',
       inputSchema: {
         type: 'object',
         required: ['game'],
         properties: {
           userMessage: { type: 'string', description: 'The user prompt/action for this turn.' },
-          game: { type: 'string', description: 'Main narrative prose (and any card status block).' },
+          game: { type: 'string', description: 'Main narrative prose (required).' },
           options: {
             type: 'array',
             items: { type: 'string' },
-            description: '3 emoji-prefixed action options for the player.',
+            description: 'Optional player action options (omit or leave empty if the active preset does not use options).',
           },
-          comment: { type: 'string', description: 'Short director/cat whisper comment (empty in chat mode).' },
+          comment: { type: 'string', description: 'Optional director/OOC remark (omit or leave empty if unused).' },
+          commentLabel: { type: 'string', description: 'Optional custom heading for the comment box.' },
           mode: { type: 'string', enum: ['theater', 'chat'], description: 'Turn mode (defaults to campaign mode).' },
+          tags: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional open key-value header badges (e.g. location, mood, affection, time).',
+          },
+          panels: {
+            type: 'array',
+            description: 'Optional structured/collapsible blocks rendered below prose (status panel, summary card, inner thoughts, background NPC updates, etc.).',
+            items: {
+              type: 'object',
+              required: ['title', 'content'],
+              properties: {
+                key: { type: 'string' },
+                title: { type: 'string' },
+                content: { type: 'string' },
+                collapsible: { type: 'boolean' },
+                defaultCollapsed: { type: 'boolean' },
+              },
+            },
+          },
           location: { type: 'string' },
           timeOfDay: { type: 'string' },
           mood: { type: 'string' },
           outfit: { type: 'string' },
-          summary: { type: 'string', description: '1-line summary of what happened this floor.' },
+          summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -332,10 +355,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               'update',
               'switch',
               'create',
+              'new_run',
+              'delete_campaign',
+              'switch_preset',
+              'delete_preset',
               'toggle_module',
               'toggle_lore_entry',
               'toggle_worldbook',
               'delete_worldbook',
+              'update_vars',
               'update_ui_config',
             ],
           },
@@ -345,6 +373,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           presetId: { type: 'string' },
           worldbookId: { type: 'string' },
           attached: { type: 'boolean' },
+          vars: { type: 'object', additionalProperties: true },
           activeWorldbookIds: { type: 'array', items: { type: 'string' } },
           mode: { type: 'string', enum: ['theater', 'chat'] },
           userName: { type: 'string' },
@@ -448,8 +477,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_commit_turn': {
         const camp = getActiveCampaignOrThrow();
-        const game = String(args.game || '').trim();
-        if (!game) throw new Error('`game` 正文不能为空');
+        const rawGame = String(args.game || '').trim();
+        if (!rawGame) throw new Error('`game` 正文不能为空');
         const options = Array.isArray(args.options)
           ? args.options.map(String).map((s) => s.trim()).filter(Boolean)
           : [];
@@ -465,17 +494,73 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 summary: args.summary ? String(args.summary) : undefined,
               }
             : undefined;
+        const tags: Record<string, string> = {};
+        if (args.tags && typeof args.tags === 'object' && !Array.isArray(args.tags)) {
+          for (const [k, v] of Object.entries(args.tags as Record<string, unknown>)) {
+            const val = String(v ?? '').trim();
+            if (k.trim() && val) tags[k.trim()] = val;
+          }
+        }
+        const panels: StoryPanel[] = Array.isArray(args.panels)
+          ? (args.panels as Array<Record<string, unknown>>)
+              .map((p) => ({
+                ...(typeof p.key === 'string' && p.key.trim() ? { key: p.key.trim() } : {}),
+                title: String(p.title || '').trim(),
+                content: String(p.content || '').trim(),
+                collapsible: p.collapsible !== false,
+                defaultCollapsed: Boolean(p.defaultCollapsed),
+              }))
+              .filter((p) => p.title && p.content)
+          : [];
 
-        const turn = store.appendTurn(camp.id, {
-          mode,
-          userMessage: String(args.userMessage || '').trim(),
-          game,
-          options,
-          comment,
-          status,
+        const cfg = store.getConfig();
+        const card = camp.cardId ? store.getCard(camp.cardId) : null;
+        const preset =
+          (camp.presetId ? store.getPreset(camp.presetId) : null) ||
+          (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
+
+        const processed = await runPostCommitProcessor({
+          store,
+          campaign: camp,
+          card,
+          preset,
+          draft: {
+            mode,
+            userMessage: String(args.userMessage || '').trim(),
+            game: rawGame,
+            options,
+            comment,
+            commentLabel:
+              (typeof args.commentLabel === 'string' && args.commentLabel.trim()) ||
+              preset?.commentLabel ||
+              undefined,
+            tags,
+            panels,
+            status,
+          },
         });
 
-        const badge = [status?.location, status?.mood].filter(Boolean).join(' · ');
+        const turn = store.appendTurn(camp.id, {
+          mode: processed.draft.mode,
+          userMessage: processed.draft.userMessage,
+          game: processed.draft.game,
+          options: processed.draft.options,
+          comment: processed.draft.comment,
+          ...(processed.draft.commentLabel ? { commentLabel: processed.draft.commentLabel } : {}),
+          ...(processed.draft.status ? { status: processed.draft.status } : {}),
+          ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
+          ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
+        });
+
+        const badge = [
+          turn.status?.location,
+          turn.status?.mood,
+          ...Object.entries(turn.tags || {})
+            .slice(0, 2)
+            .map(([k, v]) => `${k}:${v}`),
+        ]
+          .filter(Boolean)
+          .join(' · ');
         const state = buildStatePayload();
         return {
           content: [
@@ -612,6 +697,60 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? args.activeWorldbookIds.map(String)
               : [],
           });
+        } else if (action === 'new_run') {
+          const prev = getActiveCampaignOrThrow();
+          const card = store.getCard(prev.cardId);
+          const baseName = card?.name || prev.name.replace(/\s+#\d+$/, '');
+          const sameCardCount = store.listCampaigns().filter((c) => c.cardId === prev.cardId).length;
+          const created = store.createCampaign({
+            name: `${baseName} #${sameCardCount + 1}`,
+            cardId: prev.cardId,
+            presetId: prev.presetId,
+            userName: prev.userName,
+            userPersona: prev.userPersona,
+            activeWorldbookIds: [...prev.activeWorldbookIds],
+          });
+          store.saveCampaign({
+            ...created,
+            greetingIndex: prev.greetingIndex,
+            keepTailTurns: prev.keepTailTurns,
+            warnTokenK: prev.warnTokenK,
+            authorsNote: prev.authorsNote,
+          });
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `created:${created.id}` }],
+            structuredContent: {
+              ...state,
+              focusTab: 'reader',
+              toast: `已新开一局「${created.name}」（旧局已保留在剧目列表），在左侧新建对话选 rp-director 即可从 #0 开场白干净开玩！`,
+            },
+          };
+        } else if (action === 'delete_campaign') {
+          const targetId = String(args.campaignId || '').trim();
+          if (!targetId) throw new Error('campaignId 不能为空');
+          store.deleteCampaign(targetId);
+        } else if (action === 'switch_preset') {
+          const presetId = String(args.presetId || '').trim();
+          const preset = presetId ? store.getPreset(presetId) : null;
+          if (!preset) throw new Error(`未找到预设：${presetId}`);
+          store.saveConfig({ activePresetId: preset.id });
+          const cfg = store.getConfig();
+          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          if (camp) {
+            store.saveCampaign({ ...camp, presetId: preset.id });
+          }
+        } else if (action === 'delete_preset') {
+          const presetId = String(args.presetId || '').trim();
+          if (!presetId) throw new Error('presetId 不能为空');
+          store.deletePreset(presetId);
+        } else if (action === 'update_vars') {
+          const camp = getActiveCampaignOrThrow();
+          const nextVars =
+            args.vars && typeof args.vars === 'object' && !Array.isArray(args.vars)
+              ? (args.vars as Record<string, unknown>)
+              : {};
+          store.saveCampaignVars(camp.id, nextVars);
         } else if (action === 'toggle_module') {
           const cfg = store.getConfig();
           const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
@@ -622,9 +761,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const preset = presetId ? store.getPreset(presetId) : null;
           if (!preset) throw new Error('未找到预设');
           const modId = String(args.moduleId || '');
-          preset.modules = preset.modules.map((m) =>
-            m.id === modId ? { ...m, enabled: Boolean(args.moduleEnabled) } : m,
-          );
+          const nextEnabled = Boolean(args.moduleEnabled);
+          const targetMod = preset.modules.find((m) => m.id === modId);
+          const radioGroup = targetMod?.radioGroup;
+          preset.modules = preset.modules.map((m) => {
+            if (m.id === modId) return { ...m, enabled: nextEnabled };
+            // Enforce mutual exclusion when turning ON a radio-group sibling
+            if (nextEnabled && radioGroup && m.radioGroup === radioGroup) {
+              return { ...m, enabled: false };
+            }
+            return m;
+          });
           store.savePreset(preset);
         } else if (action === 'toggle_lore_entry') {
           const targetKind = String(args.targetKind || '');

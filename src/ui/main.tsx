@@ -9,6 +9,14 @@ import './styles.css';
 
 type TabKey = 'reader' | 'archive' | 'setup' | 'logs';
 
+interface StoryPanel {
+  key?: string;
+  title: string;
+  content: string;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+}
+
 interface TurnItem {
   id: string;
   floor: number;
@@ -19,6 +27,7 @@ interface TurnItem {
   game: string;
   options: string[];
   comment: string;
+  commentLabel?: string;
   status?: {
     location?: string;
     timeOfDay?: string;
@@ -26,6 +35,8 @@ interface TurnItem {
     outfit?: string;
     summary?: string;
   };
+  tags?: Record<string, string>;
+  panels?: StoryPanel[];
   starred?: boolean;
   starNote?: string;
   folded?: boolean;
@@ -38,6 +49,15 @@ interface PresetModule {
   content: string;
   enabled: boolean;
   placement: 'system' | 'tail';
+  radioGroup?: string;
+}
+
+interface PresetQuickAction {
+  id: string;
+  label: string;
+  prompt: string;
+  description?: string;
+  mode?: 'theater' | 'chat' | 'all';
 }
 
 interface LorebookEntry {
@@ -81,6 +101,13 @@ interface FullPresetAsset {
   modules: PresetModule[];
   outputContractTheater: string;
   outputContractChat: string;
+  commentLabel?: string;
+  compactionTemplate?: string;
+  quickActions?: PresetQuickAction[];
+  preRules?: Array<{ id: string; name: string; enabled: boolean; trigger: string; content: string }>;
+  postExtractTags?: Array<{ tag: string; title: string; defaultCollapsed?: boolean }>;
+  postRegex?: Array<{ name?: string; pattern: string; flags?: string; replacement: string }>;
+  processorFile?: string;
 }
 
 type InspectorState =
@@ -128,10 +155,20 @@ interface StudioState {
     id: string;
     name: string;
     modules: PresetModule[];
+    commentLabel?: string;
+    compactionTemplate?: string;
+    quickActions?: PresetQuickAction[];
+    processorFile?: string;
   } | null;
   cards: Array<{ id: string; name: string; embeddedLoreCount: number; greetingsCount: number }>;
   worldbooks: Array<{ id: string; name: string; entryCount: number }>;
-  presets: Array<{ id: string; name: string; modules: PresetModule[] }>;
+  presets: Array<{
+    id: string;
+    name: string;
+    modules: PresetModule[];
+    commentLabel?: string;
+    processorFile?: string;
+  }>;
   arcNumbers: number[];
   currentArcTurns: TurnItem[];
   totalFloorCount: number;
@@ -150,6 +187,7 @@ interface StudioState {
     totalUserTurns: number;
     model: string;
   } | null;
+  campaignVars?: Record<string, unknown>;
   sixDimTemplate: string;
   stCatalog: {
     stRoot: string | null;
@@ -219,6 +257,9 @@ function AgyTavernApp() {
       cards: next.cards?.length || 0,
       wbs: next.worldbooks?.length || 0,
       presets: next.presets?.length || 0,
+      activePreset: next.activePreset?.id,
+      enabledMods: next.activePreset?.modules?.filter((m) => m.enabled).length || 0,
+      varsLen: Object.keys(next.campaignVars || {}).length,
       realTok: next.liveTelemetry?.realContextTokens || 0,
       userTurns: next.liveTelemetry?.totalUserTurns || 0,
     });
@@ -577,6 +618,16 @@ function AgyTavernApp() {
               </button>
             </div>
           )}
+          {camp && (
+            <button
+              className="btn sm"
+              disabled={busy}
+              title="保留旧局，基于当前角色卡/世界书/预设新建一个 0 楼层新存档（新建对话前点击）"
+              onClick={() => callTool('rp_app_update_campaign', { action: 'new_run' })}
+            >
+              + 新局
+            </button>
+          )}
           <button
             className="icon-btn"
             disabled={busy}
@@ -665,7 +716,7 @@ function AgyTavernApp() {
                       {liveTel ? '实时上下文（含 OOC）：' : '估算上下文：'}
                       <strong>{liveTel ? `${estK}k` : `~${estK}k`}</strong> / {warnK}k tok（
                       {liveTel
-                        ? `共 ${liveTel.totalUserTurns} 轮 · 剧场 ${state?.currentArcTurns.length || 0} 楼${
+                        ? `共 ${liveTel.totalUserTurns} 轮 · 正文 ${state?.currentArcTurns.length || 0} 楼${
                             liveTel.cacheHitRatePct !== null ? ` · 缓存 ${liveTel.cacheHitRatePct}%` : ''
                           }`
                         : `${state?.currentArcTurns.length || 0} 轮`}
@@ -703,7 +754,7 @@ function AgyTavernApp() {
                     {canSendMessage && (
                       <button
                         className={`btn ${meterPct >= 85 ? 'primary' : ''}`}
-                        onClick={() => sendToChat('/rp-compact 请按 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。')}
+                        onClick={() => sendToChat('/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。')}
                         title="上下文变长时，随时在当前热缓存会话中发起 RP 压缩（支持场景中途无痕断点）"
                       >
                         压缩
@@ -711,6 +762,49 @@ function AgyTavernApp() {
                     )}
                   </div>
                 </div>
+
+                {canSendMessage &&
+                  state?.activePreset?.quickActions &&
+                  state.activePreset.quickActions.filter(
+                    (qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode,
+                  ).length > 0 && (
+                    <div className="quick-actions-bar">
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>快捷动作：</span>
+                      {state.activePreset.quickActions
+                        .filter((qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode)
+                        .map((qa) => (
+                          <button
+                            key={qa.id}
+                            className="quick-action-chip"
+                            title={qa.description || qa.prompt}
+                            onClick={() => sendToChat(qa.prompt)}
+                          >
+                            {qa.label}
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                {state?.campaignVars && Object.keys(state.campaignVars).length > 0 && (
+                  <details className="vars-drawer">
+                    <summary>
+                      <span>
+                        📊 剧目持久化状态变量（{Object.keys(state.campaignVars).length} 项）
+                      </span>
+                      <button
+                        className="btn sm"
+                        disabled={busy}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          callTool('rp_app_update_campaign', { action: 'update_vars', vars: {} });
+                        }}
+                      >
+                        清空
+                      </button>
+                    </summary>
+                    <pre>{JSON.stringify(state.campaignVars, null, 2)}</pre>
+                  </details>
+                )}
 
                 {greetingText && (
                   <div
@@ -795,6 +889,12 @@ function AgyTavernApp() {
                           {turn.mode === 'chat' && <span className="tag">OOC</span>}
                           {turn.status?.location && <span className="tag">📍 {turn.status.location}</span>}
                           {turn.status?.mood && <span className="tag">💭 {turn.status.mood}</span>}
+                          {turn.tags &&
+                            Object.entries(turn.tags).map(([k, v]) => (
+                              <span key={k} className="tag">
+                                {k}：{v}
+                              </span>
+                            ))}
                         </div>
                         <div className="floor-actions">
                           <button
@@ -842,9 +942,34 @@ function AgyTavernApp() {
                           <div className="prose" style={{ fontSize, lineHeight }}>
                             {turn.game}
                           </div>
+                          {turn.panels && turn.panels.length > 0 && (
+                            <div className="turn-panels">
+                              {turn.panels.map((panel, pi) =>
+                                panel.collapsible === false ? (
+                                  <div key={panel.key || pi} className="turn-panel">
+                                    <div className="turn-panel-summary" style={{ cursor: 'default' }}>
+                                      {panel.title}
+                                    </div>
+                                    <div className="turn-panel-body">{panel.content}</div>
+                                  </div>
+                                ) : (
+                                  <details
+                                    key={panel.key || pi}
+                                    className="turn-panel"
+                                    open={!panel.defaultCollapsed}
+                                  >
+                                    <summary className="turn-panel-summary">{panel.title}</summary>
+                                    <div className="turn-panel-body">{panel.content}</div>
+                                  </details>
+                                ),
+                              )}
+                            </div>
+                          )}
                           {turn.comment && (
                             <div className="comment-box">
-                              <div className="comment-label">🐾 导演 / 猫猫留言</div>
+                              <div className="comment-label">
+                                {turn.commentLabel || state?.activePreset?.commentLabel || '💬 导演备注'}
+                              </div>
                               <div>{turn.comment}</div>
                             </div>
                           )}
@@ -1179,8 +1304,50 @@ function AgyTavernApp() {
                 const q = inspectorSearch.trim().toLowerCase();
                 const coreBlocks = [
                   { key: 'role', label: '预设总纲 / 导演身份 (personaRolePrompt)', text: p.personaRolePrompt },
-                  { key: 'theater', label: '剧场模式输出契约 (outputContractTheater)', text: p.outputContractTheater },
+                  { key: 'theater', label: '正文模式输出契约 (outputContractTheater)', text: p.outputContractTheater },
                   { key: 'chat', label: 'OOC 聊天输出契约 (outputContractChat)', text: p.outputContractChat },
+                  ...(p.compactionTemplate
+                    ? [{ key: 'compact', label: '预设专属压缩模板 (compactionTemplate)', text: p.compactionTemplate }]
+                    : []),
+                  ...(p.quickActions?.length
+                    ? [
+                        {
+                          key: 'qa',
+                          label: `预设快捷动作 (${p.quickActions.length} 个)`,
+                          text: p.quickActions.map((x) => `- [${x.label}] ${x.prompt}`).join('\n'),
+                        },
+                      ]
+                    : []),
+                  ...(p.preRules?.length
+                    ? [
+                        {
+                          key: 'pre',
+                          label: `声明式预处理规则 (${p.preRules.length} 条)`,
+                          text: p.preRules
+                            .map((r) => `- (${r.enabled ? 'ON' : 'off'} · ${r.trigger}) ${r.name}: ${r.content}`)
+                            .join('\n'),
+                        },
+                      ]
+                    : []),
+                  ...(p.postExtractTags?.length || p.postRegex?.length || p.processorFile
+                    ? [
+                        {
+                          key: 'post',
+                          label: '后处理与伴生脚本配置',
+                          text: [
+                            p.processorFile ? `伴生脚本：data/presets/${p.processorFile}` : '',
+                            p.postExtractTags?.length
+                              ? `标签抽取：${p.postExtractTags.map((t) => `<${t.tag}> → ${t.title}`).join('，')}`
+                              : '',
+                            p.postRegex?.length
+                              ? `后处理正则：${p.postRegex.length} 条`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n'),
+                        },
+                      ]
+                    : []),
                 ].filter((b) => b.text?.trim() && (!q || `${b.label}\n${b.text}`.toLowerCase().includes(q)));
 
                 const filteredMods = modules.filter(
@@ -1312,25 +1479,63 @@ function AgyTavernApp() {
                       查看角色卡内容
                     </button>
                   </div>
-                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-                    <div>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4, flexWrap: 'wrap' }}>
+                    <div className="row">
                       <strong>当前预设：</strong>
-                      {state?.activePreset?.name || '默认'}{' '}
-                      {state?.activePreset && (
-                        <span className="tag">
-                          已启用 {state.activePreset.modules.filter((m) => m.enabled).length}/
-                          {state.activePreset.modules.length} 模块
+                      {state?.presets && state.presets.length > 0 ? (
+                        <select
+                          disabled={busy}
+                          value={state?.activePreset?.id || ''}
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              callTool('rp_app_update_campaign', {
+                                action: 'switch_preset',
+                                presetId: e.target.value,
+                              });
+                            }
+                          }}
+                          title="在已导入/移植的原生预设间自由切换（保留各预设模块开关）"
+                        >
+                          {state.presets.map((pr) => (
+                            <option key={pr.id} value={pr.id}>
+                              {pr.name}（{pr.modules.filter((m) => m.enabled).length}/{pr.modules.length}）
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span>未选择预设</span>
+                      )}
+                      {state?.activePreset?.processorFile && (
+                        <span className="tag gold" title={`伴生脚本：${state.activePreset.processorFile}`}>
+                          ⚙ 含处理器
                         </span>
                       )}
                     </div>
                     {state?.activePreset && (
-                      <button
-                        className="btn sm"
-                        disabled={inspectorLoading}
-                        onClick={() => openInspector('preset', state.activePreset?.id)}
-                      >
-                        查看预设全文
-                      </button>
+                      <div className="row">
+                        <button
+                          className="btn sm"
+                          disabled={inspectorLoading}
+                          onClick={() => openInspector('preset', state.activePreset?.id)}
+                        >
+                          查看预设全文
+                        </button>
+                        {state.presets.length > 1 && (
+                          <button
+                            className="btn sm"
+                            disabled={busy}
+                            title="仅删除 AgyTavern 内保存的该预设副本，不影响 SillyTavern 原文件"
+                            onClick={() =>
+                              callTool('rp_app_update_campaign', {
+                                action: 'delete_preset',
+                                presetId: state.activePreset?.id,
+                              })
+                            }
+                          >
+                            移除
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                   <div style={{ marginTop: 6 }}>
@@ -1425,6 +1630,31 @@ function AgyTavernApp() {
                     </option>
                   ))}
                 </select>
+                {camp && (
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    title="基于当前配置新开一局（保留旧局）"
+                    onClick={() => callTool('rp_app_update_campaign', { action: 'new_run' })}
+                  >
+                    + 新开一局
+                  </button>
+                )}
+                {camp && (state?.campaigns.length || 0) > 1 && (
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    title="删除当前选中的剧目存档"
+                    onClick={() =>
+                      callTool('rp_app_update_campaign', {
+                        action: 'delete_campaign',
+                        campaignId: camp.id,
+                      })
+                    }
+                  >
+                    删除本局
+                  </button>
+                )}
                 <input
                   type="text"
                   value={userNameDraft}
@@ -1493,7 +1723,9 @@ function AgyTavernApp() {
                             <span>
                               <strong>{m.name}</strong>
                               <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
-                                {m.category} · {m.placement === 'tail' ? '尾注' : '常驻'} · {m.content.length} 字
+                                {m.category}
+                                {m.radioGroup ? ` · 单选互斥(${m.radioGroup})` : ''} ·{' '}
+                                {m.placement === 'tail' ? '尾注' : '常驻'} · {m.content.length} 字
                               </span>
                             </span>
                           </button>
@@ -1525,7 +1757,7 @@ function AgyTavernApp() {
               {state?.stCatalog?.stRoot ? (
                 <>
                   <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                    预设（OpenAI Settings）：自动清理 SPreset/catgodml 宏，保留全部写作/人设模块
+                    预设（OpenAI Settings）：简单预设可一键导入；含 EJS / 复杂脚本的预设建议切到 <code>rp-studio-editor</code> 运行 <code>/port-preset</code> 精译移植
                   </p>
                   <div className="import-list" style={{ marginBottom: 12 }}>
                     {state.stCatalog.presets.map((p) => (

@@ -156,19 +156,16 @@ export function splitIntoHookChunks(text: string, maxBytes = 18000): string[] {
   return chunks;
 }
 
-/**
- * Build the BYTE-STABLE static startup bundle injected ONCE on SessionStart.
- * Staying immutable across all turns of the Arc guarantees maximum Gemini prefix caching!
- */
-export function buildSessionStartBundle(params: {
+export function buildSessionStartSections(params: {
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
   worldbooks: WorldbookData[];
   archiveMarkdown: string;
   handoffTail: HandoffTailTurn[];
-}): { chunks: string[]; constantKeys: string[]; estimatedStaticTokens: number } {
-  const { campaign, card, preset, worldbooks, archiveMarkdown, handoffTail } = params;
+  campaignVars?: Record<string, unknown>;
+}): { sections: string[]; constantKeys: string[] } {
+  const { campaign, card, preset, worldbooks, archiveMarkdown, handoffTail, campaignVars } = params;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
@@ -182,7 +179,7 @@ export function buildSessionStartBundle(params: {
 
   const sections: string[] = [];
   sections.push(
-    `[AgyTavern · 当前剧目：${campaign.name} | 第 ${campaign.arcNumber} 段 | 用户：${vars.user} | 角色：${vars.char}]`,
+    `[AgyTavern · 当前剧目：${campaign.name} | 第 ${campaign.arcNumber} 段 | 预设：${preset?.name || '默认'} | 用户：${vars.user} | 角色：${vars.char}]`,
   );
 
   if (preset?.personaRolePrompt) {
@@ -199,6 +196,12 @@ export function buildSessionStartBundle(params: {
       .map(sub);
     if (contracts.length > 0) {
       sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
+    }
+    if (preset.compactionTemplate?.trim()) {
+      sections.push(
+        '## 本预设专属压缩档案模板（仅执行 `/rp-compact` 时遵循）\n' +
+          sub(preset.compactionTemplate.trim()),
+      );
     }
   }
 
@@ -236,9 +239,17 @@ export function buildSessionStartBundle(params: {
 
   if (archiveMarkdown.trim()) {
     sections.push(
-      `## 6 维活态导演档案（截至第 ${Math.max(1, campaign.compactionCount || campaign.arcNumber - 1)} 次压缩归档）\n` +
+      `## 活态导演压缩档案（截至第 ${Math.max(1, campaign.compactionCount || campaign.arcNumber - 1)} 次压缩归档）\n` +
         '以下为本局已归档的硬事实、角色信息差边界与设定账本，请严格遵循；如需查阅某历史原楼层原文，请调用 `rp_recall_floors` 工具：\n\n' +
         archiveMarkdown.trim(),
+    );
+  }
+
+  if (campaignVars && Object.keys(campaignVars).length > 0) {
+    sections.push(
+      '## 当前持久化状态变量（Campaign Vars）\n```json\n' +
+        JSON.stringify(campaignVars, null, 2) +
+        '\n```',
     );
   }
 
@@ -268,10 +279,30 @@ export function buildSessionStartBundle(params: {
     );
   }
 
+  return {
+    sections,
+    constantKeys: constantEntries.map((x) => x.key),
+  };
+}
+
+/**
+ * Build the BYTE-STABLE static startup bundle injected ONCE on SessionStart.
+ * Staying immutable across all turns of the segment guarantees maximum prefix caching!
+ */
+export function buildSessionStartBundle(params: {
+  campaign: CampaignMeta;
+  card: CharacterCardData | null;
+  preset: PresetProfile | null;
+  worldbooks: WorldbookData[];
+  archiveMarkdown: string;
+  handoffTail: HandoffTailTurn[];
+  campaignVars?: Record<string, unknown>;
+}): { chunks: string[]; constantKeys: string[]; estimatedStaticTokens: number } {
+  const { sections, constantKeys } = buildSessionStartSections(params);
   const fullText = sections.join('\n\n---\n\n');
   return {
     chunks: splitIntoHookChunks(fullText),
-    constantKeys: constantEntries.map((x) => x.key),
+    constantKeys,
     estimatedStaticTokens: Math.round(fullText.length * 0.68),
   };
 }
@@ -289,6 +320,7 @@ export function buildPreInvocationTail(params: {
   recentTurns: StoryTurn[];
   alreadyInjectedKeys: Set<string>;
   estimatedArcTokens: number;
+  extraPreBlocks?: string[];
 }): { text: string; newlyTriggeredKeys: string[] } {
   const {
     campaign,
@@ -299,6 +331,7 @@ export function buildPreInvocationTail(params: {
     recentTurns,
     alreadyInjectedKeys,
     estimatedArcTokens,
+    extraPreBlocks,
   } = params;
 
   const vars = {
@@ -328,13 +361,19 @@ export function buildPreInvocationTail(params: {
     parts.push(`[导演注释 / Author's Note]\n${sub(campaign.authorsNote.trim())}`);
   }
 
-  const modeLabel = campaign.mode === 'chat' ? '聊天 / OOC 模式' : '剧场模式';
+  if (extraPreBlocks && extraPreBlocks.length > 0) {
+    parts.push(
+      '[本轮预设预处理指令]\n' + extraPreBlocks.map((b) => sub(b)).join('\n\n'),
+    );
+  }
+
+  const modeLabel = campaign.mode === 'chat' ? '聊天 / OOC 模式' : '正文模式';
   const tailMods = (preset?.modules || []).filter((m) => m.enabled && m.placement === 'tail');
 
-  // Keep PreInvocation ultra-compact so repeated turns never bloat the trajectory
+  // Keep PreInvocation ultra-compact and preset-agnostic so repeated turns never bloat the trajectory
   const ruleLines: string[] = [
     campaign.mode === 'theater'
-      ? `[本轮锚点 · ${modeLabel}] 请遵循常驻文风、防全知与输出契约，完成后调用 \`rp_commit_turn(mode="theater", game, options, comment)\` 提交至侧边栏并仅回复一行楼层索引。`
+      ? `[本轮锚点 · ${modeLabel}] 请严格遵循当前预设的写作规则与输出契约，完成后调用 \`rp_commit_turn\`（必填 \`game\`，其余 \`options\`/\`comment\`/\`tags\`/\`panels\` 按当前预设契约按需填写）提交至侧边栏，主聊天框仅回复一行极简楼层索引。`
       : `[本轮锚点 · ${modeLabel}] 当前为 OOC 自由讨论模式，可直接回复交流。`,
   ];
   if (campaign.mode === 'theater') {

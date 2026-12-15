@@ -214,11 +214,16 @@ export function cleanStPresetText(raw: string): string {
 }
 
 const SKIP_PRESET_ENTRY_RE =
-  /SPreset配置|免责声明|自定义宏教程|token重定义|上下文构造|^别关$|^【别关】$|^char$|^\/char$|继续游戏|^----.*----$|其它格式|用户角色/i;
+  /SPreset配置|免责声明|自定义宏教程|token重定义|上下文构造|^别关$|^【别关】$|^char$|^\/char$|继续游戏|^----.*----$|其它格式|用户角色|^<\/?(?:user|char|character|info|order|scenario|persona|world|history)>$/i;
 
 function extractMacroCategory(rawContent: string): string | null {
   const m = String(rawContent || '').match(/<<<\|catgodml\|(?:menu|radio):([^:>]+):/i);
   return m ? m[1].trim() : null;
+}
+
+function extractRadioGroup(rawContent: string): string | undefined {
+  const m = String(rawContent || '').match(/<<<\|catgodml\|radio:([^:>]+):/i);
+  return m ? m[1].trim() : undefined;
 }
 
 function classifyModuleCategory(name: string, rawContent: string): string {
@@ -266,6 +271,8 @@ export function parseStPresetFile(filePath: string): PresetProfile {
     const rawContent = String(p.content ?? '');
     const cleaned = cleanStPresetText(rawContent);
     if (!cleaned || cleaned.length < 4) continue;
+    // Skip bare XML scaffolding blocks containing only tags/placeholders
+    if (/^(?:<\/?[a-zA-Z0-9_-]+>\s*)+$/.test(cleaned)) continue;
     // Skip tiny dialogue-transition scaffolding lines like "|角色|..."
     if (/^\|[^|]+\|/.test(cleaned) && cleaned.length < 80) continue;
 
@@ -275,6 +282,8 @@ export function parseStPresetFile(filePath: string): PresetProfile {
       modId = `${sanitizeId(pName, 'mod')}_${suffix++}`;
     }
     usedIds.add(modId);
+
+    const radioGroup = extractRadioGroup(rawContent);
 
     // Place all reusable style/persona/thinking/format specs in `system` (injected ONCE at
     // SessionStart for 100% prefix caching without per-turn trajectory bloat), preserving the
@@ -286,22 +295,69 @@ export function parseStPresetFile(filePath: string): PresetProfile {
       content: cleaned,
       enabled: Boolean(item.enabled),
       placement: 'system',
+      ...(radioGroup ? { radioGroup } : {}),
     });
   }
 
-  const defaultTheaterContract = [
-    '【剧场模式输出契约】',
-    '- 正文写入 `rp_commit_turn` 的 `game` 字段（纯净剧情正文；若角色卡或世界书要求纯文本状态栏，可紧跟正文末尾保留）。',
-    '- 给出 3 条紧贴剧情、风格各异、带 emoji 前缀的行动选项写入 `options` 数组。',
-    '- 在 `comment` 字段写一段简短的导演/猫猫悄悄话（对剧情或角色心境的互动吐槽）。',
-    '- 请把思考留在原生 Thinking 块内，不要在 `game` 正文中输出 `<think_nya>` 等显式思考标签。',
-  ].join('\n');
+  const allText = modules.map((m) => `${m.name}\n${m.content}`).join('\n');
+  const hasOptionsMod = modules.some((m) => /行动选项|options/i.test(m.name));
+  const hasCatCommentMod = modules.some((m) => /猫猫留言/.test(m.name));
+  const hasCommentMod = hasCatCommentMod || modules.some((m) => /留言|comment/i.test(m.name));
+
+  const theaterLines: string[] = [
+    '【正文模式输出契约】',
+    '- 将完整主剧情正文写入 `rp_commit_turn` 的 `game` 字段（必填）。',
+    '- 可按当前预设与角色卡需求填写可选的 `tags`（顶部状态键值对）或 `panels`（结构化/折叠板块，如状态栏、场记卡、内心话、背景动态等）。',
+  ];
+  if (hasOptionsMod) {
+    theaterLines.push('- 当激活了行动选项模块时，将选项数组写入 `options` 字段（无需选项时留空）。');
+  } else {
+    theaterLines.push('- 如需提供快捷行动选项，可写入 `options` 数组；不需要则留空。');
+  }
+  if (hasCommentMod) {
+    theaterLines.push(
+      hasCatCommentMod
+        ? '- 当激活了留言模块时，将简短互动留言写入 `comment` 字段（未启用则留空）。'
+        : '- 如需附带简短场外备注/留言，可写入 `comment` 字段；不需要则留空。',
+    );
+  }
+  theaterLines.push('- 请把构思与推演留在原生内部思考块内，不要在正文中输出显式思考标签。');
 
   const defaultChatContract = [
     '【聊天 / OOC 模式输出契约】',
-    '- 当前为导演/搭档 OOC 自由讨论模式（用于商量剧情走向、设定调整或复盘）。',
-    '- 可以直接自然对话交流，或按需将关键讨论通过 `rp_commit_turn`（`mode: "chat"`, `comment: ""`, `options: []`）记入楼层。',
+    '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。',
+    '- 可以直接自然对话交流，或按需将重要共识通过 `rp_commit_turn`（`mode: "chat"`）留档。',
   ].join('\n');
+
+  // Auto-configure declarative post-extraction for common collapsible tags if referenced by the preset
+  const postExtractTags: PresetProfile['postExtractTags'] = [];
+  if (/<details\b/i.test(allText)) {
+    postExtractTags.push({
+      tag: 'details',
+      title: '折叠详情',
+      collapsible: true,
+      defaultCollapsed: true,
+      stripFromGame: true,
+    });
+  }
+  if (/<summary\b/i.test(allText) && !/<details\b[\s\S]*?<summary\b/i.test(allText)) {
+    postExtractTags.push({
+      tag: 'summary',
+      title: '场记小总结',
+      collapsible: true,
+      defaultCollapsed: true,
+      stripFromGame: true,
+    });
+  }
+  if (/<background\b/i.test(allText)) {
+    postExtractTags.push({
+      tag: 'background',
+      title: '背景 NPC 独立发展',
+      collapsible: true,
+      defaultCollapsed: true,
+      stripFromGame: true,
+    });
+  }
 
   return {
     id: sanitizeId(name, 'preset'),
@@ -310,12 +366,14 @@ export function parseStPresetFile(filePath: string): PresetProfile {
     importedAt: new Date().toISOString(),
     personaRolePrompt: [
       '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
-      '请严格以本会话提供的角色设定、世界观资料、6 维活态导演档案、近期剧情和下方激活的写作规则为准进行创作。',
+      '请严格以本会话提供的角色设定、世界观资料、压缩档案、近期剧情和下方激活的写作规则为准进行创作。',
       '严禁代入编程助手身份，严禁在故事正文中提及代码、工具名称、系统规则或打破第四面墙（除非处于聊天/OOC模式）。',
     ].join('\n'),
     modules,
-    outputContractTheater: defaultTheaterContract,
+    outputContractTheater: theaterLines.join('\n'),
     outputContractChat: defaultChatContract,
+    ...(hasCatCommentMod ? { commentLabel: '🐾 导演 / 猫猫留言' } : {}),
+    ...(postExtractTags.length > 0 ? { postExtractTags } : {}),
   };
 }
 

@@ -1,5 +1,6 @@
 import { TavernStore } from '../shared/storage.js';
-import { buildSessionStartBundle } from '../shared/prompt-engine.js';
+import { buildSessionStartSections, splitIntoHookChunks } from '../shared/prompt-engine.js';
+import { runSessionStartProcessor } from '../shared/processor.js';
 
 interface SessionStartPayload {
   conversationId?: string;
@@ -16,9 +17,12 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export function runSessionStart(payload: SessionStartPayload, workspaceRoot?: string): {
+export async function runSessionStart(
+  payload: SessionStartPayload,
+  workspaceRoot?: string,
+): Promise<{
   injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
-} {
+}> {
   const store = new TavernStore(workspaceRoot);
   const cfg = store.getConfig();
   if (!cfg.activeCampaignId) return {};
@@ -38,20 +42,32 @@ export function runSessionStart(payload: SessionStartPayload, workspaceRoot?: st
 
   const archiveMarkdown = store.getArchive(campaign.id);
   const handoffTail = store.getHandoffTail(campaign.id);
+  const campaignVars = store.getCampaignVars(campaign.id);
 
-  const bundle = buildSessionStartBundle({
+  const built = buildSessionStartSections({
     campaign,
     card,
     preset,
     worldbooks,
     archiveMarkdown,
     handoffTail,
+    campaignVars,
   });
+
+  const processed = await runSessionStartProcessor({
+    store,
+    campaign,
+    card,
+    preset,
+    sections: built.sections,
+  });
+
+  const chunks = splitIntoHookChunks(processed.sections.join('\n\n---\n\n'));
 
   if (payload.conversationId) {
     const state = store.getHookState();
     const injectedLoreUids: Record<string, number> = {};
-    for (const k of bundle.constantKeys) injectedLoreUids[k] = 0;
+    for (const k of built.constantKeys) injectedLoreUids[k] = 0;
     state.conversations[payload.conversationId] = {
       campaignId: campaign.id,
       arcNumber: campaign.arcNumber,
@@ -63,9 +79,9 @@ export function runSessionStart(payload: SessionStartPayload, workspaceRoot?: st
     store.saveHookState(state);
   }
 
-  if (bundle.chunks.length === 0) return {};
+  if (chunks.length === 0) return {};
   return {
-    injectSteps: bundle.chunks.map((chunk) => ({
+    injectSteps: chunks.map((chunk) => ({
       systemMessage: { systemMessage: chunk },
     })),
   };
@@ -74,9 +90,9 @@ export function runSessionStart(payload: SessionStartPayload, workspaceRoot?: st
 // CLI entrypoint when invoked by Antigravity hooks.json
 if (import.meta.url === `file://${process.argv[1]}`) {
   readStdin()
-    .then((raw) => {
+    .then(async (raw) => {
       const payload = raw.trim() ? (JSON.parse(raw) as SessionStartPayload) : {};
-      const out = runSessionStart(payload);
+      const out = await runSessionStart(payload);
       process.stdout.write(JSON.stringify(out));
     })
     .catch(() => {

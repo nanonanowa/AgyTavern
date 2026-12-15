@@ -4,6 +4,7 @@ import {
   estimateArcContextTokens,
 } from '../shared/prompt-engine.js';
 import { readTranscriptTelemetry } from '../shared/telemetry.js';
+import { runPreTurnProcessor } from '../shared/processor.js';
 
 interface PreInvocationPayload {
   conversationId?: string;
@@ -20,10 +21,13 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: string): {
+export async function runPreInvocation(
+  payload: PreInvocationPayload,
+  workspaceRoot?: string,
+): Promise<{
   injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
   terminationBehavior?: string;
-} {
+}> {
   // Strictly gate on invocationNum === 0 so follow-up calls after tool results are never duplicated
   if (typeof payload.invocationNum === 'number' && payload.invocationNum > 0) {
     return {};
@@ -80,6 +84,15 @@ export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: 
       ? liveTelemetry.realContextTokens
       : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
 
+  const preProc = await runPreTurnProcessor({
+    store,
+    campaign,
+    card,
+    preset,
+    lastUserInput: input,
+    turnCount: convState.turnCounter + 1,
+  });
+
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
   const tail = buildPreInvocationTail({
     campaign,
@@ -90,6 +103,7 @@ export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: 
     recentTurns: arcTurns,
     alreadyInjectedKeys: alreadyInjected,
     estimatedArcTokens: estimatedTokens,
+    extraPreBlocks: preProc.extraBlocks,
   });
 
   convState.turnCounter += 1;
@@ -112,9 +126,9 @@ export function runPreInvocation(payload: PreInvocationPayload, workspaceRoot?: 
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   readStdin()
-    .then((raw) => {
+    .then(async (raw) => {
       const payload = raw.trim() ? (JSON.parse(raw) as PreInvocationPayload) : {};
-      const out = runPreInvocation(payload);
+      const out = await runPreInvocation(payload);
       process.stdout.write(JSON.stringify(out));
     })
     .catch(() => {

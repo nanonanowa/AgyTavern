@@ -11,6 +11,12 @@ import {
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../src/shared/prompt-engine.js';
 import { readTranscriptTelemetry } from '../src/shared/telemetry.js';
+import {
+  applyPostExtractTagRules,
+  applyPostRegexRules,
+  evaluateDeclarativePreRules,
+  runPostCommitProcessor,
+} from '../src/shared/processor.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 
@@ -72,13 +78,14 @@ describe('AgyTavern Core & Hooks', () => {
       expect(thinkMod?.content).toContain('#10');
       expect(thinkMod?.content.indexOf('#10')).toBeLessThan(thinkMod!.content.indexOf('#30'));
       expect(preset.modules.find((m) => m.name === '未启用可选模块')?.enabled).toBe(false);
+      expect(preset.modules.find((m) => m.name === '未启用可选模块')?.radioGroup).toBe('额外风格');
       expect(preset.modules.every((m) => !m.content.includes('<<<|catgodml|'))).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('keeps SessionStart static and gates PreInvocation strictly on invocationNum === 0', () => {
+  it('keeps SessionStart static and gates PreInvocation strictly on invocationNum === 0', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-test-'));
     try {
       const store = new TavernStore(tmpRoot);
@@ -131,28 +138,28 @@ describe('AgyTavern Core & Hooks', () => {
       const camp = store.createCampaign({ name: '雨夜书馆', cardId: card.id, userName: '陈墨' });
 
       // 1. SessionStart injects static card + constant lore
-      const startOut = runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
+      const startOut = await runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
       expect(startOut.injectSteps?.length).toBeGreaterThan(0);
       const startJoined = startOut.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
       expect(startJoined).toContain('旧书馆地下室藏着禁忌手稿');
       expect(startJoined).not.toContain('银怀表指针会逆向走动');
 
       // 2. PreInvocation invocationNum=0 triggers dynamic lore ONCE
-      const pre0 = runPreInvocation(
+      const pre0 = await runPreInvocation(
         { conversationId: 'conv-1', invocationNum: 0, lastUserInput: '我掏出了那块银怀表。' },
         tmpRoot,
       );
       expect(pre0.injectSteps?.[0].systemMessage.systemMessage).toContain('银怀表指针会逆向走动');
 
       // 3. Follow-up invocationNum=1 MUST return empty object (debounced)
-      const pre1 = runPreInvocation(
+      const pre1 = await runPreInvocation(
         { conversationId: 'conv-1', invocationNum: 1, lastUserInput: '我掏出了那块银怀表。' },
         tmpRoot,
       );
       expect(pre1.injectSteps).toBeUndefined();
 
       // 4. Subsequent turn does not re-inject already-injected lore entry
-      const preNext = runPreInvocation(
+      const preNext = await runPreInvocation(
         { conversationId: 'conv-1', invocationNum: 0, lastUserInput: '再次看了一眼怀表。' },
         tmpRoot,
       );
@@ -184,7 +191,7 @@ describe('AgyTavern Core & Hooks', () => {
         handoffTail: store.getHandoffTail(camp.id),
       });
       const nextText = nextStart.chunks.join('\n');
-      expect(nextText).toContain('6 维活态导演档案');
+      expect(nextText).toContain('活态导演压缩档案');
       expect(nextText).toContain('门轴发出低沉的吱呀声');
 
       // 7. Tail builder sanity check
@@ -264,6 +271,143 @@ describe('AgyTavern Core & Hooks', () => {
       expect(tel!.totalUserTurns).toBe(2);
       expect(tel!.realContextTokens).toBe(15500);
       expect(tel!.cacheHitRatePct).toBe(86);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('runs declarative pre/post rules and companion .processor.mjs with persistent campaign vars', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-proc-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const procPath = path.join(tmpRoot, 'data', 'presets', 'demo_preset.processor.mjs');
+      fs.writeFileSync(
+        procPath,
+        `export default {
+          beforeSessionStart({ vars }) {
+            return {
+              extraSections: ['## 动态预处理段\\n初始好感=' + (vars.affection ?? 10)],
+              varsPatch: { affection: vars.affection ?? 10 },
+            };
+          },
+          beforeTurn({ vars, turnCount }) {
+            return { extraTail: '当前好感度变量=' + vars.affection + ' (turn ' + turnCount + ')' };
+          },
+          afterCommitTurn(turn, { vars }) {
+            const nextAff = Number(vars.affection || 0) + 5;
+            return {
+              tags: { ...turn.tags, 好感: String(nextAff) },
+              varsPatch: { affection: nextAff },
+            };
+          },
+        };\n`,
+        'utf8',
+      );
+
+      const preset = store.savePreset({
+        id: 'demo_preset',
+        name: '通用测试预设',
+        importedAt: new Date().toISOString(),
+        personaRolePrompt: '通用叙事导演',
+        modules: [],
+        outputContractTheater: '仅填 game 与可选 panels',
+        outputContractChat: 'OOC',
+        compactionTemplate: '【自定义档案模板】\n- 关键状态',
+        preRules: [
+          {
+            id: 'r1',
+            name: '关键词触发预处理',
+            enabled: true,
+            trigger: 'keyword',
+            keywords: ['好感'],
+            mode: 'theater',
+            content: '请在内部思考中核对好感阶段。',
+          },
+        ],
+        postRegex: [
+          { name: 'strip_think', pattern: '<think>[\\s\\S]*?</think>', flags: 'gi', replacement: '', target: 'game' },
+        ],
+        postExtractTags: [
+          { tag: 'details', title: '折叠详情', collapsible: true, defaultCollapsed: true, stripFromGame: true },
+          { tag: 'summary', title: '场记卡', collapsible: true, defaultCollapsed: true, stripFromGame: true },
+        ],
+        processorFile: 'demo_preset.processor.mjs',
+      });
+
+      const card = store.saveCard({
+        id: 'demo_card',
+        name: '测试角色',
+        description: '测试描述',
+        personality: '',
+        scenario: '',
+        firstMessage: '开场白',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.createCampaign({ name: '解耦测试局', cardId: card.id, presetId: preset.id });
+
+      // 1. SessionStart executes beforeSessionStart + custom compactionTemplate + varsPatch
+      const startRes = await runSessionStart({ conversationId: 'conv-proc' }, tmpRoot);
+      const startText = startRes.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(startText).toContain('初始好感=10');
+      expect(startText).toContain('【自定义档案模板】');
+      expect(store.getCampaignVars(camp.id)).toEqual({ affection: 10 });
+
+      // 2. PreInvocation evaluates declarative preRules + beforeTurn
+      const preRes = await runPreInvocation(
+        { conversationId: 'conv-proc', invocationNum: 0, lastUserInput: '我试探她的好感' },
+        tmpRoot,
+      );
+      const preText = preRes.injectSteps![0].systemMessage.systemMessage;
+      expect(preText).toContain('请在内部思考中核对好感阶段');
+      expect(preText).toContain('当前好感度变量=10');
+
+      // 3. PostCommit runs postRegex + postExtractTags + afterCommitTurn + persists varsPatch
+      const postRes = await runPostCommitProcessor({
+        store,
+        campaign: camp,
+        card,
+        preset,
+        draft: {
+          mode: 'theater',
+          userMessage: '打招呼',
+          game: '<think>泄露思考</think>她抬眼看你。<details><summary>内心-角色</summary>其实有点紧张。</details><summary>本轮场记：初次对视</summary>',
+          options: [],
+          comment: '',
+          tags: { 地点: '书房' },
+          panels: [],
+        },
+      });
+      expect(postRes.draft.game).toBe('她抬眼看你。');
+      expect(postRes.draft.panels.length).toBe(2);
+      expect(postRes.draft.panels[0].title).toBe('内心-角色');
+      expect(postRes.draft.panels[1].title).toBe('场记卡');
+      expect(postRes.draft.tags).toEqual({ 地点: '书房', 好感: '15' });
+      expect(store.getCampaignVars(camp.id)).toEqual({ affection: 15 });
+
+      // 4. Declarative helper sanity checks
+      const preEval = evaluateDeclarativePreRules(preset.preRules, {
+        mode: 'theater',
+        turnCount: 1,
+        lastUserInput: '好感测试',
+      });
+      expect(preEval.length).toBe(1);
+      const regexDraft = applyPostRegexRules(
+        { mode: 'theater', userMessage: '', game: '<think>x</think>OK', options: [], comment: '', tags: {}, panels: [] },
+        preset.postRegex,
+      );
+      expect(regexDraft.game).toBe('OK');
+      const tagDraft = applyPostExtractTagRules(
+        { mode: 'theater', userMessage: '', game: '正文<summary>小结</summary>', options: [], comment: '', tags: {}, panels: [] },
+        preset.postExtractTags,
+      );
+      expect(tagDraft.game).toBe('正文');
+      expect(tagDraft.panels[0].content).toBe('小结');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
