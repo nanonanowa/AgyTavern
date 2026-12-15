@@ -7,6 +7,7 @@ import { cleanStPresetText, parseStPresetFile } from '../src/shared/st-importer.
 import {
   buildPreInvocationTail,
   buildSessionStartBundle,
+  collectAllLoreEntries,
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../src/shared/prompt-engine.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
@@ -190,6 +191,53 @@ describe('AgyTavern Core & Hooks', () => {
         estimatedArcTokens: 120000,
       });
       expect(tail.text).toContain('/rp-compact');
+
+      // 8. Deduplicates identical entries shared between card embedded lorebook and external worldbook
+      const deduped = collectAllLoreEntries(
+        {
+          ...card,
+          embeddedLorebook: [
+            {
+              uid: '1',
+              comment: '共享设定',
+              content: '同一段世界观正文',
+              keys: ['暗号'],
+              secondaryKeys: [],
+              constant: true,
+              enabled: true,
+              selective: false,
+              order: 100,
+              position: 'after_char',
+              depth: 4,
+              useRegex: false,
+            },
+          ],
+        },
+        [
+          {
+            id: 'wb_dup',
+            name: '外挂同名世界书',
+            importedAt: new Date().toISOString(),
+            entries: [
+              {
+                uid: '1',
+                comment: '共享设定',
+                content: '同一段世界观正文\r\n',
+                keys: ['暗号'],
+                secondaryKeys: [],
+                constant: true,
+                enabled: true,
+                selective: false,
+                order: 100,
+                position: 'after_char',
+                depth: 4,
+                useRegex: false,
+              },
+            ],
+          },
+        ],
+      );
+      expect(deduped.length).toBe(1);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

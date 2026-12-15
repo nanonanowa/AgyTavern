@@ -42,16 +42,23 @@ export function collectAllLoreEntries(
   worldbooks: WorldbookData[],
 ): Array<{ key: string; entry: LorebookEntry }> {
   const out: Array<{ key: string; entry: LorebookEntry }> = [];
+  const seenContent = new Set<string>();
+  const normalizeContent = (s: string) => s.replace(/\r\n/g, '\n').trim();
+
   if (card?.embeddedLorebook) {
     for (const entry of card.embeddedLorebook) {
-      if (entry.enabled && entry.content.trim()) {
+      const norm = normalizeContent(entry.content);
+      if (entry.enabled && norm && !seenContent.has(norm)) {
+        seenContent.add(norm);
         out.push({ key: `card:${card.id}:${entry.uid}`, entry });
       }
     }
   }
   for (const wb of worldbooks) {
     for (const entry of wb.entries) {
-      if (entry.enabled && entry.content.trim()) {
+      const norm = normalizeContent(entry.content);
+      if (entry.enabled && norm && !seenContent.has(norm)) {
+        seenContent.add(norm);
         out.push({ key: `wb:${wb.id}:${entry.uid}`, entry });
       }
     }
