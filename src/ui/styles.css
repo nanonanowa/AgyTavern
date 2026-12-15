@@ -890,3 +890,58 @@ details.turn-panel[open] > .turn-panel-summary::before {
   max-height: 220px;
   overflow: auto;
 }
+
+.topbar-camp-select {
+  max-width: 240px;
+  min-width: 110px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-main);
+  border: 1px solid var(--border-main);
+  text-overflow: ellipsis;
+}
+
+.card-group-box {
+  border: 1px solid var(--border-main);
+  border-radius: 10px;
+  background: var(--bg-soft);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.card-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  background: rgba(217, 168, 108, 0.06);
+  border-bottom: 1px solid var(--border-main);
+}
+
+.card-run-list {
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  gap: 5px;
+}
+
+.card-run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg-card);
+  border: 1px solid transparent;
+  font-size: 12px;
+}
+
+.card-run-row.active {
+  border-color: rgba(217, 168, 108, 0.55);
+  background: rgba(217, 168, 108, 0.08);
+}

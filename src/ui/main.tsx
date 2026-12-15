@@ -125,8 +125,11 @@ interface StudioState {
   campaigns: Array<{
     id: string;
     name: string;
+    cardId: string;
     arcNumber: number;
+    compactionCount?: number;
     mode: 'theater' | 'chat';
+    updatedAt?: string;
   }>;
   activeCampaign: {
     id: string;
@@ -586,18 +589,75 @@ function AgyTavernApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showFloorRail, activeNavIdx, navItems, jumpToNavKey]);
 
+  const campaignsByCard = (() => {
+    const cardMap = new Map<
+      string,
+      {
+        cardId: string;
+        cardName: string;
+        greetingsCount?: number;
+        embeddedLoreCount?: number;
+        runs: StudioState['campaigns'];
+      }
+    >();
+    for (const c of state?.cards || []) {
+      cardMap.set(c.id, {
+        cardId: c.id,
+        cardName: c.name,
+        greetingsCount: c.greetingsCount,
+        embeddedLoreCount: c.embeddedLoreCount,
+        runs: [],
+      });
+    }
+    for (const run of state?.campaigns || []) {
+      const cid = run.cardId || '__unknown__';
+      if (!cardMap.has(cid)) {
+        cardMap.set(cid, {
+          cardId: cid,
+          cardName: run.name || '未归类角色卡',
+          runs: [],
+        });
+      }
+      cardMap.get(cid)!.runs.push(run);
+    }
+    return Array.from(cardMap.values());
+  })();
+
   return (
     <div className="app-shell">
       <div className="topbar">
         <div className="brand">
           <span className="brand-title">✦ AgyTavern</span>
-          <span className="camp-badge">
-            {camp
-              ? `${camp.name} · ${camp.compactionCount > 0 ? `已压缩 ${camp.compactionCount} 次` : '第 1 段'}`
-              : connected
-                ? '未选择剧目'
-                : '连接中…'}
-          </span>
+          {state?.campaigns && state.campaigns.length > 0 ? (
+            <select
+              className="topbar-camp-select"
+              disabled={busy}
+              value={camp?.id || ''}
+              title="按角色卡分类切换存档剧目"
+              onChange={(e) => {
+                if (e.target.value) {
+                  callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
+                }
+              }}
+            >
+              {campaignsByCard
+                .filter((g) => g.runs.length > 0)
+                .map((g) => (
+                  <optgroup key={g.cardId} label={g.cardName}>
+                    {g.runs.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ·{' '}
+                        {(r.compactionCount || 0) > 0
+                          ? `已压缩 ${r.compactionCount} 次`
+                          : `第 ${r.arcNumber} 段`}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+            </select>
+          ) : (
+            <span className="camp-badge">{connected ? '未选择剧目' : '连接中…'}</span>
+          )}
         </div>
         <div className="topbar-controls">
           {camp && (
@@ -1615,46 +1675,125 @@ function AgyTavernApp() {
             )}
 
             <div className="panel-section">
-              <h3>剧目与玩家设定</h3>
+              <h3>角色卡与存档剧目（按角色卡分类）</h3>
+              {campaignsByCard.length > 0 ? (
+                campaignsByCard.map((group) => (
+                  <div key={group.cardId} className="card-group-box">
+                    <div className="card-group-head">
+                      <div>
+                        <strong>{group.cardName}</strong>{' '}
+                        {typeof group.greetingsCount === 'number' && (
+                          <span className="tag">{group.greetingsCount} 开场白</span>
+                        )}{' '}
+                        {typeof group.embeddedLoreCount === 'number' && group.embeddedLoreCount > 0 && (
+                          <span className="tag">内嵌世界书 {group.embeddedLoreCount}</span>
+                        )}
+                      </div>
+                      <div className="row">
+                        <button
+                          className="btn sm"
+                          disabled={inspectorLoading}
+                          onClick={() => openInspector('card', group.cardId)}
+                        >
+                          查看角色卡
+                        </button>
+                        <button
+                          className="btn sm primary"
+                          disabled={busy}
+                          onClick={() => {
+                            if (camp && camp.cardId === group.cardId) {
+                              callTool('rp_app_update_campaign', { action: 'new_run' });
+                            } else {
+                              callTool('rp_app_update_campaign', {
+                                action: 'create',
+                                cardId: group.cardId,
+                                name: `${group.cardName} #${group.runs.length + 1}`,
+                              });
+                            }
+                          }}
+                        >
+                          + 新开一局
+                        </button>
+                      </div>
+                    </div>
+                    <div className="card-run-list">
+                      {group.runs.length > 0 ? (
+                        group.runs.map((run) => {
+                          const isCurrent = camp?.id === run.id;
+                          return (
+                            <div
+                              key={run.id}
+                              className={`card-run-row ${isCurrent ? 'active' : ''}`}
+                            >
+                              <div className="row" style={{ minWidth: 0, flex: 1 }}>
+                                <span
+                                  style={{
+                                    fontWeight: isCurrent ? 600 : 400,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {run.name}
+                                </span>
+                                <span className="tag">
+                                  {(run.compactionCount || 0) > 0
+                                    ? `已压缩 ${run.compactionCount} 次`
+                                    : `第 ${run.arcNumber} 段`}
+                                </span>
+                                {isCurrent && <span className="tag gold">当前</span>}
+                              </div>
+                              <div className="row">
+                                {!isCurrent && (
+                                  <button
+                                    className="btn sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'switch',
+                                        campaignId: run.id,
+                                      })
+                                    }
+                                  >
+                                    切换
+                                  </button>
+                                )}
+                                {(state?.campaigns.length || 0) > 1 && (
+                                  <button
+                                    className="btn sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'delete_campaign',
+                                        campaignId: run.id,
+                                      })
+                                    }
+                                  >
+                                    删除
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '4px 6px' }}>
+                          暂无存档，点右上角「+ 新开一局」创建。
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="empty-state" style={{ padding: '16px 0' }}>
+                  暂无已导入角色卡，请在下方从 SillyTavern 导入。
+                </div>
+              )}
+            </div>
+
+            <div className="panel-section">
+              <h3>当前剧目玩家设定与导演注释</h3>
               <div className="row" style={{ marginBottom: 10 }}>
-                <select
-                  value={camp?.id || ''}
-                  onChange={(e) =>
-                    callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value })
-                  }
-                >
-                  <option value="">-- 选择剧目 --</option>
-                  {state?.campaigns.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}（第 {c.arcNumber} 段）
-                    </option>
-                  ))}
-                </select>
-                {camp && (
-                  <button
-                    className="btn sm"
-                    disabled={busy}
-                    title="基于当前配置新开一局（保留旧局）"
-                    onClick={() => callTool('rp_app_update_campaign', { action: 'new_run' })}
-                  >
-                    + 新开一局
-                  </button>
-                )}
-                {camp && (state?.campaigns.length || 0) > 1 && (
-                  <button
-                    className="btn sm"
-                    disabled={busy}
-                    title="删除当前选中的剧目存档"
-                    onClick={() =>
-                      callTool('rp_app_update_campaign', {
-                        action: 'delete_campaign',
-                        campaignId: camp.id,
-                      })
-                    }
-                  >
-                    删除本局
-                  </button>
-                )}
                 <input
                   type="text"
                   value={userNameDraft}
@@ -1676,7 +1815,7 @@ function AgyTavernApp() {
                     })
                   }
                 >
-                  保存剧目设置
+                  保存玩家与注释设置
                 </button>
               </div>
               <textarea
