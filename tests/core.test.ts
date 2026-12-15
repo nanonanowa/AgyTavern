@@ -32,19 +32,21 @@ describe('AgyTavern Core & Hooks', () => {
               identifier: 'style_vivid',
               name: '活人感与真实情绪',
               role: 'system',
-              content: '{{// comment}}<<<|catgodml|menu:demo>>>保持人物真实呼吸感与自然对话节奏。',
+              content:
+                '{{// comment}}<<<|catgodml|menu:角色控制:活人感>>>保持人物真实呼吸感与自然对话节奏。',
             },
             {
-              identifier: 'format_tag',
-              name: '📏<game>标签（别关）',
+              identifier: 'think_steps',
+              name: '🧠大思考步骤（可改）',
               role: 'system',
-              content: '按结构化叙事正文输出。',
+              content:
+                '<<<|catgodml|registerThinkingStep:30:推演角色微表情>>>\n<<<|catgodml|registerThinkingStep:10:复盘前情伏笔>>>',
             },
             {
               identifier: 'disabled_mod',
-              name: '未启用模块',
+              name: '未启用可选模块',
               role: 'system',
-              content: '不应当出现在启用列表。',
+              content: '<<<|catgodml|radio:额外风格:备用>>>可选风格正文。',
             },
           ],
           prompt_order: [
@@ -52,7 +54,7 @@ describe('AgyTavern Core & Hooks', () => {
               character_id: 100001,
               order: [
                 { identifier: 'style_vivid', enabled: true },
-                { identifier: 'format_tag', enabled: true },
+                { identifier: 'think_steps', enabled: true },
                 { identifier: 'disabled_mod', enabled: false },
               ],
             },
@@ -61,9 +63,14 @@ describe('AgyTavern Core & Hooks', () => {
         'utf8',
       );
       const preset = parseStPresetFile(fp);
-      expect(preset.modules.length).toBe(2);
+      expect(preset.modules.length).toBe(3);
       expect(preset.modules.every((m) => m.placement === 'system')).toBe(true);
-      expect(preset.modules.some((m) => m.name.includes('活人感'))).toBe(true);
+      expect(preset.modules.find((m) => m.name.includes('活人感'))?.category).toBe('角色控制');
+      const thinkMod = preset.modules.find((m) => m.name.includes('大思考步骤'));
+      expect(thinkMod?.enabled).toBe(true);
+      expect(thinkMod?.content).toContain('#10');
+      expect(thinkMod?.content.indexOf('#10')).toBeLessThan(thinkMod!.content.indexOf('#30'));
+      expect(preset.modules.find((m) => m.name === '未启用可选模块')?.enabled).toBe(false);
       expect(preset.modules.every((m) => !m.content.includes('<<<|catgodml|'))).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

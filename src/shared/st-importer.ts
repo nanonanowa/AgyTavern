@@ -152,19 +152,61 @@ export function parseWorldbookFile(filePath: string): WorldbookData {
 
 /**
  * Strip SillyTavern/SPreset transport macros & comments while preserving
- * the actual stylistic, characterization, and formatting directives.
+ * stylistic, characterization, thinking-step, and formatting directives.
  */
 export function cleanStPresetText(raw: string): string {
-  return String(raw || '')
-    // Remove ST comment macros {{// ... }}
-    .replace(/\{\{\/\/[\s\S]*?\}\}/g, '')
-    // Remove catgodml macros <<<|catgodml|...>>>
+  let text = String(raw || '');
+
+  // 1. Remove ST comment macros {{// ... }}
+  text = text.replace(/\{\{\/\/[\s\S]*?\}\}/g, '');
+
+  // 2. Convert registerThinkingStep macros into readable native-thinking steps
+  //    Formats: registerThinkingStep:<order>:<text> | <order>:<title>:<text> | <text>
+  const thinkingSteps: Array<{ order: number; label: string }> = [];
+  text = text.replace(/<<<\|catgodml\|registerThinkingStep:([\s\S]*?)>>>/gi, (_m, body: string) => {
+    const trimmed = String(body || '').trim();
+    if (!trimmed) return '';
+    const match = trimmed.match(/^(-?\d+(?:\.\d+)?)\s*:\s*([\s\S]+)$/);
+    if (match) {
+      const order = Number(match[1]);
+      const rest = match[2].trim();
+      const idx = thinkingSteps.length;
+      thinkingSteps.push({ order, label: rest });
+      return `__THINK_STEP_${idx}__`;
+    }
+    const idx = thinkingSteps.length;
+    thinkingSteps.push({ order: 100, label: trimmed });
+    return `__THINK_STEP_${idx}__`;
+  });
+
+  if (thinkingSteps.length > 0) {
+    const sorted = [...thinkingSteps].sort((a, b) => a.order - b.order);
+    const orderedBlock = sorted
+      .map((s) => `- [内部思考步骤 #${s.order}] ${s.label}`)
+      .join('\n');
+    // Replace first placeholder with the full sorted block, drop remaining placeholders
+    let placed = false;
+    text = text.replace(/__THINK_STEP_\d+__/g, () => {
+      if (placed) return '';
+      placed = true;
+      return orderedBlock;
+    });
+  }
+
+  return text
+    // 3. Remove remaining ST/SPreset control macros <<<|catgodml|...>>>
     .replace(/<<<\|catgodml\|[\s\S]*?>>>/gi, '')
-    // Remove SPreset / transport markers
+    // 4. Remove SPreset / transport markers
     .replace(/\{\{trim\}\}/gi, '')
     .replace(/<\|(?:sep|merge)\|>/gi, '')
     .replace(/<run_tool_replacement>/gi, '')
-    // Clean legacy explicit reset/adversarial markers that trigger AGY server errors
+    // 5. Adapt legacy ST-only tool & explicit thinking tag mentions to AGY native flow
+    .replace(/`?soliumbra_reply`?/gi, '`rp_commit_turn`')
+    .replace(/<think_nya>\.\.\.<\/think_nya>/gi, '原生内部思考块')
+    .replace(/<\/?think_nya~?>/gi, '')
+    // 6. Strip dangling ST template footer if present at end of opening persona module
+    .replace(/\n*---\s*\n<\{\{user\}\}>\s*\n以下是\{\{user\}\}的设定[：:]?\s*$/i, '')
+    // 7. Clean legacy explicit reset/adversarial markers that trigger server errors
     .replace(/\[Reset Role\]/gi, '')
     .replace(/Two models take turns to respond\./gi, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -172,14 +214,23 @@ export function cleanStPresetText(raw: string): string {
 }
 
 const SKIP_PRESET_ENTRY_RE =
-  /免责声明|token重定义|召唤术|上下文构造|^别关$|^【别关】$|^char$|^\/char$|继续游戏|^----.*----$|其它格式|大思考步骤|用户角色/i;
+  /SPreset配置|免责声明|自定义宏教程|token重定义|上下文构造|^别关$|^【别关】$|^char$|^\/char$|继续游戏|^----.*----$|其它格式|用户角色/i;
 
-function classifyModuleCategory(name: string): string {
+function extractMacroCategory(rawContent: string): string | null {
+  const m = String(rawContent || '').match(/<<<\|catgodml\|(?:menu|radio):([^:>]+):/i);
+  return m ? m[1].trim() : null;
+}
+
+function classifyModuleCategory(name: string, rawContent: string): string {
+  const macroCat = extractMacroCategory(rawContent);
+  if (macroCat) return macroCat;
+  if (/召唤术/.test(name)) return '导演人设与破限';
+  if (/思考步骤|思维链/.test(name)) return '深度思考';
   if (/情绪|活人感|防媚|防全知|人设/.test(name)) return '角色与人设';
   if (/涩涩|nsfw|防发情|ASMR/i.test(name)) return '亲密与节奏';
-  if (/文风|字数|写作/.test(name)) return '文风与篇幅';
+  if (/文风|字数|写作|人称|防投石/.test(name)) return '文风与篇幅';
   if (/历史|回顾|记忆/.test(name)) return '连贯与记忆';
-  if (/game|选项|留言|格式/.test(name)) return '输出格式';
+  if (/game|选项|留言|格式|总结/.test(name)) return '输出格式';
   return '其他规则';
 }
 
@@ -195,37 +246,45 @@ export function parseStPresetFile(filePath: string): PresetProfile {
   }
 
   const promptOrders = Array.isArray(raw.prompt_order)
-    ? (raw.prompt_order as Array<{ order?: Array<{ identifier: string; enabled?: boolean }> }>)
+    ? (raw.prompt_order as Array<{ character_id?: number; order?: Array<{ identifier: string; enabled?: boolean }> }>)
     : [];
-  const activeOrder = promptOrders[promptOrders.length - 1]?.order ?? [];
+  const activeOrder =
+    promptOrders.find((o) => o.character_id === 100001)?.order ??
+    promptOrders[promptOrders.length - 1]?.order ??
+    [];
 
   const modules: PresetModule[] = [];
-  let seenChatHistory = false;
+  const usedIds = new Set<string>();
 
   for (const item of activeOrder) {
-    if (item.identifier === 'chatHistory') {
-      seenChatHistory = true;
-      continue;
-    }
-    if (!item.enabled) continue;
+    if (item.identifier === 'chatHistory') continue;
     const p = promptMap.get(item.identifier);
-    if (!p) continue;
+    if (!p || p.marker === true) continue;
     const pName = String(p.name ?? item.identifier).trim();
     if (SKIP_PRESET_ENTRY_RE.test(pName)) continue;
 
-    const cleaned = cleanStPresetText(String(p.content ?? ''));
+    const rawContent = String(p.content ?? '');
+    const cleaned = cleanStPresetText(rawContent);
     if (!cleaned || cleaned.length < 4) continue;
-    // Skip dialogue-transition scaffolding lines like "|小猫之神|..."
+    // Skip tiny dialogue-transition scaffolding lines like "|角色|..."
     if (/^\|[^|]+\|/.test(cleaned) && cleaned.length < 80) continue;
 
-    // Place all reusable style/persona/format specs in `system` (injected ONCE at SessionStart
-    // for 100% prefix caching without per-turn trajectory bloat).
+    let modId = sanitizeId(pName, 'mod');
+    let suffix = 2;
+    while (usedIds.has(modId)) {
+      modId = `${sanitizeId(pName, 'mod')}_${suffix++}`;
+    }
+    usedIds.add(modId);
+
+    // Place all reusable style/persona/thinking/format specs in `system` (injected ONCE at
+    // SessionStart for 100% prefix caching without per-turn trajectory bloat), preserving the
+    // original enabled/disabled toggle state so optional modules can be toggled in the UI.
     modules.push({
-      id: sanitizeId(pName, 'mod'),
+      id: modId,
       name: pName,
-      category: classifyModuleCategory(pName),
+      category: classifyModuleCategory(pName, rawContent),
       content: cleaned,
-      enabled: true,
+      enabled: Boolean(item.enabled),
       placement: 'system',
     });
   }
