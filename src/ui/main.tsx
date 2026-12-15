@@ -40,6 +40,54 @@ interface PresetModule {
   placement: 'system' | 'tail';
 }
 
+interface LorebookEntry {
+  uid: string;
+  comment: string;
+  content: string;
+  keys: string[];
+  secondaryKeys: string[];
+  constant: boolean;
+  enabled: boolean;
+  order: number;
+  position: string;
+}
+
+interface FullCardAsset {
+  id: string;
+  name: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  firstMessage: string;
+  alternateGreetings: string[];
+  messageExample: string;
+  systemPrompt: string;
+  postHistoryInstructions: string;
+  creatorNotes: string;
+  tags: string[];
+  embeddedLorebook?: LorebookEntry[];
+}
+
+interface FullWorldbookAsset {
+  id: string;
+  name: string;
+  entries: LorebookEntry[];
+}
+
+interface FullPresetAsset {
+  id: string;
+  name: string;
+  personaRolePrompt: string;
+  modules: PresetModule[];
+  outputContractTheater: string;
+  outputContractChat: string;
+}
+
+type InspectorState =
+  | { kind: 'card'; data: FullCardAsset }
+  | { kind: 'worldbook'; data: FullWorldbookAsset }
+  | { kind: 'preset'; data: FullPresetAsset };
+
 interface StudioState {
   config: {
     activeCampaignId: string;
@@ -121,6 +169,11 @@ function AgyTavernApp() {
   const [warnKDraft, setWarnKDraft] = useState(110);
   const [unfoldedFloors, setUnfoldedFloors] = useState<Record<number, boolean>>({});
   const [logSearch, setLogSearch] = useState('');
+  const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
+  const [inspector, setInspector] = useState<InspectorState | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
+  const [inspectorSearch, setInspectorSearch] = useState('');
+  const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
   const syncSigRef = useRef('');
   const prevDraftLenRef = useRef(0);
   const hasStateRef = useRef(false);
@@ -256,6 +309,70 @@ function AgyTavernApp() {
       readerEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [tab, state?.currentArcTurns?.length]);
+
+  const openInspector = useCallback(async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    setInspectorLoading(true);
+    setInspectorSearch('');
+    setCollapsedBlocks({});
+    try {
+      const res = await app.callServerTool({
+        name: 'rp_app_inspect_asset',
+        arguments: id ? { kind, id } : { kind },
+      });
+      const sc = (res as { structuredContent?: { assetKind?: string; asset?: unknown } })
+        ?.structuredContent;
+      if (sc?.assetKind === 'card' && sc.asset) {
+        setInspector({ kind: 'card', data: sc.asset as FullCardAsset });
+      } else if (sc?.assetKind === 'worldbook' && sc.asset) {
+        setInspector({ kind: 'worldbook', data: sc.asset as FullWorldbookAsset });
+      } else if (sc?.assetKind === 'preset' && sc.asset) {
+        setInspector({ kind: 'preset', data: sc.asset as FullPresetAsset });
+      }
+    } catch (err) {
+      setToast(`读取详情失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setInspectorLoading(false);
+    }
+  }, []);
+
+  const toggleLoreEntry = useCallback(
+    async (targetKind: 'card' | 'worldbook', targetId: string, uid: string, enabled: boolean) => {
+      await callTool('rp_app_update_campaign', {
+        action: 'toggle_lore_entry',
+        targetKind,
+        targetId,
+        uid,
+        enabled,
+      });
+      setInspector((prev) => {
+        if (!prev) return prev;
+        if (prev.kind === 'worldbook' && targetKind === 'worldbook' && prev.data.id === targetId) {
+          return {
+            kind: 'worldbook',
+            data: {
+              ...prev.data,
+              entries: prev.data.entries.map((e) => (e.uid === uid ? { ...e, enabled } : e)),
+            },
+          };
+        }
+        if (prev.kind === 'card' && targetKind === 'card' && prev.data.id === targetId) {
+          return {
+            kind: 'card',
+            data: {
+              ...prev.data,
+              embeddedLorebook: (prev.data.embeddedLorebook || []).map((e) =>
+                e.uid === uid ? { ...e, enabled } : e,
+              ),
+            },
+          };
+        }
+        return prev;
+      });
+    },
+    [callTool],
+  );
 
   const sendToChat = async (text: string) => {
     const app = appRef.current;
@@ -684,7 +801,330 @@ function AgyTavernApp() {
           </div>
         )}
 
-        {state && tab === 'setup' && (
+        {state && tab === 'setup' && inspector && (
+          <div className="reader-column">
+            <div className="panel-section">
+              <div className="inspector-header">
+                <div className="row">
+                  <button className="btn" onClick={() => setInspector(null)}>
+                    ← 返回设定
+                  </button>
+                  <strong style={{ fontSize: 14 }}>
+                    {inspector.kind === 'card' && `角色卡：${inspector.data.name}`}
+                    {inspector.kind === 'worldbook' && `世界书：${inspector.data.name}`}
+                    {inspector.kind === 'preset' && `预设全文：${inspector.data.name}`}
+                  </strong>
+                </div>
+                <input
+                  type="text"
+                  value={inspectorSearch}
+                  onChange={(e) => setInspectorSearch(e.target.value)}
+                  placeholder="筛选关键词…"
+                  style={{ width: 170 }}
+                />
+              </div>
+
+              {inspector.kind === 'card' && (() => {
+                const c = inspector.data;
+                const q = inspectorSearch.trim().toLowerCase();
+                const fields: Array<{ key: string; label: string; text: string }> = [
+                  { key: 'desc', label: '角色描述 (Description)', text: c.description },
+                  { key: 'pers', label: '性格特征 (Personality)', text: c.personality },
+                  { key: 'scen', label: '背景与场景 (Scenario)', text: c.scenario },
+                  { key: 'sys', label: '卡片系统说明 (System Prompt)', text: c.systemPrompt },
+                  { key: 'phi', label: '卡片尾注 (Post-History)', text: c.postHistoryInstructions },
+                  { key: 'ex', label: '对话范例 (Message Example)', text: c.messageExample },
+                  { key: 'notes', label: '作者备注 (Creator Notes)', text: c.creatorNotes },
+                  { key: 'g0', label: '开场白 #1（默认）', text: c.firstMessage },
+                  ...c.alternateGreetings.map((g, i) => ({
+                    key: `g${i + 1}`,
+                    label: `开场白 #${i + 2}`,
+                    text: g,
+                  })),
+                ].filter((f) => f.text?.trim() && (!q || `${f.label}\n${f.text}`.toLowerCase().includes(q)));
+
+                const lore = (c.embeddedLorebook || []).filter(
+                  (e) =>
+                    !q ||
+                    `${e.comment}\n${e.keys.join(' ')}\n${e.content}`.toLowerCase().includes(q),
+                );
+
+                return (
+                  <>
+                    <div className="row" style={{ marginBottom: 10, fontSize: 12, color: 'var(--text-muted)' }}>
+                      <span className="tag">文本段落 {fields.length}</span>
+                      <span className="tag">内嵌世界书 {(c.embeddedLorebook || []).length} 条</span>
+                      {c.tags?.length > 0 && <span className="tag">标签：{c.tags.join(' / ')}</span>}
+                    </div>
+                    {fields.map((f) => {
+                      const isCollapsed = Boolean(collapsedBlocks[`card:${f.key}`]);
+                      return (
+                        <div key={f.key} className="inspector-section">
+                          <div className="inspector-section-head">
+                            <button
+                              className="module-card-toggle"
+                              onClick={() =>
+                                setCollapsedBlocks((prev) => ({
+                                  ...prev,
+                                  [`card:${f.key}`]: !prev[`card:${f.key}`],
+                                }))
+                              }
+                            >
+                              <span>{isCollapsed ? '▸' : '▾'} {f.label}</span>
+                            </button>
+                            <span className="tag">{f.text.length} 字</span>
+                          </div>
+                          {!isCollapsed && <pre className="inspector-pre">{f.text}</pre>}
+                        </div>
+                      );
+                    })}
+
+                    {lore.length > 0 && (
+                      <>
+                        <h3 style={{ margin: '14px 0 8px' }}>角色卡内嵌世界书（{lore.length} 条）</h3>
+                        {lore.map((entry) => {
+                          const bk = `cardlore:${entry.uid}`;
+                          const isCollapsed = Boolean(collapsedBlocks[bk]);
+                          return (
+                            <div key={entry.uid} className="inspector-section">
+                              <div className="inspector-section-head">
+                                <button
+                                  className="module-card-toggle"
+                                  onClick={() =>
+                                    setCollapsedBlocks((prev) => ({ ...prev, [bk]: !prev[bk] }))
+                                  }
+                                >
+                                  <span>{isCollapsed ? '▸' : '▾'} {entry.comment || `词条 #${entry.uid}`}</span>
+                                </button>
+                                <div className="row">
+                                  <span className={`tag ${entry.constant ? 'gold' : ''}`}>
+                                    {entry.constant ? '常驻' : '关键词触发'}
+                                  </span>
+                                  <span className="tag">{entry.content.length} 字</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={entry.enabled}
+                                    disabled={busy}
+                                    title="启用/停用此词条"
+                                    onChange={(e) => toggleLoreEntry('card', c.id, entry.uid, e.target.checked)}
+                                  />
+                                </div>
+                              </div>
+                              {entry.keys.length > 0 && (
+                                <div className="key-chips">
+                                  {entry.keys.map((k, idx) => (
+                                    <span key={idx} className="key-chip">{k}</span>
+                                  ))}
+                                </div>
+                              )}
+                              {!isCollapsed && <pre className="inspector-pre">{entry.content}</pre>}
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
+                  </>
+                );
+              })()}
+
+              {inspector.kind === 'worldbook' && (() => {
+                const wb = inspector.data;
+                const q = inspectorSearch.trim().toLowerCase();
+                const constantCount = wb.entries.filter((e) => e.constant).length;
+                const enabledCount = wb.entries.filter((e) => e.enabled).length;
+                const filtered = wb.entries.filter(
+                  (e) =>
+                    !q ||
+                    `${e.comment}\n${e.keys.join(' ')}\n${e.content}`.toLowerCase().includes(q),
+                );
+                return (
+                  <>
+                    <div className="row" style={{ marginBottom: 10, justifyContent: 'space-between' }}>
+                      <div className="row" style={{ fontSize: 12 }}>
+                        <span className="tag">共 {wb.entries.length} 条</span>
+                        <span className="tag gold">常驻 {constantCount}</span>
+                        <span className="tag">关键词触发 {wb.entries.length - constantCount}</span>
+                        <span className="tag">已启用 {enabledCount}</span>
+                      </div>
+                      <div className="row">
+                        <button className="btn sm" onClick={() => setCollapsedBlocks({})}>
+                          全部展开
+                        </button>
+                        <button
+                          className="btn sm"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const e of wb.entries) next[`wb:${e.uid}`] = true;
+                            setCollapsedBlocks(next);
+                          }}
+                        >
+                          全部收起
+                        </button>
+                      </div>
+                    </div>
+
+                    {filtered.map((entry) => {
+                      const bk = `wb:${entry.uid}`;
+                      const isCollapsed = Boolean(collapsedBlocks[bk]);
+                      return (
+                        <div key={entry.uid} className="inspector-section">
+                          <div className="inspector-section-head">
+                            <button
+                              className="module-card-toggle"
+                              onClick={() =>
+                                setCollapsedBlocks((prev) => ({ ...prev, [bk]: !prev[bk] }))
+                              }
+                            >
+                              <span>{isCollapsed ? '▸' : '▾'} {entry.comment || `词条 #${entry.uid}`}</span>
+                            </button>
+                            <div className="row">
+                              <span className={`tag ${entry.constant ? 'gold' : ''}`}>
+                                {entry.constant ? '常驻' : '触发'}
+                              </span>
+                              <span className="tag">
+                                {entry.position} · #{entry.order}
+                              </span>
+                              <span className="tag">{entry.content.length} 字</span>
+                              <input
+                                type="checkbox"
+                                checked={entry.enabled}
+                                disabled={busy}
+                                title="启用/停用此词条"
+                                onChange={(e) => toggleLoreEntry('worldbook', wb.id, entry.uid, e.target.checked)}
+                              />
+                            </div>
+                          </div>
+                          {entry.keys.length > 0 && (
+                            <div className="key-chips">
+                              {entry.keys.map((k, idx) => (
+                                <span key={idx} className="key-chip">{k}</span>
+                              ))}
+                            </div>
+                          )}
+                          {!isCollapsed && <pre className="inspector-pre">{entry.content}</pre>}
+                        </div>
+                      );
+                    })}
+                    {filtered.length === 0 && (
+                      <div className="empty-state">没有匹配「{inspectorSearch}」的词条。</div>
+                    )}
+                  </>
+                );
+              })()}
+
+              {inspector.kind === 'preset' && (() => {
+                const livePreset =
+                  state.presets.find((p) => p.id === inspector.data.id) || state.activePreset;
+                const p = inspector.data;
+                const modules = livePreset ? livePreset.modules : p.modules;
+                const q = inspectorSearch.trim().toLowerCase();
+                const coreBlocks = [
+                  { key: 'role', label: '预设总纲 / 导演身份 (personaRolePrompt)', text: p.personaRolePrompt },
+                  { key: 'theater', label: '剧场模式输出契约 (outputContractTheater)', text: p.outputContractTheater },
+                  { key: 'chat', label: 'OOC 聊天输出契约 (outputContractChat)', text: p.outputContractChat },
+                ].filter((b) => b.text?.trim() && (!q || `${b.label}\n${b.text}`.toLowerCase().includes(q)));
+
+                const filteredMods = modules.filter(
+                  (m) => !q || `${m.name}\n${m.category}\n${m.content}`.toLowerCase().includes(q),
+                );
+                return (
+                  <>
+                    <div className="row" style={{ marginBottom: 10, justifyContent: 'space-between' }}>
+                      <div className="row">
+                        <span className="tag">总模块 {modules.length}</span>
+                        <span className="tag gold">已启用 {modules.filter((m) => m.enabled).length}</span>
+                        <span className="tag">
+                          已启用总字数{' '}
+                          {modules.filter((m) => m.enabled).reduce((s, m) => s + m.content.length, 0)} 字
+                        </span>
+                      </div>
+                      <div className="row">
+                        <button className="btn sm" onClick={() => setCollapsedBlocks({})}>
+                          全部展开
+                        </button>
+                        <button
+                          className="btn sm"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const b of coreBlocks) next[`pcore:${b.key}`] = true;
+                            for (const m of modules) next[`pmod:${m.id}`] = true;
+                            setCollapsedBlocks(next);
+                          }}
+                        >
+                          全部收起
+                        </button>
+                      </div>
+                    </div>
+
+                    {coreBlocks.map((b) => {
+                      const bk = `pcore:${b.key}`;
+                      const isCollapsed = Boolean(collapsedBlocks[bk]);
+                      return (
+                        <div key={b.key} className="inspector-section">
+                          <div className="inspector-section-head">
+                            <button
+                              className="module-card-toggle"
+                              onClick={() =>
+                                setCollapsedBlocks((prev) => ({ ...prev, [bk]: !prev[bk] }))
+                              }
+                            >
+                              <span>{isCollapsed ? '▸' : '▾'} {b.label}</span>
+                            </button>
+                            <span className="tag">{b.text.length} 字</span>
+                          </div>
+                          {!isCollapsed && <pre className="inspector-pre">{b.text}</pre>}
+                        </div>
+                      );
+                    })}
+
+                    <h3 style={{ margin: '14px 0 8px' }}>预设模块明细（{filteredMods.length} 个）</h3>
+                    {filteredMods.map((m) => {
+                      const bk = `pmod:${m.id}`;
+                      const isCollapsed = Boolean(collapsedBlocks[bk]);
+                      return (
+                        <div key={m.id} className="inspector-section">
+                          <div className="inspector-section-head">
+                            <button
+                              className="module-card-toggle"
+                              onClick={() =>
+                                setCollapsedBlocks((prev) => ({ ...prev, [bk]: !prev[bk] }))
+                              }
+                            >
+                              <span>{isCollapsed ? '▸' : '▾'} {m.name}</span>
+                            </button>
+                            <div className="row">
+                              <span className="tag">
+                                {m.category} · {m.placement === 'tail' ? '尾注' : '常驻'}
+                              </span>
+                              <span className="tag">{m.content.length} 字</span>
+                              <input
+                                type="checkbox"
+                                checked={m.enabled}
+                                disabled={busy}
+                                title="启用/停用此模块"
+                                onChange={(e) =>
+                                  callTool('rp_app_update_campaign', {
+                                    action: 'toggle_module',
+                                    presetId: p.id,
+                                    moduleId: m.id,
+                                    moduleEnabled: e.target.checked,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                          {!isCollapsed && <pre className="inspector-pre">{m.content}</pre>}
+                        </div>
+                      );
+                    })}
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+
+        {state && tab === 'setup' && !inspector && (
           <div className="reader-column">
             {camp && (
               <div className="panel-section">
@@ -695,54 +1135,86 @@ function AgyTavernApp() {
                   </button>
                 </div>
                 <div style={{ fontSize: 12.5, lineHeight: 1.8 }}>
-                  <div>
-                    <strong>角色卡：</strong>
-                    {state?.activeCard?.name || camp.cardId}{' '}
-                    {state?.activeCard && (
-                      <span className="tag">
-                        共 {1 + state.activeCard.alternateGreetings.length} 个开场白
-                      </span>
-                    )}
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                    <div>
+                      <strong>角色卡：</strong>
+                      {state?.activeCard?.name || camp.cardId}{' '}
+                      {state?.activeCard && (
+                        <span className="tag">
+                          共 {1 + state.activeCard.alternateGreetings.length} 个开场白
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      className="btn sm"
+                      disabled={inspectorLoading}
+                      onClick={() => openInspector('card', camp.cardId)}
+                    >
+                      查看角色卡内容
+                    </button>
                   </div>
-                  <div>
-                    <strong>当前预设：</strong>
-                    {state?.activePreset?.name || '默认'}{' '}
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                    <div>
+                      <strong>当前预设：</strong>
+                      {state?.activePreset?.name || '默认'}{' '}
+                      {state?.activePreset && (
+                        <span className="tag">
+                          已启用 {state.activePreset.modules.filter((m) => m.enabled).length}/
+                          {state.activePreset.modules.length} 模块
+                        </span>
+                      )}
+                    </div>
                     {state?.activePreset && (
-                      <span className="tag">
-                        已启用 {state.activePreset.modules.filter((m) => m.enabled).length}/
-                        {state.activePreset.modules.length} 模块
-                      </span>
+                      <button
+                        className="btn sm"
+                        disabled={inspectorLoading}
+                        onClick={() => openInspector('preset', state.activePreset?.id)}
+                      >
+                        查看预设全文
+                      </button>
                     )}
                   </div>
-                  <div style={{ marginTop: 4 }}>
+                  <div style={{ marginTop: 6 }}>
                     <strong>已挂载世界书（{camp.activeWorldbookIds.length} 本）：</strong>
                     {state?.worldbooks && state.worldbooks.length > 0 ? (
-                      <div className="module-grid" style={{ marginTop: 6 }}>
+                      <div className="module-stack" style={{ marginTop: 6 }}>
                         {state.worldbooks.map((w) => {
                           const attached = camp.activeWorldbookIds.includes(w.id);
                           return (
-                            <label key={w.id} className="module-item">
-                              <span>
-                                <strong>{w.name}</strong>
-                                <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
-                                  {w.entryCount} 条词条 · {attached ? '已挂载到本剧目' : '未挂载'}
+                            <div key={w.id} className="module-card">
+                              <div className="module-card-head">
+                                <span style={{ minWidth: 0, flex: 1 }}>
+                                  <strong>{w.name}</strong>
+                                  <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {w.entryCount} 条词条 · {attached ? '已挂载到本剧目' : '未挂载'}
+                                  </span>
                                 </span>
-                              </span>
-                              <input
-                                type="checkbox"
-                                checked={attached}
-                                disabled={busy}
-                                onChange={(e) => {
-                                  const nextIds = e.target.checked
-                                    ? Array.from(new Set([...camp.activeWorldbookIds, w.id]))
-                                    : camp.activeWorldbookIds.filter((id) => id !== w.id);
-                                  callTool('rp_app_update_campaign', {
-                                    action: 'update',
-                                    activeWorldbookIds: nextIds,
-                                  });
-                                }}
-                              />
-                            </label>
+                                <div className="row">
+                                  <button
+                                    className="btn sm"
+                                    disabled={inspectorLoading}
+                                    onClick={() => openInspector('worldbook', w.id)}
+                                  >
+                                    查看词条
+                                  </button>
+                                  <input
+                                    type="checkbox"
+                                    checked={attached}
+                                    disabled={busy}
+                                    title="挂载/取消挂载到当前剧目"
+                                    onChange={(e) => {
+                                      const nextIds = e.target.checked
+                                        ? Array.from(new Set([...camp.activeWorldbookIds, w.id]))
+                                        : camp.activeWorldbookIds.filter((id) => id !== w.id);
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'update',
+                                        activeWorldbookIds: nextIds,
+                                      });
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            </div>
                           );
                         })}
                       </div>
@@ -811,31 +1283,56 @@ function AgyTavernApp() {
 
             {state?.activePreset && (
               <div className="panel-section">
-                <h3>当前预设模块：{state.activePreset.name}</h3>
-                <div className="module-grid">
-                  {state.activePreset.modules.map((m) => (
-                    <label key={m.id} className="module-item">
-                      <span>
-                        <strong>{m.name}</strong>
-                        <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
-                          {m.category} · {m.placement === 'tail' ? '尾注' : '常驻'}
-                        </span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={m.enabled}
-                        disabled={busy}
-                        onChange={(e) =>
-                          callTool('rp_app_update_campaign', {
-                            action: 'toggle_module',
-                            presetId: state.activePreset?.id,
-                            moduleId: m.id,
-                            moduleEnabled: e.target.checked,
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
+                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                  <h3 style={{ margin: 0 }}>当前预设模块：{state.activePreset.name}</h3>
+                  <button
+                    className="btn sm"
+                    disabled={inspectorLoading}
+                    onClick={() => openInspector('preset', state.activePreset?.id)}
+                  >
+                    查看总纲 / 全部模块
+                  </button>
+                </div>
+                <div className="module-stack">
+                  {state.activePreset.modules.map((m) => {
+                    const isOpen = Boolean(expandedModules[m.id]);
+                    return (
+                      <div key={m.id} className="module-card">
+                        <div className="module-card-head">
+                          <button
+                            className="module-card-toggle"
+                            onClick={() =>
+                              setExpandedModules((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                            }
+                            title="点击展开/收起模块完整内容"
+                          >
+                            <span>{isOpen ? '▾' : '▸'}</span>
+                            <span>
+                              <strong>{m.name}</strong>
+                              <span style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)' }}>
+                                {m.category} · {m.placement === 'tail' ? '尾注' : '常驻'} · {m.content.length} 字
+                              </span>
+                            </span>
+                          </button>
+                          <input
+                            type="checkbox"
+                            checked={m.enabled}
+                            disabled={busy}
+                            title="启用/停用此模块"
+                            onChange={(e) =>
+                              callTool('rp_app_update_campaign', {
+                                action: 'toggle_module',
+                                presetId: state.activePreset?.id,
+                                moduleId: m.id,
+                                moduleEnabled: e.target.checked,
+                              })
+                            }
+                          />
+                        </div>
+                        {isOpen && <pre className="inspector-pre">{m.content}</pre>}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

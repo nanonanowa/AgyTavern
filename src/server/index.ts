@@ -297,7 +297,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['update', 'switch', 'create', 'toggle_module', 'update_ui_config'] },
+          action: {
+            type: 'string',
+            enum: ['update', 'switch', 'create', 'toggle_module', 'toggle_lore_entry', 'update_ui_config'],
+          },
           campaignId: { type: 'string' },
           name: { type: 'string' },
           cardId: { type: 'string' },
@@ -312,6 +315,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           authorsNote: { type: 'string' },
           moduleId: { type: 'string' },
           moduleEnabled: { type: 'boolean' },
+          targetKind: { type: 'string', enum: ['card', 'worldbook'] },
+          targetId: { type: 'string' },
+          uid: { type: 'string' },
+          enabled: { type: 'boolean' },
           fontSizePx: { type: 'number' },
           lineHeight: { type: 'number' },
         },
@@ -357,6 +364,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           archiveMarkdown: { type: 'string' },
           advanceArc: { type: 'boolean' },
           keepTailTurns: { type: 'number' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_inspect_asset',
+      description: 'Read full contents of a character card, worldbook, or preset for inspection in the AgyTavern UI.',
+      inputSchema: {
+        type: 'object',
+        required: ['kind'],
+        properties: {
+          kind: { type: 'string', enum: ['card', 'worldbook', 'preset'] },
+          id: { type: 'string' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -566,6 +586,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             m.id === modId ? { ...m, enabled: Boolean(args.moduleEnabled) } : m,
           );
           store.savePreset(preset);
+        } else if (action === 'toggle_lore_entry') {
+          const targetKind = String(args.targetKind || '');
+          const targetId = String(args.targetId || '');
+          const uid = String(args.uid || '');
+          const enabled = Boolean(args.enabled);
+          if (targetKind === 'worldbook') {
+            const wb = store.getWorldbook(targetId);
+            if (!wb) throw new Error('未找到世界书');
+            wb.entries = wb.entries.map((e) => (e.uid === uid ? { ...e, enabled } : e));
+            store.saveWorldbook(wb);
+          } else if (targetKind === 'card') {
+            const card = store.getCard(targetId);
+            if (!card) throw new Error('未找到角色卡');
+            card.embeddedLorebook = (card.embeddedLorebook || []).map((e) =>
+              e.uid === uid ? { ...e, enabled } : e,
+            );
+            store.saveCard(card);
+          } else {
+            throw new Error(`Unsupported targetKind: ${targetKind}`);
+          }
         } else {
           const camp = getActiveCampaignOrThrow();
           store.saveCampaign({
@@ -670,6 +710,41 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 : '档案已保存（未切新对话）。',
           },
         };
+      }
+
+      case 'rp_app_inspect_asset': {
+        const kind = String(args.kind || '');
+        const cfg = store.getConfig();
+        const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+        const id = typeof args.id === 'string' ? args.id : '';
+
+        if (kind === 'card') {
+          const cardId = id || camp?.cardId || '';
+          const card = cardId ? store.getCard(cardId) : null;
+          if (!card) throw new Error('未找到角色卡');
+          return {
+            content: [{ type: 'text', text: `card:${card.id}` }],
+            structuredContent: { assetKind: 'card', asset: card },
+          };
+        }
+        if (kind === 'worldbook') {
+          const wb = id ? store.getWorldbook(id) : null;
+          if (!wb) throw new Error('未找到世界书');
+          return {
+            content: [{ type: 'text', text: `worldbook:${wb.id}` }],
+            structuredContent: { assetKind: 'worldbook', asset: wb },
+          };
+        }
+        if (kind === 'preset') {
+          const presetId = id || camp?.presetId || cfg.activePresetId || '';
+          const preset = presetId ? store.getPreset(presetId) : null;
+          if (!preset) throw new Error('未找到预设');
+          return {
+            content: [{ type: 'text', text: `preset:${preset.id}` }],
+            structuredContent: { assetKind: 'preset', asset: preset },
+          };
+        }
+        throw new Error(`Unsupported inspect kind: ${kind}`);
       }
 
       default:
