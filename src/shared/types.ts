@@ -147,6 +147,10 @@ export interface StoryTurn {
   tags?: Record<string, string>;
   /** Open structured blocks rendered below prose (status cards, summaries, inner thoughts, etc.) */
   panels?: StoryPanel[];
+  /** Originating Antigravity conversation ID for branch/fork disambiguation */
+  conversationId?: string;
+  /** Snapshot of campaign vars.json right after this turn committed (enables auto-rollback on Revert/Fork) */
+  varsSnapshot?: Record<string, unknown>;
   starred?: boolean;
   starNote?: string;
   folded?: boolean;
@@ -179,6 +183,10 @@ export interface CampaignMeta {
   lastCompactedAt?: string;
   compactionCount: number;
   authorsNote?: string;
+  /** Optional user-pinned conversation timeline ID when viewing multiple Fork branches */
+  pinnedTimelineId?: string;
+  /** Last reconciled timeline head turn ID (used to trigger varsSnapshot rollback on Revert/Fork) */
+  lastSyncedHeadTurnId?: string;
 }
 
 export interface GlobalConfig {

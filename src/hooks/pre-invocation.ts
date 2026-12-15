@@ -3,7 +3,10 @@ import {
   buildPreInvocationTail,
   estimateArcContextTokens,
 } from '../shared/prompt-engine.js';
-import { readTranscriptTelemetry } from '../shared/telemetry.js';
+import {
+  projectArcTurnsForTimeline,
+  readTranscriptTelemetry,
+} from '../shared/telemetry.js';
 import { runPreTurnProcessor } from '../shared/processor.js';
 
 interface PreInvocationPayload {
@@ -66,7 +69,7 @@ export async function runPreInvocation(
     lastInjectedAt: new Date().toISOString(),
   };
 
-  const arcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
+  const storedArcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
   const handoffTail = store.getHandoffTail(campaign.id);
   const archive = store.getArchive(campaign.id);
   const staticChars =
@@ -79,6 +82,43 @@ export async function runPreInvocation(
     payload.transcriptPath || convState.transcriptPath,
     payload.conversationId,
   );
+  // Project turns strictly onto this conversation's live transcript (Fork / Revert aware!)
+  const arcTurns = liveTelemetry
+    ? projectArcTurnsForTimeline(storedArcTurns, liveTelemetry.committedRefs)
+    : storedArcTurns;
+
+  // Automatic rollback on Revert / Fork:
+  // 1) Restore campaign vars.json to the surviving head turn's varsSnapshot
+  if (liveTelemetry) {
+    const headTurn = arcTurns[arcTurns.length - 1];
+    const headId = headTurn?.id || '__root__';
+    if (campaign.lastSyncedHeadTurnId && campaign.lastSyncedHeadTurnId !== headId) {
+      if (headTurn?.varsSnapshot) {
+        store.saveCampaignVars(campaign.id, headTurn.varsSnapshot);
+      } else if (!headTurn) {
+        store.saveCampaignVars(campaign.id, {});
+      }
+      store.saveCampaign({ ...campaign, lastSyncedHeadTurnId: headId });
+    }
+    // 2) Prune dynamic lore entries that were ONLY triggered in reverted future turns.
+    // If transcript already ends with the current USER_INPUT, currentTurnNum === totalUserTurns;
+    // otherwise (async flush before current USER_INPUT hits disk), currentTurnNum === totalUserTurns + 1.
+    const currentTurnNum =
+      liveTelemetry.lastRecordType === 'USER_INPUT'
+        ? liveTelemetry.totalUserTurns
+        : liveTelemetry.totalUserTurns + 1;
+    if (currentTurnNum > 0 && currentTurnNum <= convState.turnCounter) {
+      const pruned: Record<string, number> = {};
+      for (const [k, turnNum] of Object.entries(convState.injectedLoreUids)) {
+        if (turnNum === 0 || turnNum < currentTurnNum) {
+          pruned[k] = turnNum;
+        }
+      }
+      convState.injectedLoreUids = pruned;
+      convState.turnCounter = Math.max(0, currentTurnNum - 1);
+    }
+  }
+
   const estimatedTokens =
     liveTelemetry && liveTelemetry.realContextTokens > 0
       ? liveTelemetry.realContextTokens

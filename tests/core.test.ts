@@ -10,7 +10,12 @@ import {
   collectAllLoreEntries,
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../src/shared/prompt-engine.js';
-import { readTranscriptTelemetry } from '../src/shared/telemetry.js';
+import {
+  discoverCampaignTimelines,
+  parseCommittedRefFromText,
+  projectArcTurnsForTimeline,
+  readTranscriptTelemetry,
+} from '../src/shared/telemetry.js';
 import {
   applyPostExtractTagRules,
   applyPostRegexRules,
@@ -410,6 +415,240 @@ describe('AgyTavern Core & Hooks', () => {
       expect(tagDraft.panels[0].content).toBe('小结');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-aligns Fork/Revert timelines via transcript.jsonl, rolls back varsSnapshot, and prunes reverted lore dedup', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-fork-'));
+    const brainRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-brain-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'fork_card',
+        name: '测试主角',
+        description: '主角设定',
+        personality: '',
+        scenario: '',
+        firstMessage: '开场白',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: [
+          {
+            uid: 'lore_t1',
+            comment: '一楼触发词条',
+            content: '第一楼的秘密线索。',
+            keys: ['铜钥匙'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 10,
+            position: 'in_chat',
+            depth: 1,
+            useRegex: false,
+          },
+          {
+            uid: 'lore_t2',
+            comment: '二楼触发词条',
+            content: '第二楼的秘密机关。',
+            keys: ['红宝石'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 20,
+            position: 'in_chat',
+            depth: 1,
+            useRegex: false,
+          },
+        ],
+        importedAt: new Date().toISOString(),
+      });
+
+      const camp = store.createCampaign({ name: '分支测试局', cardId: card.id });
+
+      // 1. parseCommittedRefFromText supports both [id:...] and legacy floor-only text
+      expect(
+        parseCommittedRefFromText('✦ 第 #2 楼已落笔至侧边栏（第 1 段，正文模式）。 [id:turn_abc123]', 12),
+      ).toEqual({ turnId: 'turn_abc123', floor: 2, stepIndex: 12 });
+      expect(
+        parseCommittedRefFromText('✦ 第 #3 楼已落笔至侧边栏（第 1 幕，正文模式）。', 18),
+      ).toEqual({ floor: 3, stepIndex: 18 });
+
+      // 2. Append two original turns and a forked alternate #2 turn into append-only JSONL
+      const t1 = store.appendTurn(
+        camp.id,
+        {
+          mode: 'theater',
+          userMessage: '拿起铜钥匙',
+          game: '铜钥匙冰凉。',
+          options: [],
+          comment: '',
+          conversationId: 'conv-orig-1111',
+          varsSnapshot: { hp: 100, clue: 'key' },
+        },
+        1,
+      );
+      const t2Orig = store.appendTurn(
+        camp.id,
+        {
+          mode: 'theater',
+          userMessage: '触碰红宝石',
+          game: '原分支：红宝石触发了陷阱！',
+          options: [],
+          comment: '',
+          conversationId: 'conv-orig-1111',
+          varsSnapshot: { hp: 60, clue: 'trap' },
+        },
+        2,
+      );
+      const t2Fork = store.appendTurn(
+        camp.id,
+        {
+          mode: 'theater',
+          userMessage: '绕开红宝石',
+          game: '分支线：你安全穿过暗门。',
+          options: [],
+          comment: '',
+          conversationId: 'conv-fork-2222',
+          varsSnapshot: { hp: 100, clue: 'door' },
+        },
+        2,
+      );
+
+      // Simulate latest committed vars on disk being t2Orig (hp: 60)
+      store.saveCampaignVars(camp.id, { hp: 60, clue: 'trap' });
+      store.saveCampaign({ ...camp, lastSyncedHeadTurnId: t2Orig.id });
+
+      // Write two conversations into brainRoot: original (has t1 + t2Orig) and fork (has t1 + t2Fork)
+      const origDir = path.join(brainRoot, 'conv-orig-1111', '.system_generated', 'logs');
+      const forkDir = path.join(brainRoot, 'conv-fork-2222', '.system_generated', 'logs');
+      fs.mkdirSync(origDir, { recursive: true });
+      fs.mkdirSync(forkDir, { recursive: true });
+
+      const headerLine = JSON.stringify({
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content: `[AgyTavern · 当前剧目：${camp.name} | 第 1 段]`,
+      });
+      const origTranscript = path.join(origDir, 'transcript.jsonl');
+      fs.writeFileSync(
+        origTranscript,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '拿起铜钥匙' }),
+          headerLine,
+          JSON.stringify({ step_index: 2, type: 'GENERIC', content: `✦ 第 #1 楼已落笔至侧边栏 [id:${t1.id}]` }),
+          JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '触碰红宝石' }),
+          JSON.stringify({ step_index: 4, type: 'GENERIC', content: `✦ 第 #2 楼已落笔至侧边栏 [id:${t2Orig.id}]` }),
+        ].join('\n'),
+        'utf8',
+      );
+      const forkTranscript = path.join(forkDir, 'transcript.jsonl');
+      fs.writeFileSync(
+        forkTranscript,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '拿起铜钥匙' }),
+          headerLine,
+          JSON.stringify({ step_index: 2, type: 'GENERIC', content: `✦ 第 #1 楼已落笔至侧边栏 [id:${t1.id}]` }),
+          JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '绕开红宝石' }),
+          JSON.stringify({ step_index: 4, type: 'GENERIC', content: `✦ 第 #2 楼已落笔至侧边栏 [id:${t2Fork.id}]` }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      // 3. Auto-discover both timelines even when hook-state only knows about orig
+      const timelines = discoverCampaignTimelines(
+        camp,
+        {
+          conversations: {
+            'conv-orig-1111': {
+              campaignId: camp.id,
+              arcNumber: 1,
+              injectedLoreUids: {},
+              turnCounter: 2,
+              lastInjectedAt: new Date().toISOString(),
+              transcriptPath: origTranscript,
+            },
+          },
+        },
+        brainRoot,
+      );
+      expect(timelines.map((t) => t.conversationId).sort()).toEqual([
+        'conv-fork-2222',
+        'conv-orig-1111',
+      ]);
+
+      // 4. Projection cleanly separates orig vs fork and honors pendingTurnIds
+      const stored = store.readArcTurns(camp.id, 1);
+      expect(stored.length).toBe(3);
+      const origTel = timelines.find((t) => t.conversationId === 'conv-orig-1111')!;
+      const forkTel = timelines.find((t) => t.conversationId === 'conv-fork-2222')!;
+      expect(projectArcTurnsForTimeline(stored, origTel.committedRefs).map((t) => t.id)).toEqual([
+        t1.id,
+        t2Orig.id,
+      ]);
+      expect(projectArcTurnsForTimeline(stored, forkTel.committedRefs).map((t) => t.id)).toEqual([
+        t1.id,
+        t2Fork.id,
+      ]);
+      // Revert projection (only t1 survives) + pendingTurnId flush-race guard
+      expect(
+        projectArcTurnsForTimeline(stored, [{ turnId: t1.id, floor: 1, stepIndex: 2 }], [t2Fork.id]).map(
+          (t) => t.id,
+        ),
+      ).toEqual([t1.id, t2Fork.id]);
+
+      // 5. Simulate Revert on origTranscript back to after t1, then user sends new Turn 2 mentioning 铜钥匙 + 红宝石:
+      // Pre-seed hook-state as if Turn 1 injected lore_t1 and Turn 2 injected lore_t2
+      store.saveHookState({
+        conversations: {
+          'conv-orig-1111': {
+            campaignId: camp.id,
+            arcNumber: 1,
+            injectedLoreUids: {
+              [`card:${card.id}:lore_t1`]: 1,
+              [`card:${card.id}:lore_t2`]: 2,
+            },
+            turnCounter: 2,
+            lastInjectedAt: new Date().toISOString(),
+            transcriptPath: origTranscript,
+          },
+        },
+      });
+      // Truncate origTranscript to t1 + new USER_INPUT #2 (reverted t2Orig!)
+      fs.writeFileSync(
+        origTranscript,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '拿起铜钥匙' }),
+          headerLine,
+          JSON.stringify({ step_index: 2, type: 'GENERIC', content: `✦ 第 #1 楼已落笔至侧边栏 [id:${t1.id}]` }),
+          JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '再次检查铜钥匙和红宝石' }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      const preAfterRevert = await runPreInvocation(
+        {
+          conversationId: 'conv-orig-1111',
+          invocationNum: 0,
+          lastUserInput: '再次检查铜钥匙和红宝石',
+          transcriptPath: origTranscript,
+        },
+        tmpRoot,
+      );
+      const tailText = preAfterRevert.injectSteps?.[0]?.systemMessage.systemMessage || '';
+      // vars.json MUST have automatically rolled back from t2Orig (hp: 60) to t1 (hp: 100)!
+      expect(store.getCampaignVars(camp.id)).toEqual({ hp: 100, clue: 'key' });
+      // lore_t1 (from surviving Turn 1) MUST remain deduplicated; lore_t2 (from reverted Turn 2) MUST re-trigger!
+      expect(tailText).not.toContain('第一楼的秘密线索');
+      expect(tailText).toContain('第二楼的秘密机关');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(brainRoot, { recursive: true, force: true });
     }
   });
 });

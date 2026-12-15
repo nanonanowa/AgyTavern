@@ -22,9 +22,14 @@ import {
   estimateArcContextTokens,
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../shared/prompt-engine.js';
-import { readTranscriptTelemetry, type LiveTranscriptTelemetry } from '../shared/telemetry.js';
+import {
+  discoverCampaignTimelines,
+  projectArcTurnsForTimeline,
+  type CampaignTimelineSummary,
+  type LiveTranscriptTelemetry,
+} from '../shared/telemetry.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
-import type { RpMode, StoryPanel, StoryTurn } from '../shared/types.js';
+import type { CampaignMeta, RpMode, StoryPanel, StoryTurn } from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
@@ -34,6 +39,81 @@ const store = new TavernStore();
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
 let cachedCatalog: { at: number; value: ReturnType<typeof scanStCatalog> } | null = null;
 const ST_CATALOG_TTL_MS = 15_000;
+// Short-lived in-memory guard so a turn committed milliseconds ago shows before transcript.jsonl flushes
+const PENDING_COMMIT_TTL_MS = 8_000;
+const pendingCommitsByConv = new Map<string, Array<{ turnId: string; at: number }>>();
+
+function recordPendingCommit(convId: string, turnId: string): void {
+  const now = Date.now();
+  const prev = (pendingCommitsByConv.get(convId) || []).filter(
+    (x) => now - x.at < PENDING_COMMIT_TTL_MS,
+  );
+  prev.push({ turnId, at: now });
+  pendingCommitsByConv.set(convId, prev);
+}
+
+function getPendingCommitIds(convId: string): string[] {
+  const now = Date.now();
+  const alive = (pendingCommitsByConv.get(convId) || []).filter(
+    (x) => now - x.at < PENDING_COMMIT_TTL_MS,
+  );
+  if (alive.length > 0) pendingCommitsByConv.set(convId, alive);
+  else pendingCommitsByConv.delete(convId);
+  return alive.map((x) => x.turnId);
+}
+
+function resolveCampaignTimeline(
+  campaign: CampaignMeta,
+  extraPendingTurnId?: string,
+): {
+  activeTimeline: LiveTranscriptTelemetry | null;
+  timelines: CampaignTimelineSummary[];
+  projectedArcTurns: StoryTurn[];
+  storedArcTurns: StoryTurn[];
+} {
+  const storedArcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
+  const hookState = store.getHookState();
+  const allTimelines = discoverCampaignTimelines(campaign, hookState);
+
+  const activeTimeline =
+    (campaign.pinnedTimelineId
+      ? allTimelines.find((t) => t.conversationId === campaign.pinnedTimelineId)
+      : undefined) ||
+    allTimelines[0] ||
+    null;
+
+  let projectedArcTurns = storedArcTurns;
+  if (activeTimeline) {
+    const pending = getPendingCommitIds(activeTimeline.conversationId);
+    if (extraPendingTurnId && !pending.includes(extraPendingTurnId)) {
+      pending.push(extraPendingTurnId);
+    }
+    projectedArcTurns = projectArcTurnsForTimeline(
+      storedArcTurns,
+      activeTimeline.committedRefs,
+      pending,
+    );
+  }
+
+  const timelines: CampaignTimelineSummary[] = allTimelines.map((t) => {
+    const turns = projectArcTurnsForTimeline(
+      storedArcTurns,
+      t.committedRefs,
+      getPendingCommitIds(t.conversationId),
+    );
+    return {
+      conversationId: t.conversationId,
+      transcriptPath: t.transcriptPath,
+      mtimeMs: t.mtimeMs,
+      committedCount: turns.length,
+      totalUserTurns: t.totalUserTurns,
+      lastFloor: turns.length > 0 ? turns[turns.length - 1].floor : null,
+      isActive: activeTimeline?.conversationId === t.conversationId,
+    };
+  });
+
+  return { activeTimeline, timelines, projectedArcTurns, storedArcTurns };
+}
 
 function getStCatalog(forceRefresh = false): ReturnType<typeof scanStCatalog> {
   const now = Date.now();
@@ -72,7 +152,9 @@ function readReaderHtmlCached(): string {
   return html;
 }
 
-function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
+function buildStatePayload(
+  opts: { forceCatalogRefresh?: boolean; extraPendingTurnId?: string } = {},
+) {
   const config = store.getConfig();
   const campaigns = store.listCampaigns();
   const activeCampaign = config.activeCampaignId
@@ -89,10 +171,15 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     null;
 
   const arcNumbers = activeCampaign ? store.listArcNumbers(activeCampaign.id) : [];
-  const currentArcTurns = activeCampaign
-    ? store.readArcTurns(activeCampaign.id, activeCampaign.arcNumber)
-    : [];
+  const timelineInfo = activeCampaign
+    ? resolveCampaignTimeline(activeCampaign, opts.extraPendingTurnId)
+    : null;
+  const currentArcTurns = timelineInfo ? timelineInfo.projectedArcTurns : [];
+  const storedArcTurnCount = timelineInfo ? timelineInfo.storedArcTurns.length : 0;
   const allTurns = activeCampaign ? store.readAllTurns(activeCampaign.id) : [];
+  const archivedTurns = allTurns.filter(
+    (t) => activeCampaign && t.arc < activeCampaign.arcNumber,
+  );
   const archive = activeCampaign ? store.getArchive(activeCampaign.id) : '';
   const archiveDraft = activeCampaign ? store.getArchiveDraft(activeCampaign.id) : '';
   const handoffTail = activeCampaign ? store.getHandoffTail(activeCampaign.id) : [];
@@ -103,23 +190,7 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  let liveTelemetry: LiveTranscriptTelemetry | null = null;
-  if (activeCampaign) {
-    const hookState = store.getHookState();
-    const matchingConvs = Object.entries(hookState.conversations || {})
-      .filter(
-        ([, c]) =>
-          c.campaignId === activeCampaign.id && c.arcNumber === activeCampaign.arcNumber,
-      )
-      .sort((a, b) => (b[1].lastInjectedAt || '').localeCompare(a[1].lastInjectedAt || ''));
-    for (const [convId, convMeta] of matchingConvs) {
-      const tel = readTranscriptTelemetry(convMeta.transcriptPath, convId);
-      if (tel) {
-        liveTelemetry = tel;
-        break;
-      }
-    }
-  }
+  const liveTelemetry = timelineInfo?.activeTimeline || null;
 
   const fallbackEstimatedTokens = activeCampaign
     ? estimateArcContextTokens(staticChars, currentArcTurns, handoffTail)
@@ -150,10 +221,11 @@ function buildStatePayload(opts: { forceCatalogRefresh?: boolean } = {}) {
     presets,
     arcNumbers,
     currentArcTurns,
-    totalFloorCount: allTurns.length,
-    archivedTurnsPreview: allTurns
-      .filter((t) => activeCampaign && t.arc < activeCampaign.arcNumber)
-      .slice(-40),
+    storedArcTurnCount,
+    timelines: timelineInfo?.timelines || [],
+    activeTimelineId: liveTelemetry?.conversationId || null,
+    totalFloorCount: archivedTurns.length + currentArcTurns.length,
+    archivedTurnsPreview: archivedTurns.slice(-40),
     archive,
     archiveDraft,
     handoffTail,
@@ -357,6 +429,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               'create',
               'new_run',
               'delete_campaign',
+              'switch_timeline',
               'switch_preset',
               'delete_preset',
               'toggle_module',
@@ -368,6 +441,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             ],
           },
           campaignId: { type: 'string' },
+          timelineId: { type: 'string' },
           name: { type: 'string' },
           cardId: { type: 'string' },
           presetId: { type: 'string' },
@@ -416,6 +490,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['floor'],
         properties: {
           floor: { type: 'number' },
+          turnId: { type: 'string' },
           starred: { type: 'boolean' },
           starNote: { type: 'string' },
           folded: { type: 'boolean' },
@@ -425,7 +500,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'rp_app_commit_archive',
-      description: 'Approve and save the 6-dim archive, snapshot previous archive, prepare handoff tail, and advance Arc.',
+      description: 'Approve and save the archive, snapshot previous archive, prepare handoff tail, and advance segment.',
       inputSchema: {
         type: 'object',
         required: ['archiveMarkdown'],
@@ -433,6 +508,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           archiveMarkdown: { type: 'string' },
           advanceArc: { type: 'boolean' },
           keepTailTurns: { type: 'number' },
+          warnTokenK: { type: 'number' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -519,6 +595,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           (camp.presetId ? store.getPreset(camp.presetId) : null) ||
           (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
 
+        // Reconcile active timeline before computing nextFloor & post-commit vars
+        const timelineInfo = resolveCampaignTimeline(camp);
+        const liveTurns = timelineInfo.projectedArcTurns;
+        const prevHead = liveTurns[liveTurns.length - 1];
+        const prevHeadId = prevHead?.id || '__root__';
+        if (camp.lastSyncedHeadTurnId && camp.lastSyncedHeadTurnId !== prevHeadId) {
+          if (prevHead?.varsSnapshot) {
+            store.saveCampaignVars(camp.id, prevHead.varsSnapshot);
+          } else if (!prevHead) {
+            store.saveCampaignVars(camp.id, {});
+          }
+        }
+        const archivedMaxFloor = store
+          .readAllTurns(camp.id)
+          .filter((t) => t.arc < camp.arcNumber)
+          .reduce((m, t) => Math.max(m, t.floor), 0);
+        const nextFloor = prevHead ? prevHead.floor + 1 : archivedMaxFloor + 1;
+
         const processed = await runPostCommitProcessor({
           store,
           campaign: camp,
@@ -540,17 +634,34 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           },
         });
 
-        const turn = store.appendTurn(camp.id, {
-          mode: processed.draft.mode,
-          userMessage: processed.draft.userMessage,
-          game: processed.draft.game,
-          options: processed.draft.options,
-          comment: processed.draft.comment,
-          ...(processed.draft.commentLabel ? { commentLabel: processed.draft.commentLabel } : {}),
-          ...(processed.draft.status ? { status: processed.draft.status } : {}),
-          ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
-          ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
+        const turn = store.appendTurn(
+          camp.id,
+          {
+            mode: processed.draft.mode,
+            userMessage: processed.draft.userMessage,
+            game: processed.draft.game,
+            options: processed.draft.options,
+            comment: processed.draft.comment,
+            ...(processed.draft.commentLabel ? { commentLabel: processed.draft.commentLabel } : {}),
+            ...(processed.draft.status ? { status: processed.draft.status } : {}),
+            ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
+            ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
+            ...(timelineInfo.activeTimeline
+              ? { conversationId: timelineInfo.activeTimeline.conversationId }
+              : {}),
+            ...(Object.keys(processed.vars).length > 0 ? { varsSnapshot: processed.vars } : {}),
+          },
+          nextFloor,
+        );
+
+        store.saveCampaign({
+          ...camp,
+          lastSyncedHeadTurnId: turn.id,
+          ...(timelineInfo.activeTimeline ? { pinnedTimelineId: undefined } : {}),
         });
+        if (timelineInfo.activeTimeline) {
+          recordPendingCommit(timelineInfo.activeTimeline.conversationId, turn.id);
+        }
 
         const badge = [
           turn.status?.location,
@@ -561,12 +672,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ]
           .filter(Boolean)
           .join(' · ');
-        const state = buildStatePayload();
+        const state = buildStatePayload({ extraPendingTurnId: turn.id });
         return {
           content: [
             {
               type: 'text',
-              text: `✦ 第 #${turn.floor} 楼已落笔至侧边栏（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}）`,
+              text: `✦ 第 #${turn.floor} 楼已落笔至侧边栏（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}） [id:${turn.id}]`,
             },
           ],
           structuredContent: { ...state, focusTab: 'reader', lastCommittedFloor: turn.floor },
@@ -730,6 +841,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const targetId = String(args.campaignId || '').trim();
           if (!targetId) throw new Error('campaignId 不能为空');
           store.deleteCampaign(targetId);
+        } else if (action === 'switch_timeline') {
+          const camp = getActiveCampaignOrThrow();
+          const timelineId = typeof args.timelineId === 'string' ? args.timelineId.trim() : '';
+          store.saveCampaign({
+            ...camp,
+            pinnedTimelineId: timelineId || undefined,
+          });
         } else if (action === 'switch_preset') {
           const presetId = String(args.presetId || '').trim();
           const preset = presetId ? store.getPreset(presetId) : null;
@@ -877,11 +995,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_toggle_floor_meta': {
         const camp = getActiveCampaignOrThrow();
         const floor = Number(args.floor);
-        store.updateTurnMeta(camp.id, floor, {
-          ...(typeof args.starred === 'boolean' ? { starred: args.starred } : {}),
-          ...(typeof args.starNote === 'string' ? { starNote: args.starNote } : {}),
-          ...(typeof args.folded === 'boolean' ? { folded: args.folded } : {}),
-        });
+        const turnId = typeof args.turnId === 'string' ? args.turnId : undefined;
+        store.updateTurnMeta(
+          camp.id,
+          floor,
+          {
+            ...(typeof args.starred === 'boolean' ? { starred: args.starred } : {}),
+            ...(typeof args.starNote === 'string' ? { starNote: args.starNote } : {}),
+            ...(typeof args.folded === 'boolean' ? { folded: args.folded } : {}),
+          },
+          turnId,
+        );
         const state = buildStatePayload();
         return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
       }
@@ -890,9 +1014,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const camp = getActiveCampaignOrThrow();
         const markdown = String(args.archiveMarkdown || '').trim();
         if (!markdown) throw new Error('档案内容不能为空');
+        if (typeof args.warnTokenK === 'number' && Number.isFinite(args.warnTokenK)) {
+          store.saveCampaign({ ...camp, warnTokenK: args.warnTokenK });
+        }
+        const timelineInfo = resolveCampaignTimeline(camp);
         const res = store.commitArchiveAndAdvanceArc(camp.id, markdown, {
           advanceArc: args.advanceArc !== false,
           keepTailTurns: typeof args.keepTailTurns === 'number' ? args.keepTailTurns : undefined,
+          turnsOverride: timelineInfo.projectedArcTurns,
         });
         const state = buildStatePayload();
         return {

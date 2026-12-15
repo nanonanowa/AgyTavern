@@ -23,17 +23,25 @@
         user-select: none;
       }
       .agy-init-orb {
-        width: 44px;
-        height: 44px;
+        position: relative;
+        width: 48px;
+        height: 48px;
         border-radius: 50%;
-        border: 2px solid rgba(217, 168, 108, 0.25);
-        border-top-color: #d9a86c;
+        background: rgba(217, 168, 108, 0.14);
         display: flex;
         align-items: center;
         justify-content: center;
         color: #d9a86c;
-        font-size: 18px;
-        animation: agy-spin 1.1s linear infinite;
+        font-size: 20px;
+      }
+      .agy-init-orb::after {
+        content: '';
+        position: absolute;
+        inset: -3px;
+        border-radius: 50%;
+        border: 2px solid rgba(217, 168, 108, 0.22);
+        border-top-color: #d9a86c;
+        animation: agy-spin 1s linear infinite;
       }
       .agy-init-title {
         font-size: 15px;

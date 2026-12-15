@@ -402,11 +402,14 @@ export class TavernStore {
   appendTurn(
     campaignId: string,
     turnInput: Omit<StoryTurn, 'id' | 'floor' | 'arc' | 'timestamp'>,
+    explicitFloor?: number,
   ): StoryTurn {
     const meta = this.getCampaign(campaignId);
     if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
     const all = this.readAllTurns(campaignId);
-    const nextFloor = all.length > 0 ? Math.max(...all.map((t) => t.floor)) + 1 : 1;
+    const fallbackFloor = all.length > 0 ? Math.max(...all.map((t) => t.floor)) + 1 : 1;
+    const nextFloor =
+      typeof explicitFloor === 'number' && explicitFloor >= 1 ? explicitFloor : fallbackFloor;
     const turn: StoryTurn = {
       id: `turn_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       floor: nextFloor,
@@ -425,10 +428,13 @@ export class TavernStore {
     campaignId: string,
     floor: number,
     patch: { starred?: boolean; starNote?: string; folded?: boolean },
+    turnId?: string,
   ): StoryTurn | null {
     for (const arc of this.listArcNumbers(campaignId)) {
       const turns = this.readArcTurns(campaignId, arc);
-      const idx = turns.findIndex((t) => t.floor === floor);
+      const idx = turnId
+        ? turns.findIndex((t) => t.id === turnId)
+        : turns.findIndex((t) => t.floor === floor);
       if (idx !== -1) {
         turns[idx] = { ...turns[idx], ...patch };
         if (patch.starred === false) delete turns[idx].starNote;
@@ -511,7 +517,7 @@ export class TavernStore {
   commitArchiveAndAdvanceArc(
     campaignId: string,
     approvedArchiveMarkdown: string,
-    options?: { advanceArc?: boolean; keepTailTurns?: number },
+    options?: { advanceArc?: boolean; keepTailTurns?: number; turnsOverride?: StoryTurn[] },
   ): { meta: CampaignMeta; tailCount: number; snapshotPath: string } {
     const meta = this.getCampaign(campaignId);
     if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
@@ -531,9 +537,9 @@ export class TavernStore {
     this.clearArchiveDraft(campaignId);
 
     const keepN = Math.max(0, Math.min(100, options?.keepTailTurns ?? meta.keepTailTurns));
-    const allTurns = this.readAllTurns(campaignId);
+    const sourceTurns = options?.turnsOverride ?? this.readAllTurns(campaignId);
     const tail: HandoffTailTurn[] = keepN > 0
-      ? allTurns.slice(-keepN).map((t) => ({
+      ? sourceTurns.slice(-keepN).map((t) => ({
           floor: t.floor,
           arc: t.arc,
           mode: t.mode,
@@ -550,7 +556,8 @@ export class TavernStore {
       arcNumber: shouldAdvance ? meta.arcNumber + 1 : meta.arcNumber,
       keepTailTurns: keepN,
       lastCompactedAt: new Date().toISOString(),
-      compactionCount: (meta.compactionCount || 0) + 1,
+      compactionCount: shouldAdvance ? (meta.compactionCount || 0) + 1 : meta.compactionCount,
+      ...(shouldAdvance ? { pinnedTimelineId: undefined, lastSyncedHeadTurnId: undefined } : {}),
     });
 
     return { meta: updated, tailCount: tail.length, snapshotPath };

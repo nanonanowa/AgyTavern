@@ -6,6 +6,29 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
+import { RpMarkdown } from './markdown';
+
+function substituteGreetingMacros(text: string, userName?: string, charName?: string): string {
+  const u = (userName || 'User').trim() || 'User';
+  const c = (charName || '').trim();
+  return text
+    .replace(/\{\{user\}\}/gi, u)
+    .replace(/\{\{char\}\}/gi, c || '{{char}}');
+}
+
+interface ToastMsg {
+  text: string;
+  kind: 'info' | 'ok' | 'error';
+}
+
+interface TimelineSummary {
+  conversationId: string;
+  mtimeMs: number;
+  committedCount: number;
+  totalUserTurns: number;
+  lastFloor: number | null;
+  isActive: boolean;
+}
 
 type TabKey = 'reader' | 'archive' | 'setup' | 'logs';
 
@@ -147,6 +170,7 @@ interface StudioState {
     compactionCount: number;
     lastCompactedAt?: string;
     authorsNote?: string;
+    pinnedTimelineId?: string;
   } | null;
   activeCard: {
     id: string;
@@ -174,6 +198,9 @@ interface StudioState {
   }>;
   arcNumbers: number[];
   currentArcTurns: TurnItem[];
+  storedArcTurnCount?: number;
+  timelines?: TimelineSummary[];
+  activeTimelineId?: string | null;
   totalFloorCount: number;
   archivedTurnsPreview: TurnItem[];
   archive: string;
@@ -208,15 +235,21 @@ function AgyTavernApp() {
   const floorElsRef = useRef<Record<string, HTMLDivElement | null>>({});
   const railDotElsRef = useRef<Record<string, HTMLButtonElement | null>>({});
   const readerEndRef = useRef<HTMLDivElement | null>(null);
-  const prevTurnCountRef = useRef(0);
+  const prevFloorCtxRef = useRef({ campId: '', timelineId: '', count: 0, lastId: '' });
   const flashTimerRef = useRef<number | undefined>(undefined);
+  const confirmTimerRef = useRef<number | undefined>(undefined);
   const [connected, setConnected] = useState(false);
   const [loadPhase, setLoadPhase] = useState<'connecting' | 'syncing' | 'ready' | 'error'>('connecting');
   const [canSendMessage, setCanSendMessage] = useState(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
   const [busy, setBusy] = useState(false);
-  const [toast, setToast] = useState('');
+  const [sendingChat, setSendingChat] = useState(false);
+  const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [unreadFloorNum, setUnreadFloorNum] = useState<number | null>(null);
+  const [editingNoteTurnId, setEditingNoteTurnId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
   const [archiveEditor, setArchiveEditor] = useState('');
   const [userNameDraft, setUserNameDraft] = useState('User');
   const [userPersonaDraft, setUserPersonaDraft] = useState('');
@@ -243,18 +276,75 @@ function AgyTavernApp() {
   const prevDraftLenRef = useRef(0);
   const hasStateRef = useRef(false);
 
+  const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
+    setToast({ text, kind });
+  }, []);
+
+  useEffect(() => {
+    if (!toast || toast.kind === 'error') return;
+    const t = window.setTimeout(() => setToast(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  const requestConfirm = useCallback(
+    (key: string, onConfirmed: () => void) => {
+      if (confirmKey === key) {
+        if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current);
+        setConfirmKey(null);
+        onConfirmed();
+      } else {
+        setConfirmKey(key);
+        if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = window.setTimeout(() => setConfirmKey(null), 3200);
+      }
+    },
+    [confirmKey],
+  );
+
+  const copyText = useCallback(
+    async (text: string, okMsg = '已复制到剪贴板') => {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(okMsg, 'ok');
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          showToast(okMsg, 'ok');
+        } catch {
+          showToast('复制失败，请手动选中复制', 'error');
+        } finally {
+          document.body.removeChild(ta);
+        }
+      }
+    },
+    [showToast],
+  );
+
   const applyIncomingState = useCallback((next: StudioState | undefined, isPoll = false) => {
     if (!next || typeof next !== 'object') return;
     hasStateRef.current = true;
     setLoadPhase('ready');
+    const turns = next.currentArcTurns || [];
     const sig = JSON.stringify({
       camp: next.activeCampaign?.id,
       arc: next.activeCampaign?.arcNumber,
       mode: next.activeCampaign?.mode,
       greeting: next.activeCampaign?.greetingIndex,
       wbIds: next.activeCampaign?.activeWorldbookIds,
+      pinnedTl: next.activeCampaign?.pinnedTimelineId || '',
+      activeTl: next.activeTimelineId || '',
+      timelines: (next.timelines || []).map((t) => `${t.conversationId}:${t.committedCount}:${t.lastFloor}`),
+      storedArc: next.storedArcTurnCount || 0,
       floors: next.totalFloorCount,
-      lastId: next.currentArcTurns?.[next.currentArcTurns.length - 1]?.id,
+      turnSig: turns.map((t) => `${t.id}:${t.starred ? 1 : 0}:${t.folded ? 1 : 0}:${t.starNote?.length || 0}`).join(','),
+      fontSize: next.config?.fontSizePx,
+      lineHeight: next.config?.lineHeight,
       draftLen: next.archiveDraft?.length || 0,
       archLen: next.archive?.length || 0,
       cards: next.cards?.length || 0,
@@ -273,7 +363,7 @@ function AgyTavernApp() {
     setState(next);
     if (!isPoll) {
       if (next.focusTab) setTab(next.focusTab);
-      if (next.toast) setToast(next.toast);
+      if (next.toast) showToast(next.toast, 'ok');
       setArchiveEditor(next.archiveDraft || next.archive || next.sixDimTemplate || '');
       if (next.activeCampaign) {
         setUserNameDraft(next.activeCampaign.userName || 'User');
@@ -285,7 +375,7 @@ function AgyTavernApp() {
     } else if (next.archiveDraft && next.archiveDraft.length !== prevDraftLen) {
       setArchiveEditor(next.archiveDraft);
     }
-  }, []);
+  }, [showToast]);
 
   const callTool = useCallback(
     async (name: string, args: Record<string, unknown> = {}) => {
@@ -298,13 +388,13 @@ function AgyTavernApp() {
         if (sc) applyIncomingState(sc);
         return res;
       } catch (err) {
-        setToast(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [applyIncomingState],
+    [applyIncomingState, showToast],
   );
 
   useEffect(() => {
@@ -343,19 +433,19 @@ function AgyTavernApp() {
               if (sc) applyIncomingState(sc);
             } catch (err) {
               setLoadPhase('error');
-              setToast(`读取状态失败：${err instanceof Error ? err.message : String(err)}`);
+              showToast(`读取状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
             }
           }, 120);
         }
       })
       .catch((err) => {
         setLoadPhase('error');
-        setToast(`连接宿主失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`连接宿主失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       });
     return () => {
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
     };
-  }, [applyIncomingState]);
+  }, [applyIncomingState, showToast]);
 
   useEffect(() => {
     if (!connected) return;
@@ -375,39 +465,90 @@ function AgyTavernApp() {
   }, [connected, applyIncomingState]);
 
   useEffect(() => {
-    const count = state?.currentArcTurns?.length || 0;
-    if (tab === 'reader' && count > prevTurnCountRef.current && count > 0) {
-      readerEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }
-    prevTurnCountRef.current = count;
-  }, [tab, state?.currentArcTurns?.length]);
+    const campId = state?.activeCampaign?.id || '';
+    const timelineId = state?.activeTimelineId || '';
+    const turns = state?.currentArcTurns || [];
+    const count = turns.length;
+    const lastTurn = count > 0 ? turns[count - 1] : null;
+    const lastId = lastTurn?.id || '';
+    const prev = prevFloorCtxRef.current;
 
-  const openInspector = useCallback(async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    setInspectorLoading(true);
-    setInspectorSearch('');
-    setCollapsedBlocks({});
-    try {
-      const res = await app.callServerTool({
-        name: 'rp_app_inspect_asset',
-        arguments: id ? { kind, id } : { kind },
-      });
-      const sc = (res as { structuredContent?: { assetKind?: string; asset?: unknown } })
-        ?.structuredContent;
-      if (sc?.assetKind === 'card' && sc.asset) {
-        setInspector({ kind: 'card', data: sc.asset as FullCardAsset });
-      } else if (sc?.assetKind === 'worldbook' && sc.asset) {
-        setInspector({ kind: 'worldbook', data: sc.asset as FullWorldbookAsset });
-      } else if (sc?.assetKind === 'preset' && sc.asset) {
-        setInspector({ kind: 'preset', data: sc.asset as FullPresetAsset });
-      }
-    } catch (err) {
-      setToast(`读取详情失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setInspectorLoading(false);
+    if (campId !== prev.campId || timelineId !== prev.timelineId) {
+      setUnfoldedFloors({});
+      setUnreadFloorNum(null);
+      setEditingNoteTurnId(null);
+      prevFloorCtxRef.current = { campId, timelineId, count, lastId };
+      return;
     }
-  }, []);
+
+    if (count > prev.count && lastTurn && lastId !== prev.lastId) {
+      const scroller = mainScrollRef.current;
+      const nearBottom =
+        !scroller ||
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 220;
+      if (tab === 'reader' && nearBottom) {
+        const el = floorElsRef.current[`floor-${lastTurn.floor}`];
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else {
+          readerEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        }
+        setUnreadFloorNum(null);
+      } else if (tab === 'reader') {
+        setUnreadFloorNum(lastTurn.floor);
+      }
+    }
+    prevFloorCtxRef.current = { campId, timelineId, count, lastId };
+  }, [tab, state?.activeCampaign?.id, state?.activeTimelineId, state?.currentArcTurns]);
+
+  const openInspector = useCallback(
+    async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
+      const app = appRef.current;
+      if (!app) return;
+      setInspectorLoading(true);
+      setInspectorSearch('');
+      setCollapsedBlocks({});
+      try {
+        const res = await app.callServerTool({
+          name: 'rp_app_inspect_asset',
+          arguments: id ? { kind, id } : { kind },
+        });
+        const sc = (res as { structuredContent?: { assetKind?: string; asset?: unknown } })
+          ?.structuredContent;
+        if (sc?.assetKind === 'card' && sc.asset) {
+          const card = sc.asset as FullCardAsset;
+          if ((card.embeddedLorebook?.length || 0) > 5) {
+            const initCollapsed: Record<string, boolean> = {};
+            for (const e of card.embeddedLorebook || []) initCollapsed[`cardlore:${e.uid}`] = true;
+            setCollapsedBlocks(initCollapsed);
+          }
+          setInspector({ kind: 'card', data: card });
+        } else if (sc?.assetKind === 'worldbook' && sc.asset) {
+          const wb = sc.asset as FullWorldbookAsset;
+          if (wb.entries.length > 5) {
+            const initCollapsed: Record<string, boolean> = {};
+            for (const e of wb.entries) initCollapsed[`wb:${e.uid}`] = true;
+            setCollapsedBlocks(initCollapsed);
+          }
+          setInspector({ kind: 'worldbook', data: wb });
+        } else if (sc?.assetKind === 'preset' && sc.asset) {
+          const pr = sc.asset as FullPresetAsset;
+          if (pr.modules.length > 8) {
+            const initCollapsed: Record<string, boolean> = {};
+            for (const m of pr.modules) initCollapsed[`pmod:${m.id}`] = true;
+            setCollapsedBlocks(initCollapsed);
+          }
+          setInspector({ kind: 'preset', data: pr });
+        }
+        mainScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+      } catch (err) {
+        showToast(`读取详情失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      } finally {
+        setInspectorLoading(false);
+      }
+    },
+    [showToast],
+  );
 
   const toggleLoreEntry = useCallback(
     async (targetKind: 'card' | 'worldbook', targetId: string, uid: string, enabled: boolean) => {
@@ -449,16 +590,20 @@ function AgyTavernApp() {
   const sendToChat = async (text: string) => {
     const app = appRef.current;
     if (!app || !canSendMessage) {
-      setToast('当前全屏视图不支持直接发消息，请在对话右侧边栏中使用此按钮。');
+      await copyText(text, '当前全屏视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话');
       return;
     }
+    if (sendingChat) return;
+    setSendingChat(true);
     try {
       await app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text }],
       });
     } catch (err) {
-      setToast(`发送失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      window.setTimeout(() => setSendingChat(false), 600);
     }
   };
 
@@ -472,12 +617,15 @@ function AgyTavernApp() {
   const fontSize = state?.config?.fontSizePx || 15;
   const lineHeight = state?.config?.lineHeight || 1.8;
 
-  const greetingText =
+  const rawGreetingText =
     state?.activeCard && camp
       ? camp.greetingIndex > 0 && state.activeCard.alternateGreetings[camp.greetingIndex - 1]
         ? state.activeCard.alternateGreetings[camp.greetingIndex - 1]
         : state.activeCard.firstMessage
       : '';
+  const greetingText = rawGreetingText
+    ? substituteGreetingMacros(rawGreetingText, camp?.userName, state?.activeCard?.name)
+    : '';
 
   const navItems: Array<{
     key: string;
@@ -500,7 +648,8 @@ function AgyTavernApp() {
   if (camp && state?.currentArcTurns) {
     for (const t of state.currentArcTurns) {
       const badgeParts = [t.starred ? '★' : '', t.status?.location, t.status?.mood].filter(Boolean);
-      const rawPreview = t.status?.summary || t.userMessage || t.game || '';
+      const rawPreview =
+        (t.starNote ? `★ ${t.starNote}` : '') || t.status?.summary || t.userMessage || t.game || '';
       navItems.push({
         key: `floor-${t.floor}`,
         label: `#${t.floor}`,
@@ -512,6 +661,7 @@ function AgyTavernApp() {
       });
     }
   }
+  const navItemsKeySig = navItems.map((n) => n.key).join(',');
   const showFloorRail = Boolean(state && tab === 'reader' && camp && navItems.length >= 2);
   const currentActiveKey =
     (activeNavKey && navItems.some((n) => n.key === activeNavKey) ? activeNavKey : '') ||
@@ -532,30 +682,33 @@ function AgyTavernApp() {
     if (!showFloorRail) return;
     const scroller = mainScrollRef.current;
     if (!scroller) return;
+    const keys = navItemsKeySig ? navItemsKeySig.split(',') : [];
     let raf = 0;
     const updateActive = () => {
       raf = 0;
       const scrollerRect = scroller.getBoundingClientRect();
       const anchorY = scrollerRect.top + Math.min(140, scrollerRect.height * 0.28);
-      let bestKey = navItems[0]?.key || '';
+      let bestKey = keys[0] || '';
       let bestDist = Number.POSITIVE_INFINITY;
-      for (const item of navItems) {
-        const el = floorElsRef.current[item.key];
+      for (const k of keys) {
+        const el = floorElsRef.current[k];
         if (!el) continue;
         const rect = el.getBoundingClientRect();
-        // Prefer the section spanning anchorY; otherwise nearest top
         if (rect.top <= anchorY && rect.bottom >= anchorY) {
-          bestKey = item.key;
+          bestKey = k;
           bestDist = 0;
           break;
         }
         const dist = Math.abs(rect.top - anchorY);
         if (dist < bestDist) {
           bestDist = dist;
-          bestKey = item.key;
+          bestKey = k;
         }
       }
       if (bestKey) setActiveNavKey(bestKey);
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120) {
+        setUnreadFloorNum(null);
+      }
     };
     const onScroll = () => {
       if (!raf) raf = window.requestAnimationFrame(updateActive);
@@ -566,7 +719,7 @@ function AgyTavernApp() {
       scroller.removeEventListener('scroll', onScroll);
       if (raf) window.cancelAnimationFrame(raf);
     };
-  }, [showFloorRail, state?.currentArcTurns?.length, greetingText]);
+  }, [showFloorRail, camp?.id, state?.activeTimelineId, navItemsKeySig]);
 
   useEffect(() => {
     if (!showFloorRail || !currentActiveKey) return;
@@ -716,9 +869,9 @@ function AgyTavernApp() {
       </div>
 
       {toast && (
-        <div className="toast-bar">
-          <span>{toast}</span>
-          <button className="icon-btn" onClick={() => setToast('')}>
+        <div className={`toast-bar ${toast.kind !== 'info' ? toast.kind : ''}`}>
+          <span>{toast.text}</span>
+          <button className="icon-btn" onClick={() => setToast(null)}>
             ×
           </button>
         </div>
@@ -788,8 +941,9 @@ function AgyTavernApp() {
                   </div>
                   <div className="row">
                     <button
-                      className="btn"
+                      className="btn sm"
                       disabled={busy}
+                      title="缩小字号"
                       onClick={() =>
                         callTool('rp_app_update_campaign', {
                           action: 'update_ui_config',
@@ -799,9 +953,13 @@ function AgyTavernApp() {
                     >
                       A-
                     </button>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)', minWidth: 26, textAlign: 'center' }}>
+                      {fontSize}
+                    </span>
                     <button
-                      className="btn"
+                      className="btn sm"
                       disabled={busy}
+                      title="放大字号"
                       onClick={() =>
                         callTool('rp_app_update_campaign', {
                           action: 'update_ui_config',
@@ -811,9 +969,24 @@ function AgyTavernApp() {
                     >
                       A+
                     </button>
+                    <button
+                      className="btn sm"
+                      disabled={busy}
+                      title="循环切换行距（1.6 紧凑 / 1.8 适中 / 2.0 舒展）"
+                      onClick={() => {
+                        const nextLh = lineHeight < 1.7 ? 1.8 : lineHeight < 1.9 ? 2.0 : 1.6;
+                        callTool('rp_app_update_campaign', {
+                          action: 'update_ui_config',
+                          lineHeight: nextLh,
+                        });
+                      }}
+                    >
+                      行距 {lineHeight.toFixed(1)}
+                    </button>
                     {canSendMessage && (
                       <button
-                        className={`btn ${meterPct >= 85 ? 'primary' : ''}`}
+                        className={`btn sm ${meterPct >= 85 ? 'primary' : ''}`}
+                        disabled={busy || sendingChat}
                         onClick={() => sendToChat('/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。')}
                         title="上下文变长时，随时在当前热缓存会话中发起 RP 压缩（支持场景中途无痕断点）"
                       >
@@ -822,6 +995,40 @@ function AgyTavernApp() {
                     )}
                   </div>
                 </div>
+
+                {((state?.timelines && state.timelines.length >= 2) ||
+                  ((state?.storedArcTurnCount || 0) > (state?.currentArcTurns?.length || 0))) && (
+                  <div className="timeline-bar">
+                    <span>
+                      🌿 时间线对齐：当前显示 <strong>{state?.currentArcTurns?.length || 0}</strong> 楼
+                      {(state?.storedArcTurnCount || 0) > (state?.currentArcTurns?.length || 0)
+                        ? `（已自动隐藏 ${(state?.storedArcTurnCount || 0) - (state?.currentArcTurns?.length || 0)} 条回滚/其他分支楼层）`
+                        : ''}
+                    </span>
+                    {state?.timelines && state.timelines.length >= 2 && (
+                      <select
+                        disabled={busy}
+                        value={camp.pinnedTimelineId || ''}
+                        title="在原对话与 Fork 分支之间切换阅读视图（默认为自动跟随最新对话）"
+                        style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        onChange={(e) =>
+                          callTool('rp_app_update_campaign', {
+                            action: 'switch_timeline',
+                            timelineId: e.target.value,
+                          })
+                        }
+                      >
+                        <option value="">自动跟随最新对话</option>
+                        {state.timelines.map((tl, idx) => (
+                          <option key={tl.conversationId} value={tl.conversationId}>
+                            分支 {idx + 1}（{tl.conversationId.slice(0, 8)} · {tl.committedCount} 楼
+                            {tl.lastFloor ? ` · 至 #${tl.lastFloor}` : ''}）
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
 
                 {canSendMessage &&
                   state?.activePreset?.quickActions &&
@@ -848,18 +1055,21 @@ function AgyTavernApp() {
                 {state?.campaignVars && Object.keys(state.campaignVars).length > 0 && (
                   <details className="vars-drawer">
                     <summary>
-                      <span>
+                      <span className="vars-drawer-title">
                         📊 剧目持久化状态变量（{Object.keys(state.campaignVars).length} 项）
                       </span>
                       <button
-                        className="btn sm"
+                        className={`btn sm ${confirmKey === 'vars:clear' ? 'danger' : ''}`}
                         disabled={busy}
                         onClick={(e) => {
                           e.preventDefault();
-                          callTool('rp_app_update_campaign', { action: 'update_vars', vars: {} });
+                          e.stopPropagation();
+                          requestConfirm('vars:clear', () =>
+                            callTool('rp_app_update_campaign', { action: 'update_vars', vars: {} }),
+                          );
                         }}
                       >
-                        清空
+                        {confirmKey === 'vars:clear' ? '确认清空？' : '清空'}
                       </button>
                     </summary>
                     <pre>{JSON.stringify(state.campaignVars, null, 2)}</pre>
@@ -899,9 +1109,11 @@ function AgyTavernApp() {
                         </select>
                       )}
                     </div>
-                    <div className="prose" style={{ fontSize, lineHeight }}>
-                      {greetingText}
-                    </div>
+                    <RpMarkdown
+                      className="prose"
+                      style={{ fontSize, lineHeight }}
+                      text={greetingText}
+                    />
                   </div>
                 )}
 
@@ -924,31 +1136,40 @@ function AgyTavernApp() {
                 )}
 
                 {state?.handoffTail && state.handoffTail.length > 0 && (
-                  <div className="floor-card opening">
-                    <div className="floor-header">
-                      <span className="tag">已自动衔接上次压缩保留的最近 {state.handoffTail.length} 轮原文（可在「归档日志」查看）</span>
-                    </div>
+                  <div className="handoff-banner">
+                    <span>
+                      已自动衔接上次压缩保留的最近 <strong>{state.handoffTail.length}</strong> 轮原文
+                    </span>
+                    <button className="btn sm" onClick={() => setTab('logs')}>
+                      查看归档日志 →
+                    </button>
                   </div>
                 )}
 
                 {state?.currentArcTurns.map((turn, idx) => {
-                  const isLast = idx === (state.currentArcTurns.length - 1);
+                  const isLast = idx === state.currentArcTurns.length - 1;
+                  const isTempUnfolded = Boolean(turn.folded && unfoldedFloors[turn.floor]);
                   const isFolded = Boolean(turn.folded && !unfoldedFloors[turn.floor]);
+                  const isEditingNote = editingNoteTurnId === turn.id;
                   return (
                     <div
                       key={turn.id}
                       ref={(el) => {
                         floorElsRef.current[`floor-${turn.floor}`] = el;
                       }}
-                      className={`floor-card ${flashNavKey === `floor-${turn.floor}` ? 'flash-target' : ''}`}
+                      className={`floor-card ${turn.mode === 'chat' ? 'ooc-floor' : ''} ${
+                        turn.starred ? 'starred-floor' : ''
+                      } ${flashNavKey === `floor-${turn.floor}` ? 'flash-target' : ''}`}
                     >
                       <div className="floor-header">
                         <div className="floor-meta">
                           <span className="tag gold">#{turn.floor}</span>
                           <span className="tag">第 {turn.arc} 段</span>
                           {turn.mode === 'chat' && <span className="tag">OOC</span>}
+                          {turn.status?.timeOfDay && <span className="tag">🕒 {turn.status.timeOfDay}</span>}
                           {turn.status?.location && <span className="tag">📍 {turn.status.location}</span>}
                           {turn.status?.mood && <span className="tag">💭 {turn.status.mood}</span>}
+                          {turn.status?.outfit && <span className="tag">👔 {turn.status.outfit}</span>}
                           {turn.tags &&
                             Object.entries(turn.tags).map(([k, v]) => (
                               <span key={k} className="tag">
@@ -958,11 +1179,19 @@ function AgyTavernApp() {
                         </div>
                         <div className="floor-actions">
                           <button
+                            className="icon-btn"
+                            onClick={() => copyText(turn.game, `已复制第 #${turn.floor} 楼正文`)}
+                            title="复制本楼正文"
+                          >
+                            复制
+                          </button>
+                          <button
                             className={`icon-btn ${turn.starred ? 'on' : ''}`}
                             disabled={busy}
                             onClick={() =>
                               callTool('rp_app_toggle_floor_meta', {
                                 floor: turn.floor,
+                                turnId: turn.id,
                                 starred: !turn.starred,
                               })
                             }
@@ -970,21 +1199,114 @@ function AgyTavernApp() {
                           >
                             {turn.starred ? '★ 已标星' : '☆ 标星'}
                           </button>
-                          <button
-                            className={`icon-btn ${turn.folded ? 'on' : ''}`}
-                            disabled={busy}
-                            onClick={() =>
-                              callTool('rp_app_toggle_floor_meta', {
-                                floor: turn.floor,
-                                folded: !turn.folded,
-                              })
-                            }
-                            title="视觉折叠本楼（保留上下文缓存）"
-                          >
-                            {turn.folded ? '已折叠' : '折叠'}
-                          </button>
+                          {isTempUnfolded ? (
+                            <>
+                              <button
+                                className="icon-btn"
+                                onClick={() =>
+                                  setUnfoldedFloors((prev) => ({ ...prev, [turn.floor]: false }))
+                                }
+                                title="重新收起此楼"
+                              >
+                                收起
+                              </button>
+                              <button
+                                className="icon-btn on"
+                                disabled={busy}
+                                onClick={() =>
+                                  callTool('rp_app_toggle_floor_meta', {
+                                    floor: turn.floor,
+                                    turnId: turn.id,
+                                    folded: false,
+                                  })
+                                }
+                                title="取消本楼的持久化折叠状态"
+                              >
+                                取消折叠
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className={`icon-btn ${turn.folded ? 'on' : ''}`}
+                              disabled={busy}
+                              onClick={() =>
+                                callTool('rp_app_toggle_floor_meta', {
+                                  floor: turn.floor,
+                                  turnId: turn.id,
+                                  folded: !turn.folded,
+                                })
+                              }
+                              title="视觉折叠本楼（保留上下文缓存）"
+                            >
+                              {turn.folded ? '已折叠' : '折叠'}
+                            </button>
+                          )}
                         </div>
                       </div>
+
+                      {turn.starred && (
+                        <div className="star-note-row">
+                          {isEditingNote ? (
+                            <>
+                              <input
+                                type="text"
+                                value={noteDraft}
+                                onChange={(e) => setNoteDraft(e.target.value)}
+                                placeholder="写一句标星批注（例如：这里 OOC 了 / 文风很棒）…"
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    setEditingNoteTurnId(null);
+                                    callTool('rp_app_toggle_floor_meta', {
+                                      floor: turn.floor,
+                                      turnId: turn.id,
+                                      starred: true,
+                                      starNote: noteDraft.trim(),
+                                    });
+                                  } else if (e.key === 'Escape') {
+                                    setEditingNoteTurnId(null);
+                                  }
+                                }}
+                                autoFocus
+                              />
+                              <button
+                                className="btn sm primary"
+                                disabled={busy}
+                                onClick={() => {
+                                  setEditingNoteTurnId(null);
+                                  callTool('rp_app_toggle_floor_meta', {
+                                    floor: turn.floor,
+                                    turnId: turn.id,
+                                    starred: true,
+                                    starNote: noteDraft.trim(),
+                                  });
+                                }}
+                              >
+                                保存
+                              </button>
+                              <button className="btn sm" onClick={() => setEditingNoteTurnId(null)}>
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <span style={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}>
+                                {turn.starNote
+                                  ? `★ 批注：${turn.starNote}`
+                                  : '★ 已标星（可添加批注，改卡助手会重点审阅）'}
+                              </span>
+                              <button
+                                className="btn sm"
+                                onClick={() => {
+                                  setNoteDraft(turn.starNote || '');
+                                  setEditingNoteTurnId(turn.id);
+                                }}
+                              >
+                                {turn.starNote ? '编辑批注' : '+ 批注'}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
 
                       {isFolded ? (
                         <button
@@ -994,14 +1316,19 @@ function AgyTavernApp() {
                             setUnfoldedFloors((prev) => ({ ...prev, [turn.floor]: true }))
                           }
                         >
-                          ▸ 已视觉折叠第 #{turn.floor} 楼（{turn.status?.summary || turn.userMessage.slice(0, 48) || '点击展开'}）
+                          <span>
+                            ▸ 已视觉折叠第 #{turn.floor} 楼（
+                            {turn.status?.summary || turn.userMessage.slice(0, 48) || '点击展开'}）
+                          </span>
                         </button>
                       ) : (
                         <>
                           {turn.userMessage && <div className="user-quote">{turn.userMessage}</div>}
-                          <div className="prose" style={{ fontSize, lineHeight }}>
-                            {turn.game}
-                          </div>
+                          <RpMarkdown
+                            className="prose"
+                            style={{ fontSize, lineHeight }}
+                            text={turn.game}
+                          />
                           {turn.panels && turn.panels.length > 0 && (
                             <div className="turn-panels">
                               {turn.panels.map((panel, pi) =>
@@ -1010,7 +1337,7 @@ function AgyTavernApp() {
                                     <div className="turn-panel-summary" style={{ cursor: 'default' }}>
                                       {panel.title}
                                     </div>
-                                    <div className="turn-panel-body">{panel.content}</div>
+                                    <RpMarkdown className="turn-panel-body" text={panel.content} />
                                   </div>
                                 ) : (
                                   <details
@@ -1019,7 +1346,7 @@ function AgyTavernApp() {
                                     open={!panel.defaultCollapsed}
                                   >
                                     <summary className="turn-panel-summary">{panel.title}</summary>
-                                    <div className="turn-panel-body">{panel.content}</div>
+                                    <RpMarkdown className="turn-panel-body" text={panel.content} />
                                   </details>
                                 ),
                               )}
@@ -1030,7 +1357,7 @@ function AgyTavernApp() {
                               <div className="comment-label">
                                 {turn.commentLabel || state?.activePreset?.commentLabel || '💬 导演备注'}
                               </div>
-                              <div>{turn.comment}</div>
+                              <RpMarkdown text={turn.comment} />
                             </div>
                           )}
                           {isLast && turn.options.length > 0 && (
@@ -1039,10 +1366,12 @@ function AgyTavernApp() {
                                 <button
                                   key={oi}
                                   className="option-btn"
+                                  disabled={busy || sendingChat}
                                   onClick={() => sendToChat(opt)}
-                                  title={canSendMessage ? '点击直接发送此选项到对话' : '复制/参考此选项'}
+                                  title={canSendMessage ? '点击直接发送此选项到对话' : '点击复制此选项'}
                                 >
-                                  {opt}
+                                  <span>{opt}</span>
+                                  <span className="option-arrow">{canSendMessage ? '→' : '复制'}</span>
                                 </button>
                               ))}
                             </div>
@@ -1122,6 +1451,7 @@ function AgyTavernApp() {
                       archiveMarkdown: archiveEditor,
                       advanceArc: false,
                       keepTailTurns: keepTailDraft,
+                      warnTokenK: warnKDraft,
                     })
                   }
                 >
@@ -1135,6 +1465,7 @@ function AgyTavernApp() {
                       archiveMarkdown: archiveEditor,
                       advanceArc: true,
                       keepTailTurns: keepTailDraft,
+                      warnTokenK: warnKDraft,
                     })
                   }
                 >
@@ -1582,17 +1913,19 @@ function AgyTavernApp() {
                         </button>
                         {state.presets.length > 1 && (
                           <button
-                            className="btn sm"
+                            className={`btn sm ${confirmKey === `preset:${state.activePreset.id}` ? 'danger' : ''}`}
                             disabled={busy}
                             title="仅删除 AgyTavern 内保存的该预设副本，不影响 SillyTavern 原文件"
                             onClick={() =>
-                              callTool('rp_app_update_campaign', {
-                                action: 'delete_preset',
-                                presetId: state.activePreset?.id,
-                              })
+                              requestConfirm(`preset:${state.activePreset!.id}`, () =>
+                                callTool('rp_app_update_campaign', {
+                                  action: 'delete_preset',
+                                  presetId: state.activePreset?.id,
+                                }),
+                              )
                             }
                           >
-                            移除
+                            {confirmKey === `preset:${state.activePreset.id}` ? '确认移除？' : '移除'}
                           </button>
                         )}
                       </div>
@@ -1622,30 +1955,19 @@ function AgyTavernApp() {
                                     查看词条
                                   </button>
                                   <button
-                                    className="btn sm"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'toggle_worldbook',
-                                        worldbookId: w.id,
-                                        attached: !attached,
-                                      })
-                                    }
-                                  >
-                                    {attached ? '取消挂载' : '挂载'}
-                                  </button>
-                                  <button
-                                    className="btn sm"
+                                    className={`btn sm ${confirmKey === `wb:${w.id}` ? 'danger' : ''}`}
                                     disabled={busy}
                                     title="仅删除 AgyTavern 内导入的副本，不影响 SillyTavern 原文件"
                                     onClick={() =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'delete_worldbook',
-                                        worldbookId: w.id,
-                                      })
+                                      requestConfirm(`wb:${w.id}`, () =>
+                                        callTool('rp_app_update_campaign', {
+                                          action: 'delete_worldbook',
+                                          worldbookId: w.id,
+                                        }),
+                                      )
                                     }
                                   >
-                                    移除
+                                    {confirmKey === `wb:${w.id}` ? '确认移除？' : '移除'}
                                   </button>
                                   <input
                                     type="checkbox"
@@ -1690,30 +2012,34 @@ function AgyTavernApp() {
                         )}
                       </div>
                       <div className="row">
-                        <button
-                          className="btn sm"
-                          disabled={inspectorLoading}
-                          onClick={() => openInspector('card', group.cardId)}
-                        >
-                          查看角色卡
-                        </button>
-                        <button
-                          className="btn sm primary"
-                          disabled={busy}
-                          onClick={() => {
-                            if (camp && camp.cardId === group.cardId) {
-                              callTool('rp_app_update_campaign', { action: 'new_run' });
-                            } else {
-                              callTool('rp_app_update_campaign', {
-                                action: 'create',
-                                cardId: group.cardId,
-                                name: `${group.cardName} #${group.runs.length + 1}`,
-                              });
-                            }
-                          }}
-                        >
-                          + 新开一局
-                        </button>
+                        {group.cardId !== '__unknown__' && (
+                          <button
+                            className="btn sm"
+                            disabled={inspectorLoading}
+                            onClick={() => openInspector('card', group.cardId)}
+                          >
+                            查看角色卡
+                          </button>
+                        )}
+                        {group.cardId !== '__unknown__' && (
+                          <button
+                            className="btn sm primary"
+                            disabled={busy}
+                            onClick={() => {
+                              if (camp && camp.cardId === group.cardId) {
+                                callTool('rp_app_update_campaign', { action: 'new_run' });
+                              } else {
+                                callTool('rp_app_update_campaign', {
+                                  action: 'create',
+                                  cardId: group.cardId,
+                                  name: `${group.cardName} #${group.runs.length + 1}`,
+                                });
+                              }
+                            }}
+                          >
+                            + 新开一局
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="card-run-list">
@@ -1760,16 +2086,18 @@ function AgyTavernApp() {
                                 )}
                                 {(state?.campaigns.length || 0) > 1 && (
                                   <button
-                                    className="btn sm"
+                                    className={`btn sm ${confirmKey === `camp:${run.id}` ? 'danger' : ''}`}
                                     disabled={busy}
                                     onClick={() =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'delete_campaign',
-                                        campaignId: run.id,
-                                      })
+                                      requestConfirm(`camp:${run.id}`, () =>
+                                        callTool('rp_app_update_campaign', {
+                                          action: 'delete_campaign',
+                                          campaignId: run.id,
+                                        }),
+                                      )
                                     }
                                   >
-                                    删除
+                                    {confirmKey === `camp:${run.id}` ? '确认删除？' : '删除'}
                                   </button>
                                 )}
                               </div>
@@ -2004,7 +2332,7 @@ function AgyTavernApp() {
                 </>
               ) : (
                 <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  未检测到只读 SillyTavern 目录（容器内默认挂载 `/mnt/st-data`）。
+                  未检测到只读 SillyTavern 目录（容器内默认挂载 <code>/mnt/st-data</code>）。
                 </p>
               )}
             </div>
@@ -2014,7 +2342,10 @@ function AgyTavernApp() {
         {state && tab === 'logs' && (
           <div className="reader-column">
             <div className="panel-section">
-              <h3>历史压缩归档日志（共 {state?.totalFloorCount || 0} 楼，支持模型原生 `rp_recall_floors` 闪回）</h3>
+              <h3>
+                历史压缩归档日志（共 {state?.totalFloorCount || 0} 楼，支持模型原生{' '}
+                <code>rp_recall_floors</code> 闪回）
+              </h3>
               <input
                 type="text"
                 value={logSearch}
@@ -2026,22 +2357,53 @@ function AgyTavernApp() {
                 .filter(
                   (t) =>
                     !logSearch.trim() ||
-                    `${t.userMessage}\n${t.game}\n${t.comment}`
+                    `${t.userMessage}\n${t.game}\n${t.comment}\n${t.starNote || ''}`
                       .toLowerCase()
                       .includes(logSearch.trim().toLowerCase()),
                 )
                 .map((t) => (
-                  <div key={t.id} className="floor-card" style={{ marginBottom: 10 }}>
+                  <div
+                    key={t.id}
+                    className={`floor-card ${t.mode === 'chat' ? 'ooc-floor' : ''} ${
+                      t.starred ? 'starred-floor' : ''
+                    }`}
+                    style={{ marginBottom: 10 }}
+                  >
                     <div className="floor-header">
                       <span className="tag gold">
                         第 {t.arc} 段 · #{t.floor} {t.starred ? '★' : ''}
                       </span>
                       <span>{t.timestamp.slice(0, 16)}</span>
                     </div>
+                    {t.starNote && (
+                      <div className="star-note-row">
+                        <span>★ 批注：{t.starNote}</span>
+                      </div>
+                    )}
                     {t.userMessage && <div className="user-quote">{t.userMessage}</div>}
-                    <div className="prose" style={{ fontSize: 13, lineHeight: 1.65 }}>
-                      {t.game}
-                    </div>
+                    <RpMarkdown
+                      className="prose"
+                      style={{ fontSize: 13, lineHeight: 1.65 }}
+                      text={t.game}
+                    />
+                    {t.panels && t.panels.length > 0 && (
+                      <div className="turn-panels">
+                        {t.panels.map((panel, pi) => (
+                          <details key={panel.key || pi} className="turn-panel">
+                            <summary className="turn-panel-summary">{panel.title}</summary>
+                            <RpMarkdown className="turn-panel-body" text={panel.content} />
+                          </details>
+                        ))}
+                      </div>
+                    )}
+                    {t.comment && (
+                      <div className="comment-box">
+                        <div className="comment-label">
+                          {t.commentLabel || state?.activePreset?.commentLabel || '💬 导演备注'}
+                        </div>
+                        <RpMarkdown text={t.comment} />
+                      </div>
+                    )}
                   </div>
                 ))}
               {(!state?.archivedTurnsPreview || state.archivedTurnsPreview.length === 0) && (
@@ -2051,6 +2413,19 @@ function AgyTavernApp() {
           </div>
         )}
         </div>
+
+        {tab === 'reader' && unreadFloorNum !== null && (
+          <button
+            className="new-floor-pill"
+            onClick={() => {
+              const target = `floor-${unreadFloorNum}`;
+              setUnreadFloorNum(null);
+              jumpToNavKey(target);
+            }}
+          >
+            ↓ 新楼 #{unreadFloorNum}
+          </button>
+        )}
 
         {showFloorRail && (
           <nav className="floor-rail" aria-label="楼层快速导航">
