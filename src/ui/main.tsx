@@ -1197,20 +1197,44 @@ function AgyTavernApp() {
                                   >
                                     查看词条
                                   </button>
+                                  <button
+                                    className="btn sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'toggle_worldbook',
+                                        worldbookId: w.id,
+                                        attached: !attached,
+                                      })
+                                    }
+                                  >
+                                    {attached ? '取消挂载' : '挂载'}
+                                  </button>
+                                  <button
+                                    className="btn sm"
+                                    disabled={busy}
+                                    title="仅删除 AgyTavern 内导入的副本，不影响 SillyTavern 原文件"
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'delete_worldbook',
+                                        worldbookId: w.id,
+                                      })
+                                    }
+                                  >
+                                    移除
+                                  </button>
                                   <input
                                     type="checkbox"
                                     checked={attached}
                                     disabled={busy}
                                     title="挂载/取消挂载到当前剧目"
-                                    onChange={(e) => {
-                                      const nextIds = e.target.checked
-                                        ? Array.from(new Set([...camp.activeWorldbookIds, w.id]))
-                                        : camp.activeWorldbookIds.filter((id) => id !== w.id);
+                                    onChange={(e) =>
                                       callTool('rp_app_update_campaign', {
-                                        action: 'update',
-                                        activeWorldbookIds: nextIds,
-                                      });
-                                    }}
+                                        action: 'toggle_worldbook',
+                                        worldbookId: w.id,
+                                        attached: e.target.checked,
+                                      })
+                                    }
                                   />
                                 </div>
                               </div>
@@ -1417,15 +1441,32 @@ function AgyTavernApp() {
                             {w.name}{' '}
                             {isMounted && <span className="tag gold">✓ 已挂载</span>}
                           </span>
-                          <button
-                            className="btn"
-                            disabled={busy}
-                            onClick={() =>
-                              callTool('rp_app_import_st', { kind: 'worldbook', relPath: w.relPath })
-                            }
-                          >
-                            {isMounted ? '重新导入' : '导入挂载'}
-                          </button>
+                          <div className="row">
+                            {isMounted && matchedWb && (
+                              <button
+                                className="btn sm"
+                                disabled={busy}
+                                onClick={() =>
+                                  callTool('rp_app_update_campaign', {
+                                    action: 'toggle_worldbook',
+                                    worldbookId: matchedWb.id,
+                                    attached: false,
+                                  })
+                                }
+                              >
+                                取消挂载
+                              </button>
+                            )}
+                            <button
+                              className="btn sm"
+                              disabled={busy}
+                              onClick={() =>
+                                callTool('rp_app_import_st', { kind: 'worldbook', relPath: w.relPath })
+                              }
+                            >
+                              {isMounted ? '重新导入' : '导入挂载'}
+                            </button>
+                          </div>
                         </div>
                       );
                     })}

@@ -203,6 +203,25 @@ export class TavernStore {
     return normalized;
   }
 
+  deleteWorldbook(id: string): boolean {
+    const safeId = sanitizeId(id, 'wb');
+    const fp = this.assertInDataDir(path.join(this.dataDir, 'worldbooks', `${safeId}.json`));
+    let removed = false;
+    if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+      removed = true;
+    }
+    for (const camp of this.listCampaigns()) {
+      if (camp.activeWorldbookIds.includes(safeId)) {
+        this.saveCampaign({
+          ...camp,
+          activeWorldbookIds: camp.activeWorldbookIds.filter((wid) => wid !== safeId),
+        });
+      }
+    }
+    return removed;
+  }
+
   // ---- Campaigns ----
   private campaignDir(campaignId: string): string {
     return this.assertInDataDir(path.join(this.dataDir, 'campaigns', sanitizeId(campaignId, 'camp')));

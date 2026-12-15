@@ -299,12 +299,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           action: {
             type: 'string',
-            enum: ['update', 'switch', 'create', 'toggle_module', 'toggle_lore_entry', 'update_ui_config'],
+            enum: [
+              'update',
+              'switch',
+              'create',
+              'toggle_module',
+              'toggle_lore_entry',
+              'toggle_worldbook',
+              'delete_worldbook',
+              'update_ui_config',
+            ],
           },
           campaignId: { type: 'string' },
           name: { type: 'string' },
           cardId: { type: 'string' },
           presetId: { type: 'string' },
+          worldbookId: { type: 'string' },
+          attached: { type: 'boolean' },
           activeWorldbookIds: { type: 'array', items: { type: 'string' } },
           mode: { type: 'string', enum: ['theater', 'chat'] },
           userName: { type: 'string' },
@@ -606,6 +617,22 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           } else {
             throw new Error(`Unsupported targetKind: ${targetKind}`);
           }
+        } else if (action === 'toggle_worldbook') {
+          const camp = getActiveCampaignOrThrow();
+          const wbId = String(args.worldbookId || '').trim();
+          if (!wbId) throw new Error('worldbookId 不能为空');
+          const attach = Boolean(args.attached);
+          const nextIds = attach
+            ? Array.from(new Set([...camp.activeWorldbookIds, wbId]))
+            : camp.activeWorldbookIds.filter((id) => id !== wbId);
+          store.saveCampaign({
+            ...camp,
+            activeWorldbookIds: nextIds,
+          });
+        } else if (action === 'delete_worldbook') {
+          const wbId = String(args.worldbookId || '').trim();
+          if (!wbId) throw new Error('worldbookId 不能为空');
+          store.deleteWorldbook(wbId);
         } else {
           const camp = getActiveCampaignOrThrow();
           store.saveCampaign({
