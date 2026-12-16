@@ -135,8 +135,10 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
             6 维活态导演档案{' '}
             {state.archiveDraft ? (
               <span className="tag gold">有待审阅的新草案</span>
-            ) : (
+            ) : state.archive ? (
               <span className="tag">当前生效版本</span>
+            ) : (
+              <span className="tag">尚无归档</span>
             )}
           </h3>
           <div className="mode-pill" role="tablist" aria-label="档案视图模式">
@@ -165,7 +167,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
         </div>
 
         <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
-          绝不使用 AGY 内置通用压缩。上下文变长时随时可点「1. 生成压缩档案草案」（支持场景中途无痕断点）→ 在此审改或对照 Diff → 点「2. 确认压缩并归档」后新开对话即可无缝续写（自动携带新版档案 + 最近 {keepTailDraft} 轮原文）。
+          绝不使用 AGY 内置通用压缩。上下文变长时在左侧对话发送 <code>/rp-compact</code> 生成草案（支持场景中途无痕断点）→ 在此审改或对照 Diff → 点击「确认压缩并归档」后新开对话即可无缝续写（自动携带新版档案 + 最近 {keepTailDraft} 轮原文）。
         </p>
 
         <div className="row" style={{ marginBottom: 10 }}>
@@ -179,7 +181,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
                 )
               }
             >
-              1. 生成压缩档案草案
+              生成压缩档案草案
             </button>
           )}
           <label style={{ fontSize: 12 }}>
@@ -212,7 +214,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
               onClick={() =>
                 requestConfirm('archive:discard', async () => {
                   await callTool('rp_app_archive_ops', { action: 'discard_draft' });
-                  setArchiveEditor(state.archive || state.sixDimTemplate || '');
+                  setArchiveEditor(state.archive || '');
                 })
               }
             >
@@ -226,7 +228,11 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
             rows={18}
             value={archiveEditor}
             onChange={(e) => setArchiveEditor(e.target.value)}
-            placeholder="在此编辑 6 维活态导演档案..."
+            placeholder={
+              state.sixDimTemplate
+                ? `尚无压缩档案。上下文变长时在左侧对话发送 /rp-compact 自动生成草案，或参考以下默认 6 维结构手动编写：\n\n${state.sixDimTemplate}`
+                : '尚无压缩档案。在左侧对话发送 /rp-compact 自动生成草案，或在此手动编写…'
+            }
           />
         )}
 
@@ -236,7 +242,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
               <RpMarkdown className="prose" style={{ fontSize: 13.5, lineHeight: 1.75 }} text={archiveEditor} />
             ) : (
               <div className="empty-state" style={{ padding: '18px 0' }}>
-                当前编辑区为空。
+                尚无压缩档案内容（可在左侧对话发送 <code>/rp-compact</code> 自动生成草案）。
               </div>
             )}
           </div>
@@ -287,7 +293,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
         <div className="row" style={{ marginTop: 10, justifyContent: 'space-between' }}>
           <button
             className="btn"
-            disabled={busy || !camp}
+            disabled={busy || !camp || !archiveEditor.trim()}
             onClick={() =>
               callTool('rp_app_commit_archive', {
                 archiveMarkdown: archiveEditor,
@@ -301,7 +307,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
           </button>
           <button
             className="btn primary"
-            disabled={busy || !camp}
+            disabled={busy || !camp || !archiveEditor.trim()}
             onClick={() =>
               callTool('rp_app_commit_archive', {
                 archiveMarkdown: archiveEditor,
@@ -311,7 +317,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
               })
             }
           >
-            2. 确认压缩并归档（准备新对话续接）
+            确认压缩并归档（准备新对话续接）
           </button>
         </div>
       </div>

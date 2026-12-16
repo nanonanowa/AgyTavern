@@ -207,7 +207,7 @@ function AgyTavernApp() {
       if (!isPoll) {
         if (next.focusTab) setTab(next.focusTab);
         if (next.toast) showToast(next.toast, 'ok');
-        setArchiveEditor(next.archiveDraft || next.archive || next.sixDimTemplate || '');
+        setArchiveEditor(next.archiveDraft || next.archive || '');
         if (next.activeCampaign) {
           setUserNameDraft(next.activeCampaign.userName || 'User');
           setUserPersonaDraft(next.activeCampaign.userPersona || '');

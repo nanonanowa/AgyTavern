@@ -1192,7 +1192,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           content: [
             {
               type: 'text',
-              text: `已将本次压缩的 6 维活态导演档案草案保存至侧边栏「档案 & 压缩」页，请用户在侧边栏审阅并点击「2. 确认压缩并归档（准备新对话续接）」。`,
+              text: `已将本次压缩的 6 维活态导演档案草案保存至侧边栏「档案 & 压缩」页，请用户在侧边栏审阅并点击「确认压缩并归档（准备新对话续接）」。`,
             },
           ],
           structuredContent: { ...state, focusTab: 'archive' },
