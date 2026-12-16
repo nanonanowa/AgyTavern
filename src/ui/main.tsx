@@ -166,6 +166,8 @@ function AgyTavernApp() {
         loreScanDepth: next.activeCampaign?.loreScanDepth,
         loreMaxRecursion: next.activeCampaign?.loreMaxRecursion,
         injectTasteAnchors: next.activeCampaign?.injectTasteAnchors,
+        keepTailTurns: next.activeCampaign?.keepTailTurns,
+        warnTokenK: next.activeCampaign?.warnTokenK,
         pinnedTl: next.activeCampaign?.pinnedTimelineId || '',
         activeTl: next.activeTimelineId || '',
         timelines: (next.timelines || []).map(

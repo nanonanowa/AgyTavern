@@ -55,6 +55,52 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
   const camp = state.activeCampaign;
   const [viewMode, setViewMode] = useState<ArchiveViewMode>('edit');
   const [diffChangesOnly, setDiffChangesOnly] = useState(false);
+  const [keepTailInput, setKeepTailInput] = useState(String(keepTailDraft));
+  const [warnKInput, setWarnKInput] = useState(String(warnKDraft));
+
+  useEffect(() => {
+    setKeepTailInput(String(keepTailDraft));
+  }, [keepTailDraft]);
+
+  useEffect(() => {
+    setWarnKInput(String(warnKDraft));
+  }, [warnKDraft]);
+
+  const parsedKeepTail = (() => {
+    const n = Number(keepTailInput);
+    return Number.isFinite(n) ? Math.max(0, Math.min(50, Math.round(n))) : keepTailDraft;
+  })();
+  const parsedWarnK = (() => {
+    const n = Number(warnKInput);
+    return Number.isFinite(n) ? Math.max(10, Math.min(2000, Math.round(n))) : warnKDraft;
+  })();
+  const paramsDirty = Boolean(
+    camp &&
+      (parsedKeepTail !== (camp.keepTailTurns ?? 15) ||
+        parsedWarnK !== (camp.warnTokenK ?? 110)),
+  );
+
+  const commitArchiveParams = async (nextKeepTail = parsedKeepTail, nextWarnK = parsedWarnK) => {
+    setKeepTailDraft(nextKeepTail);
+    setWarnKDraft(nextWarnK);
+    setKeepTailInput(String(nextKeepTail));
+    setWarnKInput(String(nextWarnK));
+    if (!camp) return;
+    if (
+      nextKeepTail === (camp.keepTailTurns ?? 15) &&
+      nextWarnK === (camp.warnTokenK ?? 110)
+    ) {
+      return;
+    }
+    const res = await callTool('rp_app_update_campaign', {
+      action: 'update',
+      keepTailTurns: nextKeepTail,
+      warnTokenK: nextWarnK,
+    });
+    if (res && !res.isError) {
+      showToast(`已保存参数：保留尾部 ${nextKeepTail} 轮 · 提醒阈值 ${nextWarnK}k（立即生效）`, 'ok');
+    }
+  };
 
   // Snapshot preview state
   const [loadingSnap, setLoadingSnap] = useState<string | null>(null);
@@ -190,8 +236,22 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
               type="number"
               min={0}
               max={50}
-              value={keepTailDraft}
-              onChange={(e) => setKeepTailDraft(Math.max(0, Math.min(50, Number(e.target.value) || 0)))}
+              value={keepTailInput}
+              onChange={(e) => {
+                setKeepTailInput(e.target.value);
+                const n = Number(e.target.value);
+                if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                  setKeepTailDraft(Math.max(0, Math.min(50, Math.round(n))));
+                }
+              }}
+              onBlur={() => {
+                void commitArchiveParams();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                }
+              }}
               style={{ width: 64, marginLeft: 4 }}
             />
           </label>
@@ -199,13 +259,37 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
             提醒阈值(k)：
             <input
               type="number"
-              min={20}
-              max={500}
-              value={warnKDraft}
-              onChange={(e) => setWarnKDraft(Math.max(20, Math.min(500, Number(e.target.value) || 110)))}
-              style={{ width: 72, marginLeft: 4 }}
+              min={10}
+              max={2000}
+              value={warnKInput}
+              onChange={(e) => {
+                setWarnKInput(e.target.value);
+                const n = Number(e.target.value);
+                if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                  setWarnKDraft(Math.max(10, Math.min(2000, Math.round(n))));
+                }
+              }}
+              onBlur={() => {
+                void commitArchiveParams();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                }
+              }}
+              style={{ width: 76, marginLeft: 4 }}
             />
           </label>
+          {camp && (
+            <button
+              className={`btn sm ${paramsDirty ? 'primary' : ''}`}
+              disabled={busy || !paramsDirty}
+              onClick={() => void commitArchiveParams()}
+              title="保存保留尾部轮数与提醒阈值（立即在当前对话与进度条生效）"
+            >
+              {paramsDirty ? '保存参数' : '已生效'}
+            </button>
+          )}
           {state.archiveDraft && camp && (
             <button
               className={`btn sm ${confirmKey === 'archive:discard' ? 'danger' : ''}`}
