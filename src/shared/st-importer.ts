@@ -5,13 +5,15 @@ import type {
   LorebookEntry,
   PresetModule,
   PresetProfile,
+  SelectiveLogic,
   WorldbookData,
 } from './types.js';
 import { resolveStDataRoot, sanitizeId } from './storage.js';
 
+const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
 /** Read PNG tEXt chunks (`ccv3` preferred over `chara`) and decode SillyTavern card JSON */
 export function extractCardJsonFromPng(buf: Buffer): Record<string, unknown> {
-  const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   if (buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIG)) {
     throw new Error('Invalid PNG file header');
   }
@@ -55,7 +57,36 @@ function normalizePosition(rawPos: unknown): 'before_char' | 'after_char' | 'in_
   return 'in_chat';
 }
 
-function parseLoreEntries(rawEntries: unknown): LorebookEntry[] {
+function normalizeSelectiveLogic(raw: unknown): SelectiveLogic | undefined {
+  if (raw === 0 || raw === '0') return 'and_any';
+  if (raw === 1 || raw === '1') return 'not_all';
+  if (raw === 2 || raw === '2') return 'not_any';
+  if (raw === 3 || raw === '3') return 'and_all';
+  if (typeof raw === 'string') {
+    const norm = raw.trim().toLowerCase();
+    if (norm === 'and_any' || norm === 'not_all' || norm === 'not_any' || norm === 'and_all') {
+      return norm;
+    }
+  }
+  return undefined;
+}
+
+function parseOptionalBoolean(raw: unknown): boolean | undefined {
+  return typeof raw === 'boolean' ? raw : undefined;
+}
+
+function parseOptionalNonNegInt(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : undefined;
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  }
+  return undefined;
+}
+
+export function parseLoreEntries(rawEntries: unknown): LorebookEntry[] {
   const list: Record<string, unknown>[] = Array.isArray(rawEntries)
     ? (rawEntries as Record<string, unknown>[])
     : rawEntries && typeof rawEntries === 'object'
@@ -84,6 +115,24 @@ function parseLoreEntries(rawEntries: unknown): LorebookEntry[] {
           : e.enabled !== undefined
             ? Boolean(e.enabled)
             : true;
+      const selectiveLogic = normalizeSelectiveLogic(
+        e.selectiveLogic ?? e.selective_logic ?? ext.selectiveLogic ?? ext.selective_logic,
+      );
+      const caseSensitive = parseOptionalBoolean(
+        e.case_sensitive ?? e.caseSensitive ?? ext.case_sensitive ?? ext.caseSensitive,
+      );
+      const matchWholeWords = parseOptionalBoolean(
+        e.match_whole_words ?? e.matchWholeWords ?? ext.match_whole_words ?? ext.matchWholeWords,
+      );
+      const scanDepth = parseOptionalNonNegInt(
+        e.scan_depth ?? e.scanDepth ?? ext.scan_depth ?? ext.scanDepth,
+      );
+      const preventRecursion = Boolean(
+        e.prevent_recursion ?? e.preventRecursion ?? ext.prevent_recursion ?? ext.preventRecursion,
+      );
+      const excludeRecursion = Boolean(
+        e.exclude_recursion ?? e.excludeRecursion ?? ext.exclude_recursion ?? ext.excludeRecursion,
+      );
       return {
         uid: String(e.uid ?? e.id ?? idx),
         comment: String(e.comment ?? e.name ?? `Entry ${idx + 1}`).trim(),
@@ -93,27 +142,33 @@ function parseLoreEntries(rawEntries: unknown): LorebookEntry[] {
         constant: Boolean(e.constant),
         enabled,
         selective: Boolean(e.selective),
+        ...(selectiveLogic !== undefined ? { selectiveLogic } : {}),
+        ...(caseSensitive !== undefined ? { caseSensitive } : {}),
+        ...(matchWholeWords !== undefined ? { matchWholeWords } : {}),
+        ...(scanDepth !== undefined ? { scanDepth } : {}),
+        ...(preventRecursion ? { preventRecursion: true } : {}),
+        ...(excludeRecursion ? { excludeRecursion: true } : {}),
         order: Number(e.insertion_order ?? e.order ?? 100),
         position: normalizePosition(ext.position ?? e.position),
         depth: Number(ext.depth ?? e.depth ?? 4),
-        useRegex: Boolean(e.use_regex ?? ext.use_regex ?? false),
+        useRegex: Boolean(e.use_regex ?? e.useRegex ?? ext.use_regex ?? ext.useRegex ?? false),
       };
     })
     .filter((e) => e.content.length > 0);
 }
 
-export function parseCharacterCardFile(filePath: string): CharacterCardData {
-  const ext = path.extname(filePath).toLowerCase();
-  const raw =
-    ext === '.png'
-      ? extractCardJsonFromPng(fs.readFileSync(filePath))
-      : (JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>);
+export function parseCharacterCardBuffer(buf: Buffer, filename: string): CharacterCardData {
+  const ext = path.extname(filename).toLowerCase();
+  const isPng = ext === '.png' || (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG));
+  const raw = isPng
+    ? extractCardJsonFromPng(buf)
+    : (JSON.parse(buf.toString('utf8')) as Record<string, unknown>);
 
   const data = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<
     string,
     unknown
   >;
-  const name = String(data.name ?? path.basename(filePath, ext)).trim();
+  const name = String(data.name ?? path.basename(filename, ext)).trim();
   const charBook = data.character_book as Record<string, unknown> | undefined;
   const embeddedLorebook = charBook?.entries ? parseLoreEntries(charBook.entries) : undefined;
 
@@ -133,20 +188,38 @@ export function parseCharacterCardFile(filePath: string): CharacterCardData {
     creatorNotes: String(data.creator_notes ?? '').trim(),
     tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
     embeddedLorebook,
-    sourcePath: filePath,
     importedAt: new Date().toISOString(),
+  };
+}
+
+export function parseCharacterCardFile(filePath: string): CharacterCardData {
+  return {
+    ...parseCharacterCardBuffer(fs.readFileSync(filePath), path.basename(filePath)),
+    sourcePath: filePath,
+  };
+}
+
+export function parseWorldbookJson(
+  raw: Record<string, unknown>,
+  fallbackName: string,
+): WorldbookData {
+  const name =
+    (typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : fallbackName.trim()) ||
+    'Worldbook';
+  return {
+    id: sanitizeId(name, 'wb'),
+    name,
+    importedAt: new Date().toISOString(),
+    entries: parseLoreEntries(raw.entries ?? raw),
   };
 }
 
 export function parseWorldbookFile(filePath: string): WorldbookData {
   const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-  const name = String(raw.name ?? path.basename(filePath, path.extname(filePath))).trim();
+  const fallbackName = path.basename(filePath, path.extname(filePath));
   return {
-    id: sanitizeId(name, 'wb'),
-    name,
+    ...parseWorldbookJson(raw, fallbackName),
     sourcePath: filePath,
-    importedAt: new Date().toISOString(),
-    entries: parseLoreEntries(raw.entries ?? raw),
   };
 }
 
@@ -239,9 +312,13 @@ function classifyModuleCategory(name: string, rawContent: string): string {
   return '其他规则';
 }
 
-export function parseStPresetFile(filePath: string): PresetProfile {
-  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-  const name = path.basename(filePath, path.extname(filePath)).trim();
+export function parseStPresetJson(
+  raw: Record<string, unknown>,
+  fallbackName: string,
+): PresetProfile {
+  const name =
+    (typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : fallbackName.trim()) ||
+    'Preset';
   const prompts = Array.isArray(raw.prompts)
     ? (raw.prompts as Array<Record<string, unknown>>)
     : [];
@@ -362,7 +439,6 @@ export function parseStPresetFile(filePath: string): PresetProfile {
   return {
     id: sanitizeId(name, 'preset'),
     name,
-    sourcePath: filePath,
     importedAt: new Date().toISOString(),
     personaRolePrompt: [
       '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
@@ -374,6 +450,15 @@ export function parseStPresetFile(filePath: string): PresetProfile {
     outputContractChat: defaultChatContract,
     ...(hasCatCommentMod ? { commentLabel: '🐾 导演 / 猫猫留言' } : {}),
     ...(postExtractTags.length > 0 ? { postExtractTags } : {}),
+  };
+}
+
+export function parseStPresetFile(filePath: string): PresetProfile {
+  const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+  const fallbackName = path.basename(filePath, path.extname(filePath)).trim();
+  return {
+    ...parseStPresetJson(raw, fallbackName),
+    sourcePath: filePath,
   };
 }
 

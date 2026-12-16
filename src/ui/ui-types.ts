@@ -1,0 +1,348 @@
+export interface ToastMsg {
+  text: string;
+  kind: 'info' | 'ok' | 'error';
+}
+
+export type TabKey = 'reader' | 'archive' | 'setup' | 'logs';
+
+export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
+
+export interface TimelineSummary {
+  conversationId: string;
+  mtimeMs: number;
+  committedCount: number;
+  totalUserTurns: number;
+  lastFloor: number | null;
+  isActive: boolean;
+}
+
+export interface StoryPanel {
+  key?: string;
+  title: string;
+  content: string;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+}
+
+export interface TurnItem {
+  id: string;
+  floor: number;
+  arc: number;
+  timestamp: string;
+  mode: 'theater' | 'chat';
+  userMessage: string;
+  game: string;
+  options: string[];
+  comment: string;
+  commentLabel?: string;
+  status?: {
+    location?: string;
+    timeOfDay?: string;
+    mood?: string;
+    outfit?: string;
+    summary?: string;
+  };
+  tags?: Record<string, string>;
+  panels?: StoryPanel[];
+  starred?: boolean;
+  starNote?: string;
+  folded?: boolean;
+}
+
+export interface PresetModule {
+  id: string;
+  name: string;
+  category: string;
+  content: string;
+  enabled: boolean;
+  placement: 'system' | 'tail';
+  radioGroup?: string;
+}
+
+export interface PresetQuickAction {
+  id: string;
+  label: string;
+  prompt: string;
+  description?: string;
+  mode?: 'theater' | 'chat' | 'all';
+}
+
+export interface LorebookEntry {
+  uid: string;
+  comment: string;
+  content: string;
+  keys: string[];
+  secondaryKeys: string[];
+  constant: boolean;
+  enabled: boolean;
+  selective?: boolean;
+  selectiveLogic?: SelectiveLogic;
+  caseSensitive?: boolean;
+  matchWholeWords?: boolean;
+  scanDepth?: number;
+  preventRecursion?: boolean;
+  excludeRecursion?: boolean;
+  order: number;
+  position: 'before_char' | 'after_char' | 'in_chat' | string;
+  depth?: number;
+  useRegex?: boolean;
+}
+
+export interface FullCardAsset {
+  id: string;
+  name: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  firstMessage: string;
+  alternateGreetings: string[];
+  messageExample: string;
+  systemPrompt: string;
+  postHistoryInstructions: string;
+  creatorNotes: string;
+  tags: string[];
+  embeddedLorebook?: LorebookEntry[];
+  avatarFile?: string;
+  avatarDataUrl?: string | null;
+}
+
+export interface FullWorldbookAsset {
+  id: string;
+  name: string;
+  entries: LorebookEntry[];
+}
+
+export interface FullPresetAsset {
+  id: string;
+  name: string;
+  personaRolePrompt: string;
+  modules: PresetModule[];
+  outputContractTheater: string;
+  outputContractChat: string;
+  commentLabel?: string;
+  compactionTemplate?: string;
+  quickActions?: PresetQuickAction[];
+  preRules?: Array<{ id: string; name: string; enabled: boolean; trigger: string; content: string }>;
+  postExtractTags?: Array<{ tag: string; title: string; defaultCollapsed?: boolean }>;
+  postRegex?: Array<{ name?: string; pattern: string; flags?: string; replacement: string }>;
+  processorFile?: string;
+}
+
+export type InspectorState =
+  | { kind: 'card'; data: FullCardAsset }
+  | { kind: 'worldbook'; data: FullWorldbookAsset }
+  | { kind: 'preset'; data: FullPresetAsset };
+
+export interface UserPersonaProfile {
+  id: string;
+  name: string;
+  description: string;
+  updatedAt: string;
+}
+
+export interface TriggeredLoreRecord {
+  key: string;
+  comment: string;
+  source: string;
+  constant: boolean;
+  matchedKeys: string[];
+  turnNum: number;
+  recursionDepth: number;
+}
+
+export interface ArchiveSnapshotInfo {
+  filename: string;
+  createdAt: string;
+  sizeBytes: number;
+  preview: string;
+}
+
+export interface DataWarningItem {
+  file: string;
+  severity: 'error' | 'warn';
+  message: string;
+}
+
+export interface StudioState {
+  config: {
+    activeCampaignId: string;
+    activePresetId: string;
+    fontSizePx: number;
+    lineHeight: number;
+    readerWidthPx?: number;
+    showCommentByDefault?: boolean;
+    showStatusBadge?: boolean;
+  };
+  campaigns: Array<{
+    id: string;
+    name: string;
+    cardId: string;
+    arcNumber: number;
+    compactionCount?: number;
+    mode: 'theater' | 'chat';
+    updatedAt?: string;
+  }>;
+  activeCampaign: {
+    id: string;
+    name: string;
+    cardId: string;
+    presetId: string;
+    activeWorldbookIds: string[];
+    greetingIndex: number;
+    personaId?: string;
+    userName: string;
+    userPersona: string;
+    mode: 'theater' | 'chat';
+    arcNumber: number;
+    keepTailTurns: number;
+    warnTokenK: number;
+    loreScanDepth?: number;
+    loreMaxRecursion?: number;
+    injectTasteAnchors?: boolean;
+    compactionCount: number;
+    lastCompactedAt?: string;
+    authorsNote?: string;
+    pinnedTimelineId?: string;
+  } | null;
+  activeCard: {
+    id: string;
+    name: string;
+    firstMessage: string;
+    alternateGreetings: string[];
+    avatarDataUrl?: string | null;
+  } | null;
+  activePreset: {
+    id: string;
+    name: string;
+    modules: PresetModule[];
+    commentLabel?: string;
+    compactionTemplate?: string;
+    quickActions?: PresetQuickAction[];
+    processorFile?: string;
+  } | null;
+  cards: Array<{
+    id: string;
+    name: string;
+    tags?: string[];
+    embeddedLoreCount: number;
+    greetingsCount: number;
+    avatarDataUrl?: string | null;
+  }>;
+  worldbooks: Array<{ id: string; name: string; entryCount: number }>;
+  presets: Array<{
+    id: string;
+    name: string;
+    modules: PresetModule[];
+    commentLabel?: string;
+    processorFile?: string;
+  }>;
+  personas?: UserPersonaProfile[];
+  triggeredLore?: TriggeredLoreRecord[];
+  archiveSnapshots?: ArchiveSnapshotInfo[];
+  tasteAnchors?: {
+    global: string;
+    campaign: string;
+  };
+  dataWarnings?: DataWarningItem[];
+  archivedTotalCount?: number;
+  arcNumbers: number[];
+  currentArcTurns: TurnItem[];
+  storedArcTurnCount?: number;
+  timelines?: TimelineSummary[];
+  activeTimelineId?: string | null;
+  totalFloorCount: number;
+  archivedTurnsPreview: TurnItem[];
+  archive: string;
+  archiveDraft: string;
+  handoffTail: Array<{ floor: number; arc: number; userMessage: string; game: string }>;
+  estimatedArcTokens: number;
+  liveTelemetry?: {
+    realContextTokens: number;
+    promptTokens: number;
+    lastInputTokens: number;
+    lastCacheReadTokens: number;
+    lastOutputTokens: number;
+    cacheHitRatePct: number | null;
+    totalUserTurns: number;
+    model: string;
+  } | null;
+  campaignVars?: Record<string, unknown>;
+  sixDimTemplate: string;
+  stCatalog: {
+    stRoot: string | null;
+    cards: Array<{ name: string; relPath: string }>;
+    worldbooks: Array<{ name: string; relPath: string }>;
+    presets: Array<{ name: string; relPath: string }>;
+  };
+  focusTab?: TabKey;
+  toast?: string;
+}
+
+export interface McpToolResult {
+  isError?: boolean;
+  content?: Array<{ type?: string; text?: string }>;
+  structuredContent?: Record<string, unknown>;
+}
+
+export type CallToolFn = (
+  name: string,
+  args?: Record<string, unknown>,
+) => Promise<McpToolResult | null>;
+
+export type RequestConfirmFn = (key: string, onConfirmed: () => void) => void;
+export type ShowToastFn = (text: string, kind?: 'info' | 'ok' | 'error') => void;
+export type CopyTextFn = (text: string, okMsg?: string) => Promise<void>;
+export type SendToChatFn = (text: string) => Promise<void>;
+
+export function isStudioState(val: unknown): val is StudioState {
+  if (!val || typeof val !== 'object') return false;
+  const rec = val as Record<string, unknown>;
+  return typeof rec.config === 'object' && rec.config !== null && Array.isArray(rec.campaigns);
+}
+
+export function substituteGreetingMacros(text: string, userName?: string, charName?: string): string {
+  const u = (userName || 'User').trim() || 'User';
+  const c = (charName || '').trim();
+  return text
+    .replace(/\{\{user\}\}/gi, u)
+    .replace(/\{\{char\}\}/gi, c || '{{char}}');
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatShortTime(iso: string | undefined): string {
+  if (!iso) return '';
+  return iso.replace('T', ' ').slice(0, 16);
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string): boolean {
+  try {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  const clean = base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const binary = window.atob(clean);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}

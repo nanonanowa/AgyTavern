@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type {
+  ArchiveSnapshotInfo,
   CampaignMeta,
   CharacterCardData,
   GlobalConfig,
@@ -9,8 +10,11 @@ import type {
   HookRuntimeState,
   PresetProfile,
   StoryTurn,
+  UserPersonaProfile,
   WorldbookData,
 } from './types.js';
+
+const MAX_AVATAR_DATA_URL_BYTES = 2 * 1024 * 1024;
 
 export const DEFAULT_CONFIG: GlobalConfig = {
   activeCampaignId: '',
@@ -76,7 +80,7 @@ export class TavernStore {
   }
 
   private ensureDirs(): void {
-    for (const rel of ['cards', 'worldbooks', 'presets', 'campaigns', 'runtime']) {
+    for (const rel of ['cards', 'worldbooks', 'presets', 'campaigns', 'runtime', 'references']) {
       fs.mkdirSync(path.join(this.dataDir, rel), { recursive: true });
     }
   }
@@ -91,12 +95,20 @@ export class TavernStore {
     return resolved;
   }
 
-  private writeJsonAtomic(filePath: string, data: unknown): void {
+  private writeFileAtomic(filePath: string, data: string | Buffer): void {
     const safePath = this.assertInDataDir(filePath);
     fs.mkdirSync(path.dirname(safePath), { recursive: true });
-    const tmpPath = `${safePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    const tmpPath = `${safePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    if (Buffer.isBuffer(data)) {
+      fs.writeFileSync(tmpPath, data);
+    } else {
+      fs.writeFileSync(tmpPath, data, 'utf8');
+    }
     fs.renameSync(tmpPath, safePath);
+  }
+
+  private writeJsonAtomic(filePath: string, data: unknown): void {
+    this.writeFileAtomic(filePath, JSON.stringify(data, null, 2) + '\n');
   }
 
   private readJsonSafe<T>(filePath: string, fallback: T): T {
@@ -218,6 +230,181 @@ export class TavernStore {
     const normalized: CharacterCardData = { ...card, id: safeId };
     this.writeJsonAtomic(path.join(this.dataDir, 'cards', `${safeId}.json`), normalized);
     return normalized;
+  }
+
+  private resolveCardAvatarPath(filename?: string): string | null {
+    if (!filename || !filename.trim()) return null;
+    const baseName = path.basename(filename.trim());
+    if (
+      !baseName ||
+      baseName === '.' ||
+      baseName === '..' ||
+      baseName.includes('/') ||
+      baseName.includes('\\')
+    ) {
+      return null;
+    }
+    const cardsDir = path.resolve(this.dataDir, 'cards');
+    const candidate = this.assertInDataDir(path.join(cardsDir, baseName));
+    if (!candidate.startsWith(cardsDir + path.sep)) return null;
+    return candidate;
+  }
+
+  saveCardAvatar(cardId: string, pngBuffer: Buffer): string {
+    const safeId = sanitizeId(cardId, 'card');
+    const filename = `${safeId}.png`;
+    const targetPath = this.assertInDataDir(path.join(this.dataDir, 'cards', filename));
+    this.writeFileAtomic(targetPath, pngBuffer);
+    const existing = this.getCard(safeId);
+    if (existing && existing.avatarFile !== filename) {
+      this.saveCard({ ...existing, avatarFile: filename });
+    }
+    return filename;
+  }
+
+  getCardAvatarBuffer(card: CharacterCardData): Buffer | null {
+    if (!card) return null;
+    const safeId = sanitizeId(card.id || card.name, 'card');
+    const candidates: string[] = [];
+    const fromField = this.resolveCardAvatarPath(card.avatarFile);
+    if (fromField) candidates.push(fromField);
+    const defaultPath = this.resolveCardAvatarPath(`${safeId}.png`);
+    if (defaultPath && !candidates.includes(defaultPath)) {
+      candidates.push(defaultPath);
+    }
+
+    for (const fp of candidates) {
+      try {
+        if (fs.existsSync(fp) && fs.statSync(fp).isFile()) {
+          return fs.readFileSync(fp);
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    // Read-only fallback from original PNG sourcePath if present on disk
+    const srcPath = typeof card.sourcePath === 'string' ? card.sourcePath.trim() : '';
+    if (srcPath && srcPath.toLowerCase().endsWith('.png')) {
+      try {
+        if (fs.existsSync(srcPath) && fs.statSync(srcPath).isFile()) {
+          const buf = fs.readFileSync(srcPath);
+          if (buf.length > 0) {
+            this.saveCardAvatar(safeId, buf);
+            return buf;
+          }
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  getCardAvatarDataUrl(card: CharacterCardData): string | null {
+    const buf = this.getCardAvatarBuffer(card);
+    if (!buf || buf.length === 0 || buf.length > MAX_AVATAR_DATA_URL_BYTES) {
+      return null;
+    }
+    return `data:image/png;base64,${buf.toString('base64')}`;
+  }
+
+  deleteCard(cardId: string): boolean {
+    if (!cardId || !cardId.trim()) return false;
+    const safeId = sanitizeId(cardId, 'card');
+    const existing = this.getCard(safeId);
+    const jsonPath = this.assertInDataDir(path.join(this.dataDir, 'cards', `${safeId}.json`));
+    let removed = false;
+    if (fs.existsSync(jsonPath)) {
+      fs.unlinkSync(jsonPath);
+      removed = true;
+    }
+    const avatarPaths = new Set<string>();
+    const defaultAvatar = this.resolveCardAvatarPath(`${safeId}.png`);
+    if (defaultAvatar) avatarPaths.add(defaultAvatar);
+    const fieldAvatar = this.resolveCardAvatarPath(existing?.avatarFile);
+    if (fieldAvatar) avatarPaths.add(fieldAvatar);
+    for (const avatarPath of avatarPaths) {
+      if (fs.existsSync(avatarPath)) {
+        try {
+          fs.unlinkSync(avatarPath);
+        } catch {
+          // ignore companion avatar unlink failure
+        }
+      }
+    }
+    return removed;
+  }
+
+  // ---- User Personas ----
+  private personasFilePath(): string {
+    return this.assertInDataDir(path.join(this.dataDir, 'personas.json'));
+  }
+
+  listPersonas(): UserPersonaProfile[] {
+    const raw = this.readJsonSafe<unknown>(this.personasFilePath(), []);
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(
+        (item): item is UserPersonaProfile =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as UserPersonaProfile).id === 'string' &&
+          typeof (item as UserPersonaProfile).name === 'string',
+      )
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        description: typeof item.description === 'string' ? item.description : '',
+        updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getPersona(id: string): UserPersonaProfile | null {
+    if (!id || !id.trim()) return null;
+    const safeId = sanitizeId(id, 'persona');
+    const list = this.listPersonas();
+    return list.find((p) => p.id === id) || list.find((p) => p.id === safeId) || null;
+  }
+
+  savePersona(input: { id?: string; name: string; description: string }): UserPersonaProfile {
+    const list = this.listPersonas();
+    const trimmedName = String(input.name || '').trim() || 'User';
+    const description = String(input.description ?? '');
+    const rawId = typeof input.id === 'string' ? input.id.trim() : '';
+    const id = rawId
+      ? sanitizeId(rawId, 'persona')
+      : sanitizeId(`${trimmedName}_${crypto.randomBytes(3).toString('hex')}`, 'persona');
+    const profile: UserPersonaProfile = {
+      id,
+      name: trimmedName,
+      description,
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = list.findIndex((p) => p.id === id);
+    if (idx !== -1) {
+      list[idx] = profile;
+    } else {
+      list.push(profile);
+    }
+    this.writeJsonAtomic(this.personasFilePath(), list);
+    return profile;
+  }
+
+  deletePersona(id: string): boolean {
+    if (!id || !id.trim()) return false;
+    const safeId = sanitizeId(id, 'persona');
+    const list = this.listPersonas();
+    const next = list.filter((p) => p.id !== id && p.id !== safeId);
+    if (next.length === list.length) return false;
+    this.writeJsonAtomic(this.personasFilePath(), next);
+    for (const camp of this.listCampaigns()) {
+      if (camp.personaId && (camp.personaId === id || camp.personaId === safeId)) {
+        this.saveCampaign({ ...camp, personaId: undefined });
+      }
+    }
+    return true;
   }
 
   // ---- Worldbooks ----
@@ -561,6 +748,137 @@ export class TavernStore {
     });
 
     return { meta: updated, tailCount: tail.length, snapshotPath };
+  }
+
+  // ---- Archive Snapshots ----
+  private resolveArchiveSnapshotPath(
+    campaignId: string,
+    filename: string,
+  ): { safeName: string; fullPath: string } {
+    const raw = String(filename || '').trim();
+    const safeName = path.basename(raw);
+    if (
+      !safeName ||
+      safeName === '.' ||
+      safeName === '..' ||
+      safeName === '.md' ||
+      !safeName.endsWith('.md') ||
+      safeName.includes('/') ||
+      safeName.includes('\\')
+    ) {
+      throw new Error(`Invalid archive snapshot filename: ${filename}`);
+    }
+    const snapDir = this.assertInDataDir(
+      path.join(this.campaignDir(campaignId), 'archive-snapshots'),
+    );
+    const fullPath = this.assertInDataDir(path.join(snapDir, safeName));
+    if (!fullPath.startsWith(snapDir + path.sep)) {
+      throw new Error(`Archive snapshot escapes snapshot directory: ${filename}`);
+    }
+    return { safeName, fullPath };
+  }
+
+  listArchiveSnapshots(campaignId: string): ArchiveSnapshotInfo[] {
+    if (!campaignId) return [];
+    const snapDir = this.assertInDataDir(
+      path.join(this.campaignDir(campaignId), 'archive-snapshots'),
+    );
+    if (!fs.existsSync(snapDir)) return [];
+    const entries: Array<ArchiveSnapshotInfo & { mtimeNs: bigint }> = [];
+    for (const file of fs.readdirSync(snapDir)) {
+      if (!file.endsWith('.md')) continue;
+      const safeName = path.basename(file);
+      const fp = this.assertInDataDir(path.join(snapDir, safeName));
+      try {
+        const stat = fs.statSync(fp, { bigint: true });
+        if (!stat.isFile()) continue;
+        const content = fs.readFileSync(fp, 'utf8');
+        entries.push({
+          filename: safeName,
+          createdAt: new Date(Number(stat.mtimeMs)).toISOString(),
+          sizeBytes: Number(stat.size),
+          preview: content.trim().slice(0, 160),
+          mtimeNs: stat.mtimeNs,
+        });
+      } catch {
+        // skip unreadable snapshot
+      }
+    }
+    entries.sort((a, b) => {
+      if (b.mtimeNs !== a.mtimeNs) return b.mtimeNs > a.mtimeNs ? 1 : -1;
+      return b.filename.localeCompare(a.filename);
+    });
+    return entries.map(({ mtimeNs: _mtimeNs, ...info }) => info);
+  }
+
+  readArchiveSnapshot(campaignId: string, filename: string): string {
+    const { safeName, fullPath } = this.resolveArchiveSnapshotPath(campaignId, filename);
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      throw new Error(`Archive snapshot not found: ${safeName}`);
+    }
+    return fs.readFileSync(fullPath, 'utf8');
+  }
+
+  restoreArchiveSnapshot(
+    campaignId: string,
+    filename: string,
+  ): { archive: string; backupSnapshot: string } {
+    const meta = this.getCampaign(campaignId);
+    if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
+    const targetContent = this.readArchiveSnapshot(campaignId, filename);
+    const dir = this.campaignDir(campaignId);
+    const snapDir = this.assertInDataDir(path.join(dir, 'archive-snapshots'));
+    fs.mkdirSync(snapDir, { recursive: true });
+
+    let backupSnapshot = '';
+    const currentArchive = this.getArchive(campaignId);
+    if (currentArchive.trim()) {
+      const stamp = `${new Date().toISOString().replace(/[:.]/g, '-')}_${crypto.randomBytes(2).toString('hex')}`;
+      backupSnapshot = `pre-restore_arc-${meta.arcNumber}_${stamp}.md`;
+      const backupPath = this.assertInDataDir(path.join(snapDir, backupSnapshot));
+      this.writeFileAtomic(backupPath, currentArchive);
+    }
+
+    const archivePath = this.assertInDataDir(path.join(dir, 'archive.md'));
+    this.writeFileAtomic(archivePath, targetContent);
+
+    return { archive: targetContent, backupSnapshot };
+  }
+
+  // ---- Taste Anchors ----
+  getGlobalTasteAnchors(): string {
+    const fp = this.assertInDataDir(path.join(this.dataDir, 'taste-anchors.md'));
+    return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveGlobalTasteAnchors(markdown: string): void {
+    const fp = this.assertInDataDir(path.join(this.dataDir, 'taste-anchors.md'));
+    const clean = String(markdown || '').trim();
+    this.writeFileAtomic(fp, clean ? `${clean}\n` : '');
+  }
+
+  getCampaignTasteAnchors(campaignId: string): string {
+    if (!campaignId) return '';
+    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'taste-anchors.md'));
+    return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveCampaignTasteAnchors(campaignId: string, markdown: string): void {
+    if (!campaignId || !campaignId.trim()) {
+      throw new Error('campaignId is required');
+    }
+    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'taste-anchors.md'));
+    const clean = String(markdown || '').trim();
+    this.writeFileAtomic(fp, clean ? `${clean}\n` : '');
+  }
+
+  getEffectiveTasteAnchors(campaignId: string): string {
+    const globalText = this.getGlobalTasteAnchors().trim();
+    const campaignText = campaignId ? this.getCampaignTasteAnchors(campaignId).trim() : '';
+    if (globalText && campaignText) {
+      return `### 全局写作 Taste 锚点\n${globalText}\n\n### 本局专属 Taste 锚点\n${campaignText}`;
+    }
+    return globalText || campaignText;
   }
 
   // ---- Hook Runtime State ----

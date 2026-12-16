@@ -1,5 +1,7 @@
 export type RpMode = 'theater' | 'chat';
 
+export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
+
 export interface LorebookEntry {
   uid: string;
   comment: string;
@@ -9,6 +11,16 @@ export interface LorebookEntry {
   constant: boolean;
   enabled: boolean;
   selective: boolean;
+  /** SillyTavern 4-way secondary keyword logic (default: 'and_any') */
+  selectiveLogic?: SelectiveLogic;
+  caseSensitive?: boolean;
+  matchWholeWords?: boolean;
+  /** Per-entry scan depth override (turns to look back; 0 = current input only) */
+  scanDepth?: number;
+  /** If true, this entry's content will not trigger additional recursion passes */
+  preventRecursion?: boolean;
+  /** If true, this entry cannot be triggered during recursion passes */
+  excludeRecursion?: boolean;
   order: number;
   position: 'before_char' | 'after_char' | 'in_chat';
   depth: number;
@@ -37,8 +49,34 @@ export interface CharacterCardData {
   creatorNotes: string;
   tags: string[];
   embeddedLorebook?: LorebookEntry[];
+  /** Relative filename of preserved PNG portrait inside data/cards/ (e.g. "<id>.png") */
+  avatarFile?: string;
   sourcePath?: string;
   importedAt: string;
+}
+
+export interface UserPersonaProfile {
+  id: string;
+  name: string;
+  description: string;
+  updatedAt: string;
+}
+
+export interface ArchiveSnapshotInfo {
+  filename: string;
+  createdAt: string;
+  sizeBytes: number;
+  preview: string;
+}
+
+export interface TriggeredLoreRecord {
+  key: string;
+  comment: string;
+  source: string;
+  constant: boolean;
+  matchedKeys: string[];
+  turnNum: number;
+  recursionDepth: number;
 }
 
 export interface PresetModule {
@@ -172,12 +210,19 @@ export interface CampaignMeta {
   presetId: string;
   activeWorldbookIds: string[];
   greetingIndex: number;
+  personaId?: string;
   userName: string;
   userPersona: string;
   mode: RpMode;
   arcNumber: number;
   keepTailTurns: number;
   warnTokenK: number;
+  /** Default number of recent turns scanned for dynamic worldbook triggers (default: 3) */
+  loreScanDepth?: number;
+  /** Maximum worldbook recursion depth (0 = disabled, default: 2) */
+  loreMaxRecursion?: number;
+  /** Whether to inject campaign/global taste-anchors.md into SessionStart (default: true) */
+  injectTasteAnchors?: boolean;
   createdAt: string;
   updatedAt: string;
   lastCompactedAt?: string;
@@ -206,9 +251,16 @@ export interface HookRuntimeState {
       campaignId: string;
       arcNumber: number;
       injectedLoreUids: Record<string, number>;
+      triggeredLoreLog?: TriggeredLoreRecord[];
       turnCounter: number;
       lastInjectedAt: string;
       transcriptPath?: string;
     }
   >;
+}
+
+export interface DataIntegrityIssue {
+  file: string;
+  severity: 'error' | 'warn';
+  message: string;
 }

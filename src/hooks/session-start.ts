@@ -43,6 +43,8 @@ export async function runSessionStart(
   const archiveMarkdown = store.getArchive(campaign.id);
   const handoffTail = store.getHandoffTail(campaign.id);
   const campaignVars = store.getCampaignVars(campaign.id);
+  const tasteAnchors =
+    campaign.injectTasteAnchors === false ? '' : store.getEffectiveTasteAnchors(campaign.id);
 
   const built = buildSessionStartSections({
     campaign,
@@ -52,6 +54,7 @@ export async function runSessionStart(
     archiveMarkdown,
     handoffTail,
     campaignVars,
+    tasteAnchors,
   });
 
   const processed = await runSessionStartProcessor({
@@ -72,6 +75,7 @@ export async function runSessionStart(
       campaignId: campaign.id,
       arcNumber: campaign.arcNumber,
       injectedLoreUids,
+      triggeredLoreLog: built.constantRecords ?? [],
       turnCounter: 0,
       lastInjectedAt: new Date().toISOString(),
       ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),

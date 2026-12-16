@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +10,7 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { TavernStore } from '../shared/storage.js';
+import { sanitizeId, TavernStore } from '../shared/storage.js';
 import {
   parseCharacterCardFile,
   parseStPresetFile,
@@ -17,6 +18,7 @@ import {
   resolveSafeStFile,
   scanStCatalog,
 } from '../shared/st-importer.js';
+import { collectAllLoreEntriesAnnotated } from '../shared/lore-engine.js';
 import {
   collectAllLoreEntries,
   estimateArcContextTokens,
@@ -29,7 +31,43 @@ import {
   type LiveTranscriptTelemetry,
 } from '../shared/telemetry.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
-import type { CampaignMeta, RpMode, StoryPanel, StoryTurn } from '../shared/types.js';
+import {
+  buildCompactionAnchorTable,
+  parseFloorCoordString,
+  recallFloorsHybrid,
+  type FloorCoord,
+  type RecallOptions,
+} from '../shared/recall.js';
+import {
+  listReferenceFiles,
+  readReferenceFile,
+  type ReferenceReadMode,
+} from '../shared/reference-reader.js';
+import {
+  buildCampaignRadarIndex,
+  validateDataDirectory,
+} from '../shared/data-guard.js';
+import {
+  embedCardJsonIntoPng,
+  exportCampaignToMarkdown,
+  parseUploadedBase64Asset,
+  type UploadedAssetHintKind,
+} from '../shared/export-import.js';
+import type {
+  CampaignMeta,
+  CharacterCardData,
+  DataIntegrityIssue,
+  HookRuntimeState,
+  LorebookEntry,
+  PresetModule,
+  PresetProfile,
+  RpMode,
+  SelectiveLogic,
+  StoryPanel,
+  StoryTurn,
+  TriggeredLoreRecord,
+  WorldbookData,
+} from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
@@ -38,10 +76,146 @@ const store = new TavernStore();
 
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
 let cachedCatalog: { at: number; value: ReturnType<typeof scanStCatalog> } | null = null;
+let cachedDataWarnings: { at: number; value: DataIntegrityIssue[] } | null = null;
 const ST_CATALOG_TTL_MS = 15_000;
+const DATA_WARNINGS_TTL_MS = 5_000;
 // Short-lived in-memory guard so a turn committed milliseconds ago shows before transcript.jsonl flushes
 const PENDING_COMMIT_TTL_MS = 8_000;
 const pendingCommitsByConv = new Map<string, Array<{ turnId: string; at: number }>>();
+
+const DEFAULT_PERSONA_ROLE_PROMPT = [
+  '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
+  '请严格以本会话提供的角色设定、世界观资料、压缩档案、近期剧情和下方激活的写作规则为准进行创作。',
+  '严禁代入编程助手身份，严禁在故事正文中提及代码、工具名称、系统规则或打破第四面墙（除非处于聊天/OOC模式）。',
+].join('\n');
+
+const DEFAULT_THEATER_CONTRACT = [
+  '【正文模式输出契约】',
+  '- 将完整主剧情正文写入 `rp_commit_turn` 的 `game` 字段（必填）。',
+  '- 可按当前预设与角色卡需求填写可选的 `tags`（顶部状态键值对）或 `panels`（结构化/折叠板块）。',
+  '- 如需提供快捷行动选项，可写入 `options` 数组；不需要则留空。',
+  '- 如需附带简短场外备注/留言，可写入 `comment` 字段；不需要则留空。',
+  '- 请把构思与推演留在原生内部思考块内，不要在正文中输出显式思考标签。',
+].join('\n');
+
+const DEFAULT_CHAT_CONTRACT = [
+  '【聊天 / OOC 模式输出契约】',
+  '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。',
+  '- 可以直接自然对话交流，或按需将重要共识通过 `rp_commit_turn`（`mode: "chat"`）留档。',
+].join('\n');
+
+function invalidateDataWarningsCache(): void {
+  cachedDataWarnings = null;
+}
+
+function getDataWarnings(forceRefresh = false): DataIntegrityIssue[] {
+  const now = Date.now();
+  if (!forceRefresh && cachedDataWarnings && now - cachedDataWarnings.at < DATA_WARNINGS_TTL_MS) {
+    return cachedDataWarnings.value;
+  }
+  const value = validateDataDirectory(store.dataDir);
+  cachedDataWarnings = { at: now, value };
+  return value;
+}
+
+function toFiniteNumber(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  return undefined;
+}
+
+function parseFloorsArg(raw: unknown): FloorCoord[] {
+  if (typeof raw === 'string') {
+    return parseFloorCoordString(raw);
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return [Math.floor(raw)];
+  }
+  if (!Array.isArray(raw)) return [];
+  const coords: FloorCoord[] = [];
+  for (const item of raw) {
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      coords.push(Math.floor(item));
+    } else if (typeof item === 'string') {
+      coords.push(...parseFloorCoordString(item));
+    } else if (Array.isArray(item) && item.length >= 2) {
+      const a = Number(item[0]);
+      const b = Number(item[1]);
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        coords.push([Math.floor(a), Math.floor(b)]);
+      }
+    } else if (Array.isArray(item) && item.length === 1) {
+      const a = Number(item[0]);
+      if (Number.isFinite(a)) {
+        coords.push(Math.floor(a));
+      }
+    }
+  }
+  return coords;
+}
+
+function parseStringList(raw: unknown, fallback: string[] = []): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return fallback;
+}
+
+function parseSelectiveLogicValue(raw: unknown): SelectiveLogic | undefined {
+  if (raw === 'and_any' || raw === 'not_all' || raw === 'not_any' || raw === 'and_all') {
+    return raw;
+  }
+  return undefined;
+}
+
+function resolveTriggeredLore(
+  hookState: HookRuntimeState,
+  activeCampaign: CampaignMeta | null,
+  activeTimelineId: string | null,
+  activeCard: CharacterCardData | null,
+  activeWorldbooks: WorldbookData[],
+): TriggeredLoreRecord[] {
+  let targetEntry =
+    activeTimelineId ? hookState.conversations[activeTimelineId] : undefined;
+  if (!targetEntry && activeCampaign) {
+    const matching = Object.values(hookState.conversations).filter(
+      (entry) =>
+        entry.campaignId === activeCampaign.id && entry.arcNumber === activeCampaign.arcNumber,
+    );
+    matching.sort((a, b) => (b.lastInjectedAt || '').localeCompare(a.lastInjectedAt || ''));
+    targetEntry = matching[0];
+  }
+  if (!targetEntry) return [];
+  if (Array.isArray(targetEntry.triggeredLoreLog) && targetEntry.triggeredLoreLog.length > 0) {
+    return targetEntry.triggeredLoreLog;
+  }
+  // Backward-compatible synthesis for conversations started before triggeredLoreLog existed
+  const uids = targetEntry.injectedLoreUids || {};
+  const keys = Object.keys(uids);
+  if (keys.length === 0) return [];
+  const annotated = collectAllLoreEntriesAnnotated(activeCard, activeWorldbooks);
+  const byKey = new Map(annotated.map((item) => [item.key, item]));
+  const records: TriggeredLoreRecord[] = [];
+  for (const [key, turnNum] of Object.entries(uids)) {
+    const found = byKey.get(key);
+    if (!found) continue;
+    records.push({
+      key,
+      comment: found.entry.comment || key,
+      source: found.source,
+      constant: Boolean(found.entry.constant || turnNum === 0),
+      matchedKeys: [],
+      turnNum,
+      recursionDepth: 0,
+    });
+  }
+  return records;
+}
 
 function recordPendingCommit(convId: string, turnId: string): void {
   const now = Date.now();
@@ -182,7 +356,13 @@ function buildStatePayload(
   );
   const archive = activeCampaign ? store.getArchive(activeCampaign.id) : '';
   const archiveDraft = activeCampaign ? store.getArchiveDraft(activeCampaign.id) : '';
+  const archiveSnapshots = activeCampaign ? store.listArchiveSnapshots(activeCampaign.id) : [];
   const handoffTail = activeCampaign ? store.getHandoffTail(activeCampaign.id) : [];
+  const personas = store.listPersonas();
+  const tasteAnchors = {
+    global: store.getGlobalTasteAnchors(),
+    campaign: activeCampaign ? store.getCampaignTasteAnchors(activeCampaign.id) : '',
+  };
 
   const staticChars =
     (activeCard?.description.length || 0) +
@@ -191,6 +371,20 @@ function buildStatePayload(
     archive.length +
     4000;
   const liveTelemetry = timelineInfo?.activeTimeline || null;
+  const activeTimelineId = liveTelemetry?.conversationId || null;
+  const hookState = store.getHookState();
+  const activeWorldbooks = activeCampaign
+    ? activeCampaign.activeWorldbookIds
+        .map((id) => worldbooks.find((w) => w.id === id))
+        .filter((w): w is WorldbookData => Boolean(w))
+    : [];
+  const triggeredLore = resolveTriggeredLore(
+    hookState,
+    activeCampaign,
+    activeTimelineId,
+    activeCard,
+    activeWorldbooks,
+  );
 
   const fallbackEstimatedTokens = activeCampaign
     ? estimateArcContextTokens(staticChars, currentArcTurns, handoffTail)
@@ -204,7 +398,9 @@ function buildStatePayload(
     config,
     campaigns,
     activeCampaign,
-    activeCard,
+    activeCard: activeCard
+      ? { ...activeCard, avatarDataUrl: store.getCardAvatarDataUrl(activeCard) }
+      : null,
     activePreset,
     cards: cards.map((c) => ({
       id: c.id,
@@ -212,6 +408,7 @@ function buildStatePayload(
       tags: c.tags,
       embeddedLoreCount: c.embeddedLorebook?.length || 0,
       greetingsCount: 1 + (c.alternateGreetings?.length || 0),
+      avatarDataUrl: store.getCardAvatarDataUrl(c),
     })),
     worldbooks: worldbooks.map((w) => ({
       id: w.id,
@@ -219,18 +416,24 @@ function buildStatePayload(
       entryCount: w.entries.length,
     })),
     presets,
+    personas,
     arcNumbers,
     currentArcTurns,
     storedArcTurnCount,
     timelines: timelineInfo?.timelines || [],
-    activeTimelineId: liveTelemetry?.conversationId || null,
+    activeTimelineId,
     totalFloorCount: archivedTurns.length + currentArcTurns.length,
+    archivedTotalCount: archivedTurns.length,
     archivedTurnsPreview: archivedTurns.slice(-40),
     archive,
     archiveDraft,
+    archiveSnapshots,
     handoffTail,
     estimatedArcTokens,
     liveTelemetry,
+    triggeredLore,
+    tasteAnchors,
+    dataWarnings: getDataWarnings(Boolean(opts.forceCatalogRefresh)),
     campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id) : {},
     sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
@@ -369,15 +572,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_recall_floors',
       description:
-        'On-demand flashback tool: search or read exact archived raw floors from earlier arcs (replaces rp-recall without bloating context).',
+        'On-demand flashback tool: recall exact floors by multi-range coordinates (e.g. [[17, 19], 42]) or CJK-aware BM25 hybrid keyword search across archived & active-branch floors without bloating context.',
       inputSchema: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: 'Optional keyword/phrase to search across archived floors.' },
-          startFloor: { type: 'number', description: 'Optional starting floor number (inclusive).' },
-          endFloor: { type: 'number', description: 'Optional ending floor number (inclusive).' },
+          floors: {
+            type: 'array',
+            description:
+              'Optional explicit floor coordinates: array of floor numbers or [start, end] 2-number tuples (e.g. [[17, 19], 42]). A string coordinate expression like "17-19, 42" is also accepted.',
+            items: {
+              anyOf: [
+                { type: 'number' },
+                { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+              ],
+            },
+          },
+          fromFloor: { type: 'number', description: 'Optional starting floor number (inclusive).' },
+          toFloor: { type: 'number', description: 'Optional ending floor number (inclusive).' },
           arc: { type: 'number', description: 'Optional specific arc number.' },
-          limit: { type: 'number', description: 'Max floors to return (default 6, max 15).' },
+          query: { type: 'string', description: 'Optional keyword/phrase for CJK-aware BM25 search.' },
+          starredOnly: { type: 'boolean', description: 'If true, only include starred bookmark floors.' },
+          mode: {
+            type: 'string',
+            enum: ['theater', 'chat'],
+            description: 'Optional mode filter ("theater" story prose or "chat" OOC).',
+          },
+          contextWindow: {
+            type: 'number',
+            description: 'Number of neighboring floors (±N) to include around matches (default 1 for query, 0 for explicit coordinates).',
+          },
+          limit: { type: 'number', description: 'Max primary matches to return (default 12).' },
+          maxChars: { type: 'number', description: 'Strict output character budget (default 12000).' },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -396,6 +621,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       _meta: { 'antigravity/alwaysLoad': true },
     },
     {
+      name: 'rp_get_compaction_context',
+      description:
+        'Fetch the current arc floor anchor table (floor range, all starred bookmarks & notes, OOC consensus turns, segment milestones), existing archive, and active compaction template before running /rp-compact.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      _meta: { 'antigravity/alwaysLoad': true },
+    },
+    {
       name: 'rp_save_archive_draft',
       description:
         'Save a 6-dimensional live director archive draft generated during /rp-compact so the user can review and commit it in the AgyTavern side panel.',
@@ -407,6 +642,57 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
+    },
+    {
+      name: 'rp_inspect_campaign_index',
+      description:
+        'Build a compact structural radar index of a campaign (active card/worldbook/preset metadata, per-arc floor breakdowns, starred floors, OOC counts, archive headings, taste anchors, vars keys, and data integrity warnings).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: {
+            type: 'string',
+            description: 'Optional target campaign ID (defaults to active campaign).',
+          },
+        },
+      },
+    },
+    {
+      name: 'rp_read_reference',
+      description:
+        'Browse or read jailed reference books/novels/lore docs inside data/references/ (auto-decodes UTF-8/GB18030/UTF-16; supports list, outline, chapter, excerpt, and search modes).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'read'],
+            description: 'List readable files in data/references/ or read a specific file.',
+          },
+          relPath: {
+            type: 'string',
+            description: 'Relative path inside data/references/ when action is "read".',
+          },
+          mode: {
+            type: 'string',
+            enum: ['outline', 'chapter', 'excerpt', 'search'],
+            description: 'Reading mode: chapter outline, specific chapter, char excerpt, or substring search.',
+          },
+          chapterIndex: { type: 'number', description: '0-based chapter index when mode is "chapter".' },
+          startChar: { type: 'number', description: '0-based starting character offset when mode is "excerpt".' },
+          maxChars: { type: 'number', description: 'Maximum characters to return (default 6000).' },
+          query: { type: 'string', description: 'Substring query when mode is "search".' },
+        },
+      },
+    },
+    {
+      name: 'rp_validate_data',
+      description:
+        'Validate all JSON and JSONL files under AgyTavern data/ and report syntax errors, corrupted lines, or missing required fields.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
     },
     // ---- App-only tools (invisible to the model) ----
     {
@@ -438,6 +724,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               'delete_worldbook',
               'update_vars',
               'update_ui_config',
+              'apply_persona',
             ],
           },
           campaignId: { type: 'string' },
@@ -446,6 +733,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           cardId: { type: 'string' },
           presetId: { type: 'string' },
           worldbookId: { type: 'string' },
+          personaId: { type: 'string' },
           attached: { type: 'boolean' },
           vars: { type: 'object', additionalProperties: true },
           activeWorldbookIds: { type: 'array', items: { type: 'string' } },
@@ -455,6 +743,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           greetingIndex: { type: 'number' },
           keepTailTurns: { type: 'number' },
           warnTokenK: { type: 'number' },
+          loreScanDepth: { type: 'number' },
+          loreMaxRecursion: { type: 'number' },
+          injectTasteAnchors: { type: 'boolean' },
           authorsNote: { type: 'string' },
           moduleId: { type: 'string' },
           moduleEnabled: { type: 'boolean' },
@@ -464,6 +755,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           enabled: { type: 'boolean' },
           fontSizePx: { type: 'number' },
           lineHeight: { type: 'number' },
+          readerWidthPx: { type: 'number' },
+          showCommentByDefault: { type: 'boolean' },
+          showStatusBadge: { type: 'boolean' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -522,6 +816,91 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           kind: { type: 'string', enum: ['card', 'worldbook', 'preset'] },
           id: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_archive_ops',
+      description: 'Discard archive draft, read/restore historical archive snapshots, or save campaign/global taste anchors.',
+      inputSchema: {
+        type: 'object',
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['discard_draft', 'read_snapshot', 'restore_snapshot', 'save_taste'],
+          },
+          filename: { type: 'string' },
+          scope: { type: 'string', enum: ['campaign', 'global'] },
+          markdown: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_search_floors',
+      description: 'Search, coordinate-filter, and paginate archived (and optional current-arc) floors for the Logs tab.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          arc: { type: 'number' },
+          starredOnly: { type: 'boolean' },
+          includeCurrentArc: { type: 'boolean' },
+          limit: { type: 'number' },
+          offset: { type: 'number' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_manage_asset',
+      description: 'Create, update, or delete character cards, worldbooks, lore entries, presets, preset modules, and user personas.',
+      inputSchema: {
+        type: 'object',
+        required: ['kind', 'op'],
+        properties: {
+          kind: {
+            type: 'string',
+            enum: ['card', 'worldbook', 'lore_entry', 'preset', 'preset_module', 'persona'],
+          },
+          op: { type: 'string', enum: ['save', 'delete'] },
+          id: { type: 'string' },
+          targetKind: { type: 'string', enum: ['card', 'worldbook'] },
+          targetId: { type: 'string' },
+          data: { type: 'object', additionalProperties: true },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_upload_asset',
+      description: 'Upload and import a base64-encoded PNG character card, JSON character card, worldbook, or preset from the UI.',
+      inputSchema: {
+        type: 'object',
+        required: ['filename', 'base64Content'],
+        properties: {
+          filename: { type: 'string' },
+          base64Content: { type: 'string' },
+          hintKind: { type: 'string', enum: ['auto', 'card', 'worldbook', 'preset'] },
+          createCampaignIfCard: { type: 'boolean' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_export_asset',
+      description: 'Export the active campaign story to Markdown or a character card to a SillyTavern V2/V3 PNG.',
+      inputSchema: {
+        type: 'object',
+        required: ['kind'],
+        properties: {
+          kind: { type: 'string', enum: ['campaign_markdown', 'card_png'] },
+          cardId: { type: 'string' },
+          includeComments: { type: 'boolean' },
+          includeOoc: { type: 'boolean' },
+          includeArchive: { type: 'boolean' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -662,6 +1041,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (timelineInfo.activeTimeline) {
           recordPendingCommit(timelineInfo.activeTimeline.conversationId, turn.id);
         }
+        invalidateDataWarningsCache();
 
         const badge = [
           turn.status?.location,
@@ -686,45 +1066,53 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_recall_floors': {
         const camp = getActiveCampaignOrThrow();
-        const limit = Math.max(1, Math.min(15, Number(args.limit) || 6));
-        let pool: StoryTurn[] =
-          typeof args.arc === 'number'
-            ? store.readArcTurns(camp.id, args.arc)
-            : store.readAllTurns(camp.id);
+        const archivedTurns = store
+          .readAllTurns(camp.id)
+          .filter((t) => t.arc < camp.arcNumber);
+        const { projectedArcTurns } = resolveCampaignTimeline(camp);
+        const allTurns = [...archivedTurns, ...projectedArcTurns];
 
-        if (typeof args.startFloor === 'number') {
-          pool = pool.filter((t) => t.floor >= (args.startFloor as number));
-        }
-        if (typeof args.endFloor === 'number') {
-          pool = pool.filter((t) => t.floor <= (args.endFloor as number));
-        }
-        if (typeof args.query === 'string' && args.query.trim()) {
-          const q = args.query.trim().toLowerCase();
-          pool = pool.filter((t) =>
-            `${t.userMessage}\n${t.game}\n${t.comment}\n${t.status?.summary || ''}`
-              .toLowerCase()
-              .includes(q),
-          );
-        }
+        const parsedFloors = parseFloorsArg(args.floors);
+        const fromFloor = toFiniteNumber(args.fromFloor ?? args.startFloor);
+        const toFloor = toFiniteNumber(args.toFloor ?? args.endFloor);
+        const arc = toFiniteNumber(args.arc);
+        const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+        const starredOnly = args.starredOnly === true ? true : undefined;
+        const mode: RpMode | undefined =
+          args.mode === 'theater' || args.mode === 'chat' ? args.mode : undefined;
+        const rawWindow = toFiniteNumber(args.contextWindow);
+        const contextWindow =
+          rawWindow !== undefined ? Math.max(0, Math.min(5, Math.floor(rawWindow))) : undefined;
+        const rawLimit = toFiniteNumber(args.limit);
+        const limit =
+          rawLimit !== undefined ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : undefined;
+        const rawMaxChars = toFiniteNumber(args.maxChars);
+        const maxChars =
+          rawMaxChars !== undefined
+            ? Math.max(200, Math.min(60_000, Math.floor(rawMaxChars)))
+            : undefined;
 
-        const matched = pool.slice(-limit);
-        if (matched.length === 0) {
-          return {
-            content: [{ type: 'text', text: '未检索到匹配的归档原楼层。' }],
-          };
-        }
-        const formatted = matched
-          .map(
-            (t) =>
-              `### 第 #${t.floor} 楼（第 ${t.arc} 段 · ${t.timestamp.slice(0, 16)}）\n` +
-              (t.userMessage ? `**用户**：${t.userMessage}\n` : '') +
-              `**正文**：\n${t.game}` +
-              (t.comment ? `\n**留言**：${t.comment}` : ''),
-          )
-          .join('\n\n---\n\n');
+        const opts: RecallOptions = {
+          ...(parsedFloors.length > 0 ? { floors: parsedFloors } : {}),
+          ...(fromFloor !== undefined ? { fromFloor: Math.floor(fromFloor) } : {}),
+          ...(toFloor !== undefined ? { toFloor: Math.floor(toFloor) } : {}),
+          ...(arc !== undefined ? { arc: Math.floor(arc) } : {}),
+          ...(query !== undefined ? { query } : {}),
+          ...(starredOnly ? { starredOnly: true } : {}),
+          ...(mode ? { mode } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(maxChars !== undefined ? { maxChars } : {}),
+        };
 
+        const res = recallFloorsHybrid(allTurns, opts);
         return {
-          content: [{ type: 'text', text: `共召回 ${matched.length} 条历史楼层：\n\n${formatted}` }],
+          content: [
+            {
+              type: 'text',
+              text: res.formattedText || '未检索到匹配的楼层记录。',
+            },
+          ],
         };
       }
 
@@ -757,11 +1145,48 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         return { content: [{ type: 'text', text }] };
       }
 
+      case 'rp_get_compaction_context': {
+        const camp = getActiveCampaignOrThrow();
+        const cfg = store.getConfig();
+        const activePreset =
+          (camp.presetId ? store.getPreset(camp.presetId) : null) ||
+          (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null) ||
+          store.listPresets()[0] ||
+          null;
+        const { projectedArcTurns } = resolveCampaignTimeline(camp);
+        const anchorTable = buildCompactionAnchorTable(projectedArcTurns);
+        const existingArchive = store.getArchive(camp.id).trim();
+        const customTemplate = activePreset?.compactionTemplate?.trim();
+        const templateText = customTemplate || SIX_DIM_ARCHIVE_TEMPLATE;
+        const templateLabel = customTemplate
+          ? `当前预设专属压缩模板（${activePreset?.name}）`
+          : '默认 6 维活态导演档案模板';
+
+        const text = [
+          `# Compaction Context — ${camp.name}（第 ${camp.arcNumber} 段 · 已完成 ${camp.compactionCount} 次压缩）`,
+          '',
+          anchorTable,
+          '',
+          '## 既有归档档案（旧档基线）',
+          '',
+          existingArchive || '首次压缩，尚无旧档',
+          '',
+          `## 压缩模板指引（${templateLabel}）`,
+          '',
+          templateText,
+        ].join('\n');
+
+        return {
+          content: [{ type: 'text', text }],
+        };
+      }
+
       case 'rp_save_archive_draft': {
         const camp = getActiveCampaignOrThrow();
         const draft = String(args.draftMarkdown || '').trim();
         if (!draft) throw new Error('draftMarkdown 不能为空');
         store.saveArchiveDraft(camp.id, draft);
+        invalidateDataWarningsCache();
         const state = buildStatePayload();
         return {
           content: [
@@ -771,6 +1196,91 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             },
           ],
           structuredContent: { ...state, focusTab: 'archive' },
+        };
+      }
+
+      case 'rp_inspect_campaign_index': {
+        const requestedId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+        const targetId = requestedId || getActiveCampaignOrThrow().id;
+        const radar = buildCampaignRadarIndex(store, targetId);
+        return {
+          content: [{ type: 'text', text: radar.formattedMarkdown }],
+          structuredContent: { ...radar },
+        };
+      }
+
+      case 'rp_read_reference': {
+        const refsDir = path.join(store.dataDir, 'references');
+        const relPath = typeof args.relPath === 'string' ? args.relPath.trim() : '';
+        const action =
+          args.action === 'list' || args.action === 'read'
+            ? args.action
+            : relPath
+              ? 'read'
+              : 'list';
+
+        if (action === 'list') {
+          const files = listReferenceFiles(refsDir);
+          const text =
+            files.length === 0
+              ? 'data/references/ 目录下暂无可读参考文件（支持 .txt / .md / .json）。'
+              : [
+                  `# Reference Files (${files.length})`,
+                  '',
+                  ...files.map((f) => `- \`${f.relPath}\` (${f.sizeBytes} bytes)`),
+                ].join('\n');
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: { action: 'list', files },
+          };
+        }
+
+        if (!relPath) {
+          throw new Error('读取参考文件时 relPath 不能为空（列出目录请传 action: "list"）');
+        }
+        const rawMode = typeof args.mode === 'string' ? args.mode : undefined;
+        const mode: ReferenceReadMode | undefined =
+          rawMode === 'outline' ||
+          rawMode === 'chapter' ||
+          rawMode === 'excerpt' ||
+          rawMode === 'search'
+            ? rawMode
+            : undefined;
+        const chapterIndex = toFiniteNumber(args.chapterIndex);
+        const startChar = toFiniteNumber(args.startChar);
+        const maxChars = toFiniteNumber(args.maxChars);
+        const query = typeof args.query === 'string' ? args.query : undefined;
+
+        const result = readReferenceFile(refsDir, relPath, {
+          ...(mode ? { mode } : {}),
+          ...(chapterIndex !== undefined ? { chapterIndex: Math.floor(chapterIndex) } : {}),
+          ...(startChar !== undefined ? { startChar: Math.floor(startChar) } : {}),
+          ...(maxChars !== undefined ? { maxChars: Math.floor(maxChars) } : {}),
+          ...(query !== undefined ? { query } : {}),
+        });
+
+        return {
+          content: [{ type: 'text', text: result.previewText }],
+          structuredContent: { ...result },
+        };
+      }
+
+      case 'rp_validate_data': {
+        const issues = validateDataDirectory(store.dataDir);
+        cachedDataWarnings = { at: Date.now(), value: issues };
+        const errorCount = issues.filter((i) => i.severity === 'error').length;
+        const warnCount = issues.filter((i) => i.severity === 'warn').length;
+        const text =
+          issues.length === 0
+            ? '✅ 数据完整性校验通过：data/ 目录下所有 JSON / JSONL 文件均未发现结构问题。'
+            : [
+                `⚠️ 数据完整性校验发现 ${issues.length} 项问题（${errorCount} error, ${warnCount} warn）：`,
+                '',
+                ...issues.map((i) => `- [${i.severity.toUpperCase()}] \`${i.file}\`: ${i.message}`),
+              ].join('\n');
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: { issues },
         };
       }
 
@@ -786,9 +1296,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_update_campaign': {
         const action = String(args.action || 'update');
         if (action === 'update_ui_config') {
+          const widthPx = toFiniteNumber(args.readerWidthPx);
           store.saveConfig({
-            ...(typeof args.fontSizePx === 'number' ? { fontSizePx: args.fontSizePx } : {}),
-            ...(typeof args.lineHeight === 'number' ? { lineHeight: args.lineHeight } : {}),
+            ...(typeof args.fontSizePx === 'number' && Number.isFinite(args.fontSizePx)
+              ? { fontSizePx: args.fontSizePx }
+              : {}),
+            ...(typeof args.lineHeight === 'number' && Number.isFinite(args.lineHeight)
+              ? { lineHeight: args.lineHeight }
+              : {}),
+            ...(widthPx !== undefined
+              ? { readerWidthPx: Math.max(560, Math.min(1100, Math.round(widthPx))) }
+              : {}),
+            ...(typeof args.showCommentByDefault === 'boolean'
+              ? { showCommentByDefault: args.showCommentByDefault }
+              : {}),
+            ...(typeof args.showStatusBadge === 'boolean'
+              ? { showStatusBadge: args.showStatusBadge }
+              : {}),
           });
         } else if (action === 'switch' && typeof args.campaignId === 'string') {
           const target = store.getCampaign(args.campaignId);
@@ -827,7 +1351,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             keepTailTurns: prev.keepTailTurns,
             warnTokenK: prev.warnTokenK,
             authorsNote: prev.authorsNote,
+            ...(prev.personaId ? { personaId: prev.personaId } : {}),
+            ...(prev.loreScanDepth !== undefined ? { loreScanDepth: prev.loreScanDepth } : {}),
+            ...(prev.loreMaxRecursion !== undefined
+              ? { loreMaxRecursion: prev.loreMaxRecursion }
+              : {}),
+            ...(prev.injectTasteAnchors !== undefined
+              ? { injectTasteAnchors: prev.injectTasteAnchors }
+              : {}),
           });
+          invalidateDataWarningsCache();
           const state = buildStatePayload();
           return {
             content: [{ type: 'text', text: `created:${created.id}` }],
@@ -927,8 +1460,30 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const wbId = String(args.worldbookId || '').trim();
           if (!wbId) throw new Error('worldbookId 不能为空');
           store.deleteWorldbook(wbId);
+        } else if (action === 'apply_persona') {
+          const camp = getActiveCampaignOrThrow();
+          const personaId = String(args.personaId || '').trim();
+          const persona = personaId ? store.getPersona(personaId) : null;
+          if (!persona) throw new Error(`未找到用户人设：${personaId}`);
+          store.saveCampaign({
+            ...camp,
+            personaId: persona.id,
+            userName: persona.name,
+            userPersona: persona.description,
+          });
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `applied_persona:${persona.id}` }],
+            structuredContent: {
+              ...state,
+              toast: `已应用玩家人设「${persona.name}」`,
+            },
+          };
         } else {
           const camp = getActiveCampaignOrThrow();
+          const scanDepth = toFiniteNumber(args.loreScanDepth);
+          const maxRecursion = toFiniteNumber(args.loreMaxRecursion);
           store.saveCampaign({
             ...camp,
             ...(typeof args.mode === 'string' && (args.mode === 'theater' || args.mode === 'chat')
@@ -938,14 +1493,27 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(Array.isArray(args.activeWorldbookIds)
               ? { activeWorldbookIds: args.activeWorldbookIds.map(String) }
               : {}),
+            ...(typeof args.personaId === 'string'
+              ? { personaId: args.personaId.trim() || undefined }
+              : {}),
             ...(typeof args.userName === 'string' ? { userName: args.userName } : {}),
             ...(typeof args.userPersona === 'string' ? { userPersona: args.userPersona } : {}),
             ...(typeof args.greetingIndex === 'number' ? { greetingIndex: args.greetingIndex } : {}),
             ...(typeof args.keepTailTurns === 'number' ? { keepTailTurns: args.keepTailTurns } : {}),
             ...(typeof args.warnTokenK === 'number' ? { warnTokenK: args.warnTokenK } : {}),
+            ...(scanDepth !== undefined
+              ? { loreScanDepth: Math.max(0, Math.min(20, Math.round(scanDepth))) }
+              : {}),
+            ...(maxRecursion !== undefined
+              ? { loreMaxRecursion: Math.max(0, Math.min(5, Math.round(maxRecursion))) }
+              : {}),
+            ...(typeof args.injectTasteAnchors === 'boolean'
+              ? { injectTasteAnchors: args.injectTasteAnchors }
+              : {}),
             ...(typeof args.authorsNote === 'string' ? { authorsNote: args.authorsNote } : {}),
           });
         }
+        invalidateDataWarningsCache();
         const state = buildStatePayload();
         return { content: [{ type: 'text', text: 'updated' }], structuredContent: state };
       }
@@ -957,6 +1525,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         let importedMessage = '';
         if (kind === 'card') {
           const card = store.saveCard(parseCharacterCardFile(fullPath));
+          if (fullPath.toLowerCase().endsWith('.png')) {
+            store.saveCardAvatar(card.id, fs.readFileSync(fullPath));
+          }
           importedMessage = `已导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
@@ -985,6 +1556,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         } else {
           throw new Error(`Unsupported import kind: ${kind}`);
         }
+        invalidateDataWarningsCache();
         const state = buildStatePayload({ forceCatalogRefresh: true });
         return {
           content: [{ type: 'text', text: importedMessage }],
@@ -1006,6 +1578,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           },
           turnId,
         );
+        invalidateDataWarningsCache();
         const state = buildStatePayload();
         return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
       }
@@ -1023,6 +1596,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           keepTailTurns: typeof args.keepTailTurns === 'number' ? args.keepTailTurns : undefined,
           turnsOverride: timelineInfo.projectedArcTurns,
         });
+        invalidateDataWarningsCache();
         const state = buildStatePayload();
         return {
           content: [
@@ -1054,9 +1628,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const cardId = id || camp?.cardId || '';
           const card = cardId ? store.getCard(cardId) : null;
           if (!card) throw new Error('未找到角色卡');
+          const avatarDataUrl = store.getCardAvatarDataUrl(card);
           return {
             content: [{ type: 'text', text: `card:${card.id}` }],
-            structuredContent: { assetKind: 'card', asset: card },
+            structuredContent: {
+              assetKind: 'card',
+              asset: { ...card, avatarDataUrl },
+              avatarDataUrl,
+            },
           };
         }
         if (kind === 'worldbook') {
@@ -1077,6 +1656,674 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
         throw new Error(`Unsupported inspect kind: ${kind}`);
+      }
+
+      case 'rp_app_archive_ops': {
+        const action = String(args.action || '');
+        if (action === 'discard_draft') {
+          const camp = getActiveCampaignOrThrow();
+          store.clearArchiveDraft(camp.id);
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: 'discarded' }],
+            structuredContent: { ...state, toast: '已放弃待审阅的压缩草案' },
+          };
+        }
+        if (action === 'read_snapshot') {
+          const camp = getActiveCampaignOrThrow();
+          const filename = String(args.filename || '').trim();
+          if (!filename) throw new Error('filename 不能为空');
+          const snapshotContent = store.readArchiveSnapshot(camp.id, filename);
+          return {
+            content: [{ type: 'text', text: snapshotContent }],
+            structuredContent: {
+              snapshotFilename: filename,
+              snapshotContent,
+            },
+          };
+        }
+        if (action === 'restore_snapshot') {
+          const camp = getActiveCampaignOrThrow();
+          const filename = String(args.filename || '').trim();
+          if (!filename) throw new Error('filename 不能为空');
+          store.restoreArchiveSnapshot(camp.id, filename);
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `restored:${filename}` }],
+            structuredContent: {
+              ...state,
+              toast: '已回滚档案至所选历史快照（原档案已自动备份）',
+            },
+          };
+        }
+        if (action === 'save_taste') {
+          const scope = args.scope === 'global' ? 'global' : 'campaign';
+          const markdown = String(args.markdown ?? '');
+          if (scope === 'global') {
+            store.saveGlobalTasteAnchors(markdown);
+          } else {
+            const camp = getActiveCampaignOrThrow();
+            store.saveCampaignTasteAnchors(camp.id, markdown);
+          }
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          const toast =
+            scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
+          return {
+            content: [{ type: 'text', text: `saved_taste:${scope}` }],
+            structuredContent: { ...state, toast },
+          };
+        }
+        throw new Error(`Unsupported archive_ops action: ${action}`);
+      }
+
+      case 'rp_app_search_floors': {
+        const cfg = store.getConfig();
+        const camp = cfg.activeCampaignId
+          ? store.getCampaign(cfg.activeCampaignId)
+          : store.listCampaigns()[0] || null;
+        if (!camp) {
+          return {
+            content: [{ type: 'text', text: 'ok' }],
+            structuredContent: { turns: [], total: 0, hasMore: false, usedQuery: '' },
+          };
+        }
+
+        const archivedTurns = store
+          .readAllTurns(camp.id)
+          .filter((t) => t.arc < camp.arcNumber);
+        let pool: StoryTurn[] =
+          args.includeCurrentArc === true
+            ? [...archivedTurns, ...resolveCampaignTimeline(camp).projectedArcTurns]
+            : [...archivedTurns];
+
+        const targetArc = toFiniteNumber(args.arc);
+        if (targetArc !== undefined) {
+          const arcNum = Math.floor(targetArc);
+          pool = pool.filter((t) => t.arc === arcNum);
+        }
+        if (args.starredOnly === true) {
+          pool = pool.filter((t) => Boolean(t.starred));
+        }
+
+        const rawLimit = toFiniteNumber(args.limit);
+        const limit = Math.max(1, Math.min(200, rawLimit !== undefined ? Math.floor(rawLimit) : 50));
+        const rawOffset = toFiniteNumber(args.offset);
+        const offset = Math.max(0, rawOffset !== undefined ? Math.floor(rawOffset) : 0);
+        const q = typeof args.query === 'string' ? args.query.trim() : '';
+
+        if (q) {
+          const coords = parseFloorCoordString(q);
+          const res =
+            coords.length > 0
+              ? recallFloorsHybrid(pool, { floors: coords, limit: 100, maxChars: 200_000 })
+              : recallFloorsHybrid(pool, {
+                  query: q,
+                  contextWindow: 0,
+                  limit: 100,
+                  maxChars: 200_000,
+                });
+          const slice = res.hits.slice(offset, offset + limit);
+          const total = res.hits.length;
+          const hasMore = offset + slice.length < total;
+          return {
+            content: [{ type: 'text', text: `matched:${total}` }],
+            structuredContent: {
+              turns: slice.map((h) => h.turn),
+              total,
+              hasMore,
+              usedQuery: q,
+            },
+          };
+        }
+
+        pool.sort(
+          (a, b) => b.arc - a.arc || b.floor - a.floor || b.timestamp.localeCompare(a.timestamp),
+        );
+        const turns = pool.slice(offset, offset + limit);
+        const total = pool.length;
+        const hasMore = offset + turns.length < total;
+        return {
+          content: [{ type: 'text', text: `listed:${total}` }],
+          structuredContent: {
+            turns,
+            total,
+            hasMore,
+            usedQuery: '',
+          },
+        };
+      }
+
+      case 'rp_app_manage_asset': {
+        const kind = String(args.kind || '');
+        const op = String(args.op || '');
+        const idArg = typeof args.id === 'string' ? args.id.trim() : '';
+        const data =
+          args.data && typeof args.data === 'object' && !Array.isArray(args.data)
+            ? (args.data as Record<string, unknown>)
+            : {};
+        let toast = '';
+
+        if (kind === 'card') {
+          if (op === 'save') {
+            const cardId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            const existing = cardId ? store.getCard(cardId) : null;
+            const name =
+              typeof data.name === 'string' ? data.name.trim() : existing?.name || '';
+            if (!name) throw new Error('角色卡名称不能为空');
+            const alternateGreetings = Array.isArray(data.alternateGreetings)
+              ? data.alternateGreetings.map(String).filter((s) => s.trim().length > 0)
+              : existing?.alternateGreetings || [];
+            const tags =
+              'tags' in data ? parseStringList(data.tags) : existing?.tags || [];
+            const nextCard: CharacterCardData = {
+              id: existing ? existing.id : cardId || sanitizeId(name, 'card'),
+              name,
+              description:
+                typeof data.description === 'string'
+                  ? data.description
+                  : existing?.description || '',
+              personality:
+                typeof data.personality === 'string'
+                  ? data.personality
+                  : existing?.personality || '',
+              scenario:
+                typeof data.scenario === 'string' ? data.scenario : existing?.scenario || '',
+              firstMessage:
+                typeof data.firstMessage === 'string'
+                  ? data.firstMessage
+                  : existing?.firstMessage || '',
+              alternateGreetings,
+              messageExample:
+                typeof data.messageExample === 'string'
+                  ? data.messageExample
+                  : existing?.messageExample || '',
+              systemPrompt:
+                typeof data.systemPrompt === 'string'
+                  ? data.systemPrompt
+                  : existing?.systemPrompt || '',
+              postHistoryInstructions:
+                typeof data.postHistoryInstructions === 'string'
+                  ? data.postHistoryInstructions
+                  : existing?.postHistoryInstructions || '',
+              creatorNotes:
+                typeof data.creatorNotes === 'string'
+                  ? data.creatorNotes
+                  : existing?.creatorNotes || '',
+              tags,
+              ...(existing?.embeddedLorebook
+                ? { embeddedLorebook: existing.embeddedLorebook }
+                : {}),
+              ...(existing?.avatarFile ? { avatarFile: existing.avatarFile } : {}),
+              ...(existing?.sourcePath ? { sourcePath: existing.sourcePath } : {}),
+              importedAt: existing?.importedAt || new Date().toISOString(),
+            };
+            const saved = store.saveCard(nextCard);
+            toast = existing ? `已保存角色卡「${saved.name}」` : `已新建角色卡「${saved.name}」`;
+          } else if (op === 'delete') {
+            const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            if (!targetId) throw new Error('删除角色卡时 id 不能为空');
+            const removed = store.deleteCard(targetId);
+            if (!removed) throw new Error(`未找到角色卡：${targetId}`);
+            toast = '已删除角色卡';
+          } else {
+            throw new Error(`Unsupported op for card: ${op}`);
+          }
+        } else if (kind === 'worldbook') {
+          if (op === 'save') {
+            const wbId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            const existing = wbId ? store.getWorldbook(wbId) : null;
+            const name =
+              typeof data.name === 'string' ? data.name.trim() : existing?.name || '';
+            if (!name) throw new Error('世界书名称不能为空');
+            const saved = store.saveWorldbook({
+              id: existing ? existing.id : wbId || sanitizeId(name, 'wb'),
+              name,
+              ...(existing?.sourcePath ? { sourcePath: existing.sourcePath } : {}),
+              importedAt: existing?.importedAt || new Date().toISOString(),
+              entries: existing ? existing.entries : [],
+            });
+            toast = existing ? `已保存世界书「${saved.name}」` : `已新建世界书「${saved.name}」`;
+          } else if (op === 'delete') {
+            const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            if (!targetId) throw new Error('删除世界书时 id 不能为空');
+            store.deleteWorldbook(targetId);
+            toast = '已删除世界书';
+          } else {
+            throw new Error(`Unsupported op for worldbook: ${op}`);
+          }
+        } else if (kind === 'lore_entry') {
+          const targetKind = String(args.targetKind || data.targetKind || '');
+          const targetId = String(args.targetId || data.targetId || '').trim();
+          if ((targetKind !== 'card' && targetKind !== 'worldbook') || !targetId) {
+            throw new Error('操作世界书词条需要有效的 targetKind ("card" | "worldbook") 和 targetId');
+          }
+
+          let entries: LorebookEntry[];
+          const targetCard = targetKind === 'card' ? store.getCard(targetId) : null;
+          const targetWb = targetKind === 'worldbook' ? store.getWorldbook(targetId) : null;
+          if (targetKind === 'card') {
+            if (!targetCard) throw new Error(`未找到角色卡：${targetId}`);
+            entries = [...(targetCard.embeddedLorebook || [])];
+          } else {
+            if (!targetWb) throw new Error(`未找到世界书：${targetId}`);
+            entries = [...targetWb.entries];
+          }
+
+          const persistEntries = (nextEntries: LorebookEntry[]) => {
+            if (targetKind === 'card' && targetCard) {
+              store.saveCard({ ...targetCard, embeddedLorebook: nextEntries });
+            } else if (targetWb) {
+              store.saveWorldbook({ ...targetWb, entries: nextEntries });
+            }
+          };
+
+          if (op === 'save') {
+            const rawUid =
+              idArg || (typeof data.uid === 'string' ? data.uid.trim() : '');
+            const existingIdx = rawUid ? entries.findIndex((e) => e.uid === rawUid) : -1;
+            const existing = existingIdx >= 0 ? entries[existingIdx] : null;
+            const uid = existing
+              ? existing.uid
+              : rawUid || `entry_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+            const selectiveLogic =
+              'selectiveLogic' in data
+                ? parseSelectiveLogicValue(data.selectiveLogic)
+                : existing?.selectiveLogic;
+            const caseSensitive =
+              'caseSensitive' in data
+                ? typeof data.caseSensitive === 'boolean'
+                  ? data.caseSensitive
+                  : undefined
+                : existing?.caseSensitive;
+            const matchWholeWords =
+              'matchWholeWords' in data
+                ? typeof data.matchWholeWords === 'boolean'
+                  ? data.matchWholeWords
+                  : undefined
+                : existing?.matchWholeWords;
+            const rawScanDepth = toFiniteNumber(data.scanDepth);
+            const scanDepth =
+              'scanDepth' in data
+                ? rawScanDepth !== undefined && rawScanDepth >= 0
+                  ? Math.floor(rawScanDepth)
+                  : undefined
+                : existing?.scanDepth;
+            const preventRecursion =
+              'preventRecursion' in data
+                ? typeof data.preventRecursion === 'boolean'
+                  ? data.preventRecursion
+                  : undefined
+                : existing?.preventRecursion;
+            const excludeRecursion =
+              'excludeRecursion' in data
+                ? typeof data.excludeRecursion === 'boolean'
+                  ? data.excludeRecursion
+                  : undefined
+                : existing?.excludeRecursion;
+
+            const rawOrder = toFiniteNumber(data.order);
+            const rawDepth = toFiniteNumber(data.depth);
+            const nextPos: LorebookEntry['position'] =
+              data.position === 'before_char' ||
+              data.position === 'after_char' ||
+              data.position === 'in_chat'
+                ? data.position
+                : existing?.position ?? 'in_chat';
+
+            const nextEntry: LorebookEntry = {
+              uid,
+              comment:
+                typeof data.comment === 'string'
+                  ? data.comment.trim() || '未命名词条'
+                  : existing?.comment || '未命名词条',
+              content:
+                typeof data.content === 'string' ? data.content : existing?.content || '',
+              keys: 'keys' in data ? parseStringList(data.keys) : existing?.keys || [],
+              secondaryKeys:
+                'secondaryKeys' in data
+                  ? parseStringList(data.secondaryKeys)
+                  : existing?.secondaryKeys || [],
+              constant:
+                typeof data.constant === 'boolean'
+                  ? data.constant
+                  : existing?.constant ?? false,
+              enabled:
+                typeof data.enabled === 'boolean' ? data.enabled : existing?.enabled ?? true,
+              selective:
+                typeof data.selective === 'boolean'
+                  ? data.selective
+                  : existing?.selective ?? false,
+              ...(selectiveLogic !== undefined ? { selectiveLogic } : {}),
+              ...(caseSensitive !== undefined ? { caseSensitive } : {}),
+              ...(matchWholeWords !== undefined ? { matchWholeWords } : {}),
+              ...(scanDepth !== undefined ? { scanDepth } : {}),
+              ...(preventRecursion !== undefined ? { preventRecursion } : {}),
+              ...(excludeRecursion !== undefined ? { excludeRecursion } : {}),
+              order: rawOrder !== undefined ? rawOrder : existing?.order ?? 100,
+              position: nextPos,
+              depth:
+                rawDepth !== undefined ? Math.max(0, Math.floor(rawDepth)) : existing?.depth ?? 4,
+              useRegex:
+                typeof data.useRegex === 'boolean'
+                  ? data.useRegex
+                  : existing?.useRegex ?? false,
+            };
+
+            if (existingIdx >= 0) {
+              entries[existingIdx] = nextEntry;
+            } else {
+              entries.push(nextEntry);
+            }
+            persistEntries(entries);
+            toast = existing
+              ? `已更新词条「${nextEntry.comment}」`
+              : `已新增词条「${nextEntry.comment}」`;
+          } else if (op === 'delete') {
+            const targetUid = idArg || (typeof data.uid === 'string' ? data.uid.trim() : '');
+            if (!targetUid) throw new Error('删除词条时 id 不能为空');
+            const nextEntries = entries.filter((e) => e.uid !== targetUid);
+            persistEntries(nextEntries);
+            toast = '已删除世界书词条';
+          } else {
+            throw new Error(`Unsupported op for lore_entry: ${op}`);
+          }
+        } else if (kind === 'preset') {
+          if (op === 'save') {
+            const presetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            const existing = presetId ? store.getPreset(presetId) : null;
+            const name =
+              typeof data.name === 'string' ? data.name.trim() : existing?.name || '';
+            if (!name) throw new Error('预设名称不能为空');
+
+            const nextPreset: PresetProfile = {
+              id: existing ? existing.id : presetId || sanitizeId(name, 'preset'),
+              name,
+              ...(existing?.sourcePath ? { sourcePath: existing.sourcePath } : {}),
+              importedAt: existing?.importedAt || new Date().toISOString(),
+              personaRolePrompt:
+                typeof data.personaRolePrompt === 'string'
+                  ? data.personaRolePrompt
+                  : existing?.personaRolePrompt ?? DEFAULT_PERSONA_ROLE_PROMPT,
+              modules: existing ? existing.modules : [],
+              outputContractTheater:
+                typeof data.outputContractTheater === 'string'
+                  ? data.outputContractTheater
+                  : existing?.outputContractTheater ?? DEFAULT_THEATER_CONTRACT,
+              outputContractChat:
+                typeof data.outputContractChat === 'string'
+                  ? data.outputContractChat
+                  : existing?.outputContractChat ?? DEFAULT_CHAT_CONTRACT,
+              ...(existing?.quickActions ? { quickActions: existing.quickActions } : {}),
+              ...(existing?.preRules ? { preRules: existing.preRules } : {}),
+              ...(existing?.postExtractTags ? { postExtractTags: existing.postExtractTags } : {}),
+              ...(existing?.postRegex ? { postRegex: existing.postRegex } : {}),
+              ...(existing?.processorFile ? { processorFile: existing.processorFile } : {}),
+            };
+
+            if ('commentLabel' in data) {
+              const v = typeof data.commentLabel === 'string' ? data.commentLabel.trim() : '';
+              if (v) nextPreset.commentLabel = v;
+            } else if (existing?.commentLabel) {
+              nextPreset.commentLabel = existing.commentLabel;
+            }
+
+            if ('compactionTemplate' in data) {
+              const v =
+                typeof data.compactionTemplate === 'string' ? data.compactionTemplate.trim() : '';
+              if (v) nextPreset.compactionTemplate = v;
+            } else if (existing?.compactionTemplate) {
+              nextPreset.compactionTemplate = existing.compactionTemplate;
+            }
+
+            const saved = store.savePreset(nextPreset);
+            toast = existing ? `已保存预设「${saved.name}」` : `已新建预设「${saved.name}」`;
+          } else if (op === 'delete') {
+            const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            if (!targetId) throw new Error('删除预设时 id 不能为空');
+            store.deletePreset(targetId);
+            toast = '已删除预设';
+          } else {
+            throw new Error(`Unsupported op for preset: ${op}`);
+          }
+        } else if (kind === 'preset_module') {
+          const targetId = String(
+            args.targetId || data.targetId || data.presetId || '',
+          ).trim();
+          const preset = targetId ? store.getPreset(targetId) : null;
+          if (!preset) throw new Error(`未找到目标预设：${targetId}`);
+
+          if (op === 'save') {
+            const rawModId =
+              idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            const existingIdx = rawModId
+              ? preset.modules.findIndex((m) => m.id === rawModId)
+              : -1;
+            const existing = existingIdx >= 0 ? preset.modules[existingIdx] : null;
+            const modName =
+              typeof data.name === 'string' ? data.name.trim() : existing?.name || '';
+            if (!modName) throw new Error('模块名称不能为空');
+
+            let modId = existing ? existing.id : sanitizeId(rawModId || modName, 'mod');
+            if (!existing) {
+              const used = new Set(preset.modules.map((m) => m.id));
+              let suffix = 2;
+              while (used.has(modId)) {
+                modId = `${sanitizeId(rawModId || modName, 'mod')}_${suffix++}`;
+              }
+            }
+
+            const radioGroup =
+              'radioGroup' in data
+                ? typeof data.radioGroup === 'string'
+                  ? data.radioGroup.trim()
+                  : ''
+                : existing?.radioGroup || '';
+
+            const nextMod: PresetModule = {
+              id: modId,
+              name: modName,
+              category:
+                typeof data.category === 'string' && data.category.trim()
+                  ? data.category.trim()
+                  : existing?.category || '通用规则',
+              content:
+                typeof data.content === 'string' ? data.content : existing?.content || '',
+              enabled:
+                typeof data.enabled === 'boolean' ? data.enabled : existing?.enabled ?? true,
+              placement:
+                data.placement === 'tail' || data.placement === 'system'
+                  ? data.placement
+                  : existing?.placement ?? 'system',
+              ...(radioGroup ? { radioGroup } : {}),
+            };
+
+            const nextModules = [...preset.modules];
+            if (existingIdx >= 0) {
+              nextModules[existingIdx] = nextMod;
+            } else {
+              nextModules.push(nextMod);
+            }
+            if (nextMod.enabled && nextMod.radioGroup) {
+              for (let i = 0; i < nextModules.length; i++) {
+                if (
+                  nextModules[i].id !== nextMod.id &&
+                  nextModules[i].radioGroup === nextMod.radioGroup
+                ) {
+                  nextModules[i] = { ...nextModules[i], enabled: false };
+                }
+              }
+            }
+            store.savePreset({ ...preset, modules: nextModules });
+            toast = existing
+              ? `已更新预设模块「${nextMod.name}」`
+              : `已新增预设模块「${nextMod.name}」`;
+          } else if (op === 'delete') {
+            const modId =
+              idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            if (!modId) throw new Error('删除预设模块时 id 不能为空');
+            store.savePreset({
+              ...preset,
+              modules: preset.modules.filter((m) => m.id !== modId),
+            });
+            toast = '已删除预设模块';
+          } else {
+            throw new Error(`Unsupported op for preset_module: ${op}`);
+          }
+        } else if (kind === 'persona') {
+          if (op === 'save') {
+            const personaId =
+              idArg || (typeof data.id === 'string' ? data.id.trim() : '') || undefined;
+            const existing = personaId ? store.getPersona(personaId) : null;
+            const name = typeof data.name === 'string' ? data.name.trim() : existing?.name || '';
+            if (!name) throw new Error('玩家人设名称不能为空');
+            const description =
+              typeof data.description === 'string'
+                ? data.description
+                : existing?.description || '';
+            const saved = store.savePersona({
+              ...(personaId ? { id: personaId } : {}),
+              name,
+              description,
+            });
+            toast = existing
+              ? `已保存玩家人设「${saved.name}」`
+              : `已新建玩家人设「${saved.name}」`;
+          } else if (op === 'delete') {
+            const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
+            if (!targetId) throw new Error('删除玩家人设时 id 不能为空');
+            store.deletePersona(targetId);
+            toast = '已删除玩家人设';
+          } else {
+            throw new Error(`Unsupported op for persona: ${op}`);
+          }
+        } else {
+          throw new Error(`Unsupported manage_asset kind: ${kind}`);
+        }
+
+        invalidateDataWarningsCache();
+        const state = buildStatePayload();
+        return {
+          content: [{ type: 'text', text: toast || 'ok' }],
+          structuredContent: { ...state, toast },
+        };
+      }
+
+      case 'rp_app_upload_asset': {
+        const filename = String(args.filename || 'upload').trim() || 'upload';
+        const base64Content = String(args.base64Content || '');
+        const rawHint = typeof args.hintKind === 'string' ? args.hintKind : 'auto';
+        const hintKind: UploadedAssetHintKind =
+          rawHint === 'card' || rawHint === 'worldbook' || rawHint === 'preset'
+            ? rawHint
+            : 'auto';
+
+        const parsed = parseUploadedBase64Asset({ filename, base64Content, hintKind });
+        let toast = '';
+
+        if (parsed.kind === 'card') {
+          const card = store.saveCard(parsed.card);
+          if (parsed.pngBuffer) {
+            store.saveCardAvatar(card.id, parsed.pngBuffer);
+          }
+          toast = `已上传导入角色卡：${card.name}`;
+          if (args.createCampaignIfCard !== false) {
+            const camp = store.createCampaign({ name: card.name, cardId: card.id });
+            toast += `，并创建激活剧目「${camp.name}」`;
+          }
+        } else if (parsed.kind === 'worldbook') {
+          const wb = store.saveWorldbook(parsed.worldbook);
+          toast = `已上传导入世界书：${wb.name}（${wb.entries.length} 条）`;
+          const cfg = store.getConfig();
+          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
+            store.saveCampaign({
+              ...camp,
+              activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
+            });
+          }
+        } else {
+          const preset = store.savePreset(parsed.preset);
+          store.saveConfig({ activePresetId: preset.id });
+          const cfg = store.getConfig();
+          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          if (camp) {
+            store.saveCampaign({ ...camp, presetId: preset.id });
+          }
+          toast = `已上传导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块）`;
+        }
+
+        invalidateDataWarningsCache();
+        const state = buildStatePayload({ forceCatalogRefresh: true });
+        return {
+          content: [{ type: 'text', text: toast }],
+          structuredContent: { ...state, toast },
+        };
+      }
+
+      case 'rp_app_export_asset': {
+        const kind = String(args.kind || '');
+        const cfg = store.getConfig();
+        const camp = cfg.activeCampaignId
+          ? store.getCampaign(cfg.activeCampaignId)
+          : store.listCampaigns()[0] || null;
+
+        if (kind === 'campaign_markdown') {
+          if (!camp) throw new Error('尚无激活的剧目可导出');
+          const card = camp.cardId ? store.getCard(camp.cardId) : null;
+          const archivedTurns = store
+            .readAllTurns(camp.id)
+            .filter((t) => t.arc < camp.arcNumber);
+          const { projectedArcTurns } = resolveCampaignTimeline(camp);
+          const turns = [...archivedTurns, ...projectedArcTurns];
+          const archive = store.getArchive(camp.id);
+          const { filename, markdown } = exportCampaignToMarkdown({
+            campaign: camp,
+            card,
+            turns,
+            archive,
+            ...(typeof args.includeComments === 'boolean'
+              ? { includeComments: args.includeComments }
+              : {}),
+            ...(typeof args.includeOoc === 'boolean' ? { includeOoc: args.includeOoc } : {}),
+            ...(typeof args.includeArchive === 'boolean'
+              ? { includeArchive: args.includeArchive }
+              : {}),
+          });
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind: 'campaign_markdown',
+              filename,
+              mimeType: 'text/markdown;charset=utf-8',
+              content: markdown,
+            },
+          };
+        }
+
+        if (kind === 'card_png') {
+          const targetCardId =
+            (typeof args.cardId === 'string' && args.cardId.trim()) || camp?.cardId || '';
+          const card = targetCardId ? store.getCard(targetCardId) : null;
+          if (!card) throw new Error('未找到可导出的角色卡');
+          const basePng = store.getCardAvatarBuffer(card);
+          const pngBuf = embedCardJsonIntoPng(basePng, card);
+          const filename = `${sanitizeId(card.name, 'card')}.png`;
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind: 'card_png',
+              filename,
+              mimeType: 'image/png',
+              base64Content: pngBuf.toString('base64'),
+            },
+          };
+        }
+
+        throw new Error(`Unsupported export kind: ${kind}`);
       }
 
       default:

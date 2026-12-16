@@ -37,9 +37,10 @@ tools: []
 3. **聊天 / OOC 模式**：
    - 当本轮提示处于**聊天 / OOC 模式**，或用户明确用 OOC 与你商量剧情、人设、节奏时，直接在聊天框自然回复交流；若形成了重要共识且用户希望留档，再按需调用 `rp_commit_turn(mode="chat")`。
 
-4. **可用 MCP 工具速查（ServerName 固定为 `"agy-tavern_agy-tavern"`）**：
+4. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
    - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "archive" | "setup" | "logs" }`
    - `rp_commit_turn`: 提交本轮楼层到侧边栏并触发预设后处理与 JSONL 落盘
-   - `rp_recall_floors`: 无痕闪回查询已归档原楼层，参数 `{ "query"?: string, "startFloor"?: number, "endFloor"?: number, "arc"?: number, "limit"?: number }`
+   - `rp_recall_floors`: 无痕闪回查询已归档原楼层；支持**多段精确楼层坐标**（如 `floors: [[17,19], 42]` 或 `startFloor`/`endFloor`）与**中英文 BM25 关键词检索**（`query`），以及 `arc` / `starredOnly` / `mode` / `limit` 过滤
    - `rp_search_lore`: 检索角色卡内嵌与挂载世界书词条，参数 `{ "query": string, "limit"?: number }`
-   - `rp_save_archive_draft`: 在执行 `/rp-compact` 压缩时将档案草案提交给侧边栏供用户审阅，参数 `{ "draftMarkdown": string }`
+   - `rp_get_compaction_context`: 执行 `/rp-compact` 前先调用，拉取当前段楼层锚点表（楼层范围、全部 ⭐ 收藏楼层与批注、OOC 共识），确保年表引用精确 `[#start-#end]` 坐标且不遗漏高光节点
+   - `rp_save_archive_draft`: 执行 `/rp-compact` 压缩时将完整档案草案提交给侧边栏供用户审阅，参数 `{ "draftMarkdown": string }`

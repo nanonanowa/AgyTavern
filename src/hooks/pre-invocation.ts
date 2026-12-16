@@ -65,6 +65,7 @@ export async function runPreInvocation(
     campaignId: campaign.id,
     arcNumber: campaign.arcNumber,
     injectedLoreUids: {},
+    triggeredLoreLog: [],
     turnCounter: 0,
     lastInjectedAt: new Date().toISOString(),
   };
@@ -115,6 +116,11 @@ export async function runPreInvocation(
         }
       }
       convState.injectedLoreUids = pruned;
+      if (Array.isArray(convState.triggeredLoreLog)) {
+        convState.triggeredLoreLog = convState.triggeredLoreLog.filter(
+          (rec) => rec.turnNum === 0 || rec.turnNum < currentTurnNum,
+        );
+      }
       convState.turnCounter = Math.max(0, currentTurnNum - 1);
     }
   }
@@ -133,6 +139,7 @@ export async function runPreInvocation(
     turnCount: convState.turnCounter + 1,
   });
 
+  const nextTurnNum = convState.turnCounter + 1;
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
   const tail = buildPreInvocationTail({
     campaign,
@@ -144,6 +151,7 @@ export async function runPreInvocation(
     alreadyInjectedKeys: alreadyInjected,
     estimatedArcTokens: estimatedTokens,
     extraPreBlocks: preProc.extraBlocks,
+    turnNum: nextTurnNum,
   });
 
   convState.turnCounter += 1;
@@ -154,6 +162,17 @@ export async function runPreInvocation(
   for (const k of tail.newlyTriggeredKeys) {
     convState.injectedLoreUids[k] = convState.turnCounter;
   }
+  const existingLog = Array.isArray(convState.triggeredLoreLog)
+    ? [...convState.triggeredLoreLog]
+    : [];
+  const seenLogKeys = new Set(existingLog.map((rec) => rec.key));
+  for (const rec of tail.newlyTriggeredRecords ?? []) {
+    if (!seenLogKeys.has(rec.key)) {
+      seenLogKeys.add(rec.key);
+      existingLog.push({ ...rec, turnNum: convState.turnCounter });
+    }
+  }
+  convState.triggeredLoreLog = existingLog;
   state.conversations[convId] = convState;
   store.saveHookState(state);
 

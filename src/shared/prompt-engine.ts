@@ -5,8 +5,15 @@ import type {
   LorebookEntry,
   PresetProfile,
   StoryTurn,
+  TriggeredLoreRecord,
   WorldbookData,
 } from './types.js';
+import {
+  collectAllLoreEntriesAnnotated,
+  evaluateSelectiveLogic,
+  matchesLoreKeyword,
+  scanTriggeredLoreAdvanced,
+} from './lore-engine.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -41,50 +48,10 @@ export function collectAllLoreEntries(
   card: CharacterCardData | null,
   worldbooks: WorldbookData[],
 ): Array<{ key: string; entry: LorebookEntry }> {
-  const out: Array<{ key: string; entry: LorebookEntry }> = [];
-  const seenContent = new Set<string>();
-  const normalizeContent = (s: string) => s.replace(/\r\n/g, '\n').trim();
-
-  if (card?.embeddedLorebook) {
-    for (const entry of card.embeddedLorebook) {
-      const norm = normalizeContent(entry.content);
-      if (entry.enabled && norm && !seenContent.has(norm)) {
-        seenContent.add(norm);
-        out.push({ key: `card:${card.id}:${entry.uid}`, entry });
-      }
-    }
-  }
-  for (const wb of worldbooks) {
-    for (const entry of wb.entries) {
-      const norm = normalizeContent(entry.content);
-      if (entry.enabled && norm && !seenContent.has(norm)) {
-        seenContent.add(norm);
-        out.push({ key: `wb:${wb.id}:${entry.uid}`, entry });
-      }
-    }
-  }
-  out.sort((a, b) => a.entry.order - b.entry.order);
-  return out;
-}
-
-function matchesKeyword(haystack: string, keyword: string, useRegex: boolean): boolean {
-  const kw = keyword.trim();
-  if (!kw) return false;
-  if (useRegex || (kw.startsWith('/') && kw.lastIndexOf('/') > 0)) {
-    try {
-      let pattern = kw;
-      let flags = 'i';
-      if (kw.startsWith('/') && kw.lastIndexOf('/') > 0) {
-        const lastSlash = kw.lastIndexOf('/');
-        pattern = kw.slice(1, lastSlash);
-        flags = kw.slice(lastSlash + 1) || 'i';
-      }
-      return new RegExp(pattern, flags).test(haystack);
-    } catch {
-      return haystack.toLowerCase().includes(kw.toLowerCase());
-    }
-  }
-  return haystack.toLowerCase().includes(kw.toLowerCase());
+  return collectAllLoreEntriesAnnotated(card, worldbooks).map(({ key, entry }) => ({
+    key,
+    entry,
+  }));
 }
 
 export function scanTriggeredLore(
@@ -95,21 +62,19 @@ export function scanTriggeredLore(
   if (!scanText.trim()) return [];
   const triggered: Array<{ key: string; entry: LorebookEntry }> = [];
   for (const item of allEntries) {
-    if (item.entry.constant) continue;
+    if (!item.entry.enabled || item.entry.constant) continue;
     if (alreadyInjectedKeys.has(item.key)) continue;
     if (item.entry.keys.length === 0) continue;
 
-    const primaryHit = item.entry.keys.some((k) =>
-      matchesKeyword(scanText, k, item.entry.useRegex),
-    );
+    const matchOpts = {
+      useRegex: item.entry.useRegex,
+      caseSensitive: item.entry.caseSensitive,
+      matchWholeWords: item.entry.matchWholeWords,
+    };
+    const primaryHit = item.entry.keys.some((k) => matchesLoreKeyword(scanText, k, matchOpts));
     if (!primaryHit) continue;
 
-    if (item.entry.selective && item.entry.secondaryKeys.length > 0) {
-      const secondaryHit = item.entry.secondaryKeys.some((k) =>
-        matchesKeyword(scanText, k, item.entry.useRegex),
-      );
-      if (!secondaryHit) continue;
-    }
+    if (!evaluateSelectiveLogic(item.entry, scanText)) continue;
     triggered.push(item);
   }
   return triggered;
@@ -164,15 +129,29 @@ export function buildSessionStartSections(params: {
   archiveMarkdown: string;
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
-}): { sections: string[]; constantKeys: string[] } {
-  const { campaign, card, preset, worldbooks, archiveMarkdown, handoffTail, campaignVars } = params;
+  tasteAnchors?: string;
+}): {
+  sections: string[];
+  constantKeys: string[];
+  constantRecords: TriggeredLoreRecord[];
+} {
+  const {
+    campaign,
+    card,
+    preset,
+    worldbooks,
+    archiveMarkdown,
+    handoffTail,
+    campaignVars,
+    tasteAnchors,
+  } = params;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
   };
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
-  const allLore = collectAllLoreEntries(card, worldbooks);
+  const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
   const constantEntries = allLore.filter((x) => x.entry.constant);
   const constantBefore = constantEntries.filter((x) => x.entry.position === 'before_char');
   const constantAfter = constantEntries.filter((x) => x.entry.position !== 'before_char');
@@ -207,6 +186,10 @@ export function buildSessionStartSections(params: {
 
   if (campaign.userPersona.trim()) {
     sections.push(`## 用户人设（${vars.user}）\n${sub(campaign.userPersona)}`);
+  }
+
+  if (tasteAnchors?.trim() && campaign.injectTasteAnchors !== false) {
+    sections.push(`## 玩家口味与文风锚点（Taste Anchors）\n${sub(tasteAnchors.trim())}`);
   }
 
   if (constantBefore.length > 0) {
@@ -279,9 +262,20 @@ export function buildSessionStartSections(params: {
     );
   }
 
+  const constantRecords: TriggeredLoreRecord[] = constantEntries.map((x) => ({
+    key: x.key,
+    comment: x.entry.comment,
+    source: x.source,
+    constant: true,
+    matchedKeys: [],
+    turnNum: 0,
+    recursionDepth: 0,
+  }));
+
   return {
     sections,
     constantKeys: constantEntries.map((x) => x.key),
+    constantRecords,
   };
 }
 
@@ -297,12 +291,19 @@ export function buildSessionStartBundle(params: {
   archiveMarkdown: string;
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
-}): { chunks: string[]; constantKeys: string[]; estimatedStaticTokens: number } {
-  const { sections, constantKeys } = buildSessionStartSections(params);
+  tasteAnchors?: string;
+}): {
+  chunks: string[];
+  constantKeys: string[];
+  constantRecords: TriggeredLoreRecord[];
+  estimatedStaticTokens: number;
+} {
+  const { sections, constantKeys, constantRecords } = buildSessionStartSections(params);
   const fullText = sections.join('\n\n---\n\n');
   return {
     chunks: splitIntoHookChunks(fullText),
     constantKeys,
+    constantRecords,
     estimatedStaticTokens: Math.round(fullText.length * 0.68),
   };
 }
@@ -321,7 +322,12 @@ export function buildPreInvocationTail(params: {
   alreadyInjectedKeys: Set<string>;
   estimatedArcTokens: number;
   extraPreBlocks?: string[];
-}): { text: string; newlyTriggeredKeys: string[] } {
+  turnNum?: number;
+}): {
+  text: string;
+  newlyTriggeredKeys: string[];
+  newlyTriggeredRecords: TriggeredLoreRecord[];
+} {
   const {
     campaign,
     card,
@@ -340,13 +346,15 @@ export function buildPreInvocationTail(params: {
   };
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
-  const scanCorpus = [
+  const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
+  const triggered = scanTriggeredLoreAdvanced({
+    allEntries: allLore,
     lastUserInput,
-    ...recentTurns.slice(-2).map((t) => `${t.userMessage}\n${t.game}`),
-  ].join('\n');
-
-  const allLore = collectAllLoreEntries(card, worldbooks);
-  const triggered = scanTriggeredLore(allLore, scanCorpus, alreadyInjectedKeys);
+    recentTurns,
+    alreadyInjectedKeys,
+    defaultScanDepth: campaign.loreScanDepth ?? 3,
+    maxRecursion: campaign.loreMaxRecursion ?? 2,
+  });
 
   const parts: string[] = [];
 
@@ -396,9 +404,21 @@ export function buildPreInvocationTail(params: {
 
   parts.push(ruleLines.join('\n'));
 
+  const turnNum = params.turnNum ?? 1;
+  const newlyTriggeredRecords: TriggeredLoreRecord[] = triggered.map((x) => ({
+    key: x.key,
+    comment: x.entry.comment,
+    source: x.source,
+    constant: false,
+    matchedKeys: x.matchedKeys,
+    turnNum,
+    recursionDepth: x.recursionDepth,
+  }));
+
   return {
     text: parts.join('\n\n'),
     newlyTriggeredKeys: triggered.map((x) => x.key),
+    newlyTriggeredRecords,
   };
 }
 
