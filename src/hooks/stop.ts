@@ -4,6 +4,7 @@ import {
   sanitizeHostUserMessage,
   stripLegacyStoryWrappers,
 } from '../shared/telemetry.js';
+import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 
 interface StopPayload {
@@ -22,10 +23,10 @@ async function readStdin(): Promise<string> {
 }
 
 /**
- * Stop hook: in chat-first streaming mode (`chat_inline`), captures the full
- * untruncated streamed assistant prose from `transcript_full.jsonl` and backfills
- * it into the turn committed during this turn (if `game` was omitted or flushed late),
- * preserving lossless archiving for `rp_recall_floors`, compaction `handoffTail`, and exports.
+ * Stop hook: in unified streaming mode, captures the full untruncated streamed
+ * assistant prose from `transcript_full.jsonl` and backfills it into the turn
+ * committed on this branch during this turn, preserving lossless per-branch
+ * archiving for `rp_recall_floors`, compaction `handoffTail`, and exports.
  */
 export async function runStop(
   payload: StopPayload,
@@ -37,25 +38,31 @@ export async function runStop(
 
   const store = new TavernStore(workspaceRoot);
   const cfg = store.getConfig();
-  if (!cfg.activeCampaignId) return {};
-
-  const campaign = store.getCampaign(cfg.activeCampaignId);
-  if (!campaign) return {};
-
   const hookState = store.getHookState();
+
+  const resolved = resolveOrRegisterConversationBranch({
+    store,
+    conversationId: payload.conversationId,
+    transcriptPath: payload.transcriptPath,
+    fallbackCampaignId: cfg.activeCampaignId,
+    hookState,
+  });
+  if (!resolved) return {};
+
+  const { campaign, branch } = resolved;
   const convState = payload.conversationId
     ? hookState.conversations[payload.conversationId]
     : undefined;
 
   const captured = extractLatestTurnFromTranscript(
-    payload.transcriptPath || convState?.transcriptPath,
+    payload.transcriptPath || branch.transcriptPath || convState?.transcriptPath,
     payload.conversationId,
   );
   if (!captured?.latestCommittedTurnId || !captured.streamedProse) {
     return {};
   }
 
-  const arcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
+  const arcTurns = store.readArcTurns(campaign.id, branch.arcNumber);
   const target = arcTurns.find((t) => t.id === captured.latestCommittedTurnId);
   if (!target) return {};
 
@@ -64,7 +71,6 @@ export async function runStop(
   const existingGame = stripLegacyStoryWrappers(target.game || '');
   const existingUserClean = sanitizeHostUserMessage(target.userMessage || '');
 
-  // Backfill when `game` was omitted/empty/had <game> wrappers, or `userMessage` needs capture/host-tag cleanup
   const needsProseBackfill =
     !existingGame ||
     existingGame !== (target.game || '').trim() ||
@@ -91,13 +97,14 @@ export async function runStop(
   let nextPanels = target.panels || [];
   let nextVarsSnapshot = target.varsSnapshot;
 
-  // When backfilling prose for the first time (existingGame was empty), run post-commit rules/processors
+  // When backfilling prose for the first time (existingGame was empty), run post-commit rules/processors on THIS branch
   if (!existingGame && needsProseBackfill) {
     const processed = await runPostCommitProcessor({
       store,
       campaign,
       card,
       preset,
+      branchId: branch.id,
       draft: {
         mode: target.mode,
         userMessage: nextUser,

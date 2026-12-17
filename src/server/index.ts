@@ -26,15 +26,17 @@ import {
 } from '../shared/prompt-engine.js';
 import {
   discoverAllCampaignSessions,
-  discoverCampaignTimelines,
   extractLatestTurnFromTranscript,
-  formatSessionsJumpMarkdown,
-  projectArcTurnsForTimeline,
   sanitizeHostUserMessage,
   stripLegacyStoryWrappers,
   type CampaignTimelineSummary,
-  type LiveTranscriptTelemetry,
 } from '../shared/telemetry.js';
+import {
+  buildBranchTreeSummaries,
+  formatBranchTreeJumpMarkdown,
+  getBranchAncestryTurns,
+  syncDiscoveredBranchesFromBrain,
+} from '../shared/branch-engine.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import {
   buildCompactionAnchorTable,
@@ -59,6 +61,7 @@ import {
   type UploadedAssetHintKind,
 } from '../shared/export-import.js';
 import type {
+  CampaignBranch,
   CampaignMeta,
   CharacterCardData,
   DataIntegrityIssue,
@@ -186,13 +189,15 @@ function resolveTriggeredLore(
   activeTimelineId: string | null,
   activeCard: CharacterCardData | null,
   activeWorldbooks: WorldbookData[],
+  activeArcNumber?: number,
 ): TriggeredLoreRecord[] {
   let targetEntry =
     activeTimelineId ? hookState.conversations[activeTimelineId] : undefined;
   if (!targetEntry && activeCampaign) {
+    const targetArc = activeArcNumber ?? activeCampaign.arcNumber;
     const matching = Object.values(hookState.conversations).filter(
       (entry) =>
-        entry.campaignId === activeCampaign.id && entry.arcNumber === activeCampaign.arcNumber,
+        entry.campaignId === activeCampaign.id && entry.arcNumber === targetArc,
     );
     matching.sort((a, b) => (b.lastInjectedAt || '').localeCompare(a.lastInjectedAt || ''));
     targetEntry = matching[0];
@@ -241,59 +246,6 @@ function getPendingCommitIds(convId: string): string[] {
   if (alive.length > 0) pendingCommitsByConv.set(convId, alive);
   else pendingCommitsByConv.delete(convId);
   return alive.map((x) => x.turnId);
-}
-
-function resolveCampaignTimeline(
-  campaign: CampaignMeta,
-  extraPendingTurnId?: string,
-): {
-  activeTimeline: LiveTranscriptTelemetry | null;
-  timelines: CampaignTimelineSummary[];
-  projectedArcTurns: StoryTurn[];
-  storedArcTurns: StoryTurn[];
-} {
-  const storedArcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
-  const hookState = store.getHookState();
-  const allTimelines = discoverCampaignTimelines(campaign, hookState);
-
-  const activeTimeline =
-    (campaign.pinnedTimelineId
-      ? allTimelines.find((t) => t.conversationId === campaign.pinnedTimelineId)
-      : undefined) ||
-    allTimelines[0] ||
-    null;
-
-  let projectedArcTurns = storedArcTurns;
-  if (activeTimeline) {
-    const pending = getPendingCommitIds(activeTimeline.conversationId);
-    if (extraPendingTurnId && !pending.includes(extraPendingTurnId)) {
-      pending.push(extraPendingTurnId);
-    }
-    projectedArcTurns = projectArcTurnsForTimeline(
-      storedArcTurns,
-      activeTimeline.committedRefs,
-      pending,
-    );
-  }
-
-  const timelines: CampaignTimelineSummary[] = allTimelines.map((t) => {
-    const turns = projectArcTurnsForTimeline(
-      storedArcTurns,
-      t.committedRefs,
-      getPendingCommitIds(t.conversationId),
-    );
-    return {
-      conversationId: t.conversationId,
-      transcriptPath: t.transcriptPath,
-      mtimeMs: t.mtimeMs,
-      committedCount: turns.length,
-      totalUserTurns: t.totalUserTurns,
-      lastFloor: turns.length > 0 ? turns[turns.length - 1].floor : null,
-      isActive: activeTimeline?.conversationId === t.conversationId,
-    };
-  });
-
-  return { activeTimeline, timelines, projectedArcTurns, storedArcTurns };
 }
 
 function getStCatalog(forceRefresh = false): ReturnType<typeof scanStCatalog> {
@@ -369,7 +321,7 @@ function buildStatePayload(
 ) {
   const config = store.getConfig();
   const campaigns = store.listCampaigns();
-  const activeCampaign = config.activeCampaignId
+  let activeCampaign = config.activeCampaignId
     ? store.getCampaign(config.activeCampaignId)
     : campaigns[0] || null;
   const cards = store.listCards();
@@ -382,20 +334,60 @@ function buildStatePayload(
     presets[0] ||
     null;
 
+  const hookState = store.getHookState();
   const arcNumbers = activeCampaign ? store.listArcNumbers(activeCampaign.id) : [];
-  const timelineInfo = activeCampaign
-    ? resolveCampaignTimeline(activeCampaign, opts.extraPendingTurnId)
-    : null;
-  const currentArcTurns = timelineInfo ? timelineInfo.projectedArcTurns : [];
-  const storedArcTurnCount = timelineInfo ? timelineInfo.storedArcTurns.length : 0;
-  const allTurns = activeCampaign ? store.readAllTurns(activeCampaign.id) : [];
-  const archivedTurns = allTurns.filter(
-    (t) => activeCampaign && t.arc < activeCampaign.arcNumber,
-  );
-  const archive = activeCampaign ? store.getArchive(activeCampaign.id) : '';
-  const archiveDraft = activeCampaign ? store.getArchiveDraft(activeCampaign.id) : '';
-  const archiveSnapshots = activeCampaign ? store.listArchiveSnapshots(activeCampaign.id) : [];
-  const handoffTail = activeCampaign ? store.getHandoffTail(activeCampaign.id) : [];
+
+  // Ensure branch DAG exists & sync any freshly Forked conversations from brain/
+  if (activeCampaign) {
+    syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
+    activeCampaign = store.getCampaign(activeCampaign.id) || activeCampaign;
+  }
+
+  const activeBranch = activeCampaign ? store.getActiveBranch(activeCampaign.id) : null;
+  const branches = activeCampaign
+    ? buildBranchTreeSummaries({
+        store,
+        campaign: activeCampaign,
+        hookState,
+        activeBranchId: activeBranch?.id,
+        getPendingIds: getPendingCommitIds,
+      })
+    : [];
+
+  const pendingForActive = activeBranch?.conversationId
+    ? getPendingCommitIds(activeBranch.conversationId)
+    : [];
+  if (opts.extraPendingTurnId && !pendingForActive.includes(opts.extraPendingTurnId)) {
+    pendingForActive.push(opts.extraPendingTurnId);
+  }
+
+  const ancestry =
+    activeCampaign && activeBranch
+      ? getBranchAncestryTurns({
+          store,
+          campaign: activeCampaign,
+          branch: activeBranch,
+          pendingTurnIds: pendingForActive,
+        })
+      : null;
+
+  const priorArcTurns = ancestry ? ancestry.priorArcTurns : [];
+  const currentArcTurns = ancestry ? ancestry.currentArcTurns : [];
+  const storedArcTurnCount =
+    activeCampaign && activeBranch
+      ? store.readArcTurns(activeCampaign.id, activeBranch.arcNumber).length
+      : 0;
+
+  const archive = activeCampaign ? store.getArchive(activeCampaign.id, activeBranch?.id) : '';
+  const archiveDraft = activeCampaign
+    ? store.getArchiveDraft(activeCampaign.id, activeBranch?.id)
+    : '';
+  const archiveSnapshots = activeCampaign
+    ? store.listArchiveSnapshots(activeCampaign.id, activeBranch?.id)
+    : [];
+  const handoffTail = activeCampaign
+    ? store.getHandoffTail(activeCampaign.id, activeBranch?.id)
+    : [];
   const personas = store.listPersonas();
   const tasteAnchors = {
     global: store.getGlobalTasteAnchors(),
@@ -408,9 +400,8 @@ function buildStatePayload(
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  const liveTelemetry = timelineInfo?.activeTimeline || null;
-  const activeTimelineId = liveTelemetry?.conversationId || null;
-  const hookState = store.getHookState();
+  const liveTelemetry = ancestry?.liveTelemetry || null;
+  const activeTimelineId = activeBranch?.conversationId || liveTelemetry?.conversationId || null;
   const activeWorldbooks = activeCampaign
     ? activeCampaign.activeWorldbookIds
         .map((id) => worldbooks.find((w) => w.id === id))
@@ -422,9 +413,23 @@ function buildStatePayload(
     activeTimelineId,
     activeCard,
     activeWorldbooks,
+    activeBranch?.arcNumber,
   );
   const campaignSessions = activeCampaign
     ? discoverAllCampaignSessions(activeCampaign, store, hookState)
+    : [];
+  const timelines: CampaignTimelineSummary[] = activeBranch
+    ? branches
+        .filter((b) => b.arcNumber === activeBranch.arcNumber && b.conversationId)
+        .map((b) => ({
+          conversationId: b.conversationId!,
+          transcriptPath: '',
+          mtimeMs: Date.parse(b.lastActiveAt) || Date.now(),
+          committedCount: b.turnCount,
+          totalUserTurns: b.totalUserTurns,
+          lastFloor: b.lastFloor,
+          isActive: b.id === activeBranch.id,
+        }))
     : [];
 
   const fallbackEstimatedTokens = activeCampaign
@@ -439,6 +444,19 @@ function buildStatePayload(
     config,
     campaigns,
     activeCampaign,
+    activeBranch: activeBranch
+      ? {
+          id: activeBranch.id,
+          label: activeBranch.label,
+          arcNumber: activeBranch.arcNumber,
+          kind: activeBranch.kind,
+          parentBranchId: activeBranch.parentBranchId,
+          forkedFromFloor: activeBranch.forkedFromFloor,
+          conversationId: activeBranch.conversationId,
+          compactionCount: activeBranch.compactionCount,
+        }
+      : null,
+    branches,
     activeCard: activeCard
       ? { ...activeCard, avatarDataUrl: store.getCardAvatarDataUrl(activeCard) }
       : null,
@@ -459,15 +477,15 @@ function buildStatePayload(
     presets,
     personas,
     arcNumbers,
-    priorArcTurns: archivedTurns.slice(-150),
+    priorArcTurns: priorArcTurns.slice(-150),
     currentArcTurns,
     storedArcTurnCount,
-    timelines: timelineInfo?.timelines || [],
+    timelines,
     campaignSessions,
     activeTimelineId,
-    totalFloorCount: archivedTurns.length + currentArcTurns.length,
-    archivedTotalCount: archivedTurns.length,
-    archivedTurnsPreview: archivedTurns.slice(-40),
+    totalFloorCount: priorArcTurns.length + currentArcTurns.length,
+    archivedTotalCount: priorArcTurns.length,
+    archivedTurnsPreview: priorArcTurns.slice(-40),
     archive,
     archiveDraft,
     archiveSnapshots,
@@ -477,7 +495,7 @@ function buildStatePayload(
     triggeredLore,
     tasteAnchors,
     dataWarnings: getDataWarnings(Boolean(opts.forceCatalogRefresh)),
-    campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id) : {},
+    campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id, activeBranch?.id) : {},
     sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
   };
@@ -490,6 +508,41 @@ function getActiveCampaignOrThrow() {
     throw new Error('尚无激活的剧目（Campaign），请先在 AgyTavern 侧边栏导入角色卡并创建剧目。');
   }
   return camp;
+}
+
+const ACTIVE_TURN_CTX_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Resolve which campaign & branch a model-invoked MCP tool (`rp_commit_turn`,
+ * `rp_recall_floors`, `rp_get_compaction_context`, `rp_save_archive_draft`) should operate on.
+ * Prefers the fresh routing context written by `PreInvocation` seconds earlier so simultaneous
+ * side-panel branch browsing NEVER hijacks the live chatting branch!
+ */
+function resolveBranchForModelTool(fallbackCampaignId?: string): {
+  campaign: CampaignMeta;
+  branch: CampaignBranch;
+} {
+  const ctx = store.getActiveTurnContext();
+  if (ctx && ctx.campaignId && ctx.branchId) {
+    const ageMs = Date.now() - Date.parse(ctx.updatedAt || '');
+    if (Number.isFinite(ageMs) && ageMs >= -60_000 && ageMs <= ACTIVE_TURN_CTX_TTL_MS) {
+      const ctxCamp = store.getCampaign(ctx.campaignId);
+      if (ctxCamp && (!fallbackCampaignId || ctxCamp.id === fallbackCampaignId)) {
+        const ctxBranch = store.getBranch(ctxCamp.id, ctx.branchId);
+        if (ctxBranch) {
+          return { campaign: ctxCamp, branch: ctxBranch };
+        }
+      }
+    }
+  }
+  const camp =
+    (fallbackCampaignId ? store.getCampaign(fallbackCampaignId) : null) ||
+    getActiveCampaignOrThrow();
+  const branch = store.getActiveBranch(camp.id);
+  if (!branch) {
+    throw new Error(`剧目「${camp.name}」尚无有效分支节点`);
+  }
+  return { campaign: camp, branch };
 }
 
 const server = new Server(
@@ -803,6 +856,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
               'new_run',
               'delete_campaign',
               'switch_timeline',
+              'switch_branch',
+              'rename_branch',
               'switch_preset',
               'delete_preset',
               'toggle_module',
@@ -816,6 +871,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           campaignId: { type: 'string' },
           timelineId: { type: 'string' },
+          branchId: { type: 'string' },
+          label: { type: 'string' },
           name: { type: 'string' },
           cardId: { type: 'string' },
           presetId: { type: 'string' },
@@ -1011,7 +1068,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             {
               type: 'text',
               text: state.activeCampaign
-                ? `已打开 AgyTavern（剧目：${state.activeCampaign.name} · 第 ${state.activeCampaign.arcNumber} 段 · 当前模式：${state.activeCampaign.mode === 'chat' ? '聊天/OOC' : '剧场'}）。`
+                ? `已打开 AgyTavern（剧目：${state.activeCampaign.name} · ${state.activeBranch?.label || `第 ${state.activeCampaign.arcNumber} 段`} · 当前模式：${state.activeCampaign.mode === 'chat' ? '聊天/OOC' : '剧场'}）。`
                 : '已打开 AgyTavern 侧边栏，请先在「设定 & 导入」页导入角色卡并创建剧目。',
             },
           ],
@@ -1020,7 +1077,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_commit_turn': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp, branch } = resolveBranchForModelTool();
         const cfg = store.getConfig();
         const outputMode = cfg.outputMode || 'chat_inline';
         const rawGameArg = String(args.game || '').trim();
@@ -1063,31 +1120,31 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           (camp.presetId ? store.getPreset(camp.presetId) : null) ||
           (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
 
-        // Reconcile active timeline before computing nextFloor & post-commit vars
-        const timelineInfo = resolveCampaignTimeline(camp);
-        const liveTurns = timelineInfo.projectedArcTurns;
+        // Reconcile active branch ancestry before computing nextFloor & per-branch vars rollback
+        const ancestry = getBranchAncestryTurns({ store, campaign: camp, branch });
+        const liveTurns = ancestry.currentArcTurns;
+        const allAncestry = ancestry.allAncestryTurns;
         const prevHead = liveTurns[liveTurns.length - 1];
+        const prevAncestryHead = allAncestry[allAncestry.length - 1];
         const prevHeadId = prevHead?.id || '__root__';
-        if (camp.lastSyncedHeadTurnId && camp.lastSyncedHeadTurnId !== prevHeadId) {
+        if (branch.lastSyncedHeadTurnId && branch.lastSyncedHeadTurnId !== prevHeadId) {
           if (prevHead?.varsSnapshot) {
-            store.saveCampaignVars(camp.id, prevHead.varsSnapshot);
-          } else if (!prevHead) {
-            store.saveCampaignVars(camp.id, {});
+            store.saveCampaignVars(camp.id, prevHead.varsSnapshot, branch.id);
+          } else if (!prevHead && prevAncestryHead?.varsSnapshot) {
+            store.saveCampaignVars(camp.id, prevAncestryHead.varsSnapshot, branch.id);
+          } else if (!prevHead && branch.arcNumber === 1) {
+            store.saveCampaignVars(camp.id, {}, branch.id);
           }
         }
-        const archivedMaxFloor = store
-          .readAllTurns(camp.id)
-          .filter((t) => t.arc < camp.arcNumber)
-          .reduce((m, t) => Math.max(m, t.floor), 0);
-        const nextFloor = prevHead ? prevHead.floor + 1 : archivedMaxFloor + 1;
+        const nextFloor = prevAncestryHead ? prevAncestryHead.floor + 1 : 1;
 
         // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
         // if transcript hasn't flushed yet, Stop hook will backfill `game` right when the turn finishes.
         const captured =
           !rawGameArg || !String(args.userMessage || '').trim()
             ? extractLatestTurnFromTranscript(
-                timelineInfo.activeTimeline?.transcriptPath,
-                timelineInfo.activeTimeline?.conversationId,
+                branch.transcriptPath || ancestry.liveTelemetry?.transcriptPath,
+                branch.conversationId,
               )
             : null;
         const rawGame = stripLegacyStoryWrappers(rawGameArg || captured?.streamedProse || '');
@@ -1116,11 +1173,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           ? await runPostCommitProcessor({
               store,
               campaign: camp,
+              branchId: branch.id,
               card,
               preset,
               draft: baseDraft,
             })
-          : { draft: baseDraft, vars: store.getCampaignVars(camp.id) };
+          : { draft: baseDraft, vars: store.getCampaignVars(camp.id, branch.id) };
 
         const turn = store.appendTurn(
           camp.id,
@@ -1134,25 +1192,31 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(processed.draft.status ? { status: processed.draft.status } : {}),
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
-            ...(timelineInfo.activeTimeline
-              ? { conversationId: timelineInfo.activeTimeline.conversationId }
-              : {}),
+            branchId: branch.id,
+            ...(prevAncestryHead ? { parentTurnId: prevAncestryHead.id } : {}),
+            ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
             ...(Object.keys(processed.vars).length > 0 ? { varsSnapshot: processed.vars } : {}),
           },
           nextFloor,
+          branch.arcNumber,
         );
 
+        store.saveBranch(camp.id, {
+          ...branch,
+          lastSyncedHeadTurnId: turn.id,
+        });
         store.saveCampaign({
           ...camp,
+          activeBranchId: branch.id,
           lastSyncedHeadTurnId: turn.id,
-          ...(timelineInfo.activeTimeline ? { pinnedTimelineId: undefined } : {}),
+          pinnedTimelineId: undefined,
         });
-        if (timelineInfo.activeTimeline) {
-          recordPendingCommit(timelineInfo.activeTimeline.conversationId, turn.id);
+        if (branch.conversationId) {
+          recordPendingCommit(branch.conversationId, turn.id);
           store.upsertCampaignSession(camp.id, {
-            conversationId: timelineInfo.activeTimeline.conversationId,
-            arcNumber: camp.arcNumber,
-            transcriptPath: timelineInfo.activeTimeline.transcriptPath,
+            conversationId: branch.conversationId,
+            arcNumber: branch.arcNumber,
+            transcriptPath: branch.transcriptPath || ancestry.liveTelemetry?.transcriptPath,
             lastFloor: turn.floor,
             lastActiveAt: new Date().toISOString(),
             ...(turn.status?.summary ? { lastSummary: turn.status.summary } : {}),
@@ -1170,9 +1234,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           .filter(Boolean)
           .join(' · ');
 
-        const liveTel = timelineInfo.activeTimeline;
-        const archive = store.getArchive(camp.id);
-        const handoffTail = store.getHandoffTail(camp.id);
+        const liveTel = ancestry.liveTelemetry;
+        const archive = store.getArchive(camp.id, branch.id);
+        const handoffTail = store.getHandoffTail(camp.id, branch.id);
         const staticChars =
           (card?.description.length || 0) +
           (card?.personality.length || 0) +
@@ -1184,7 +1248,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? liveTel.realContextTokens
             : estimateArcContextTokens(staticChars, [...liveTurns, turn], handoffTail);
 
-        const commitText = `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
+        const branchTag = branch.kind === 'fork' ? ` · ${branch.label}` : '';
+        const commitText = `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
 
         return {
           content: [{ type: 'text', text: commitText }],
@@ -1192,7 +1257,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             turnBar: {
               turn,
               campaignName: camp.name,
-              arcNumber: camp.arcNumber,
+              arcNumber: branch.arcNumber,
+              branchLabel: branch.label,
               outputMode,
               estimatedArcTokens,
               warnTokenK: camp.warnTokenK || 110,
@@ -1208,12 +1274,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_recall_floors': {
-        const camp = getActiveCampaignOrThrow();
-        const archivedTurns = store
-          .readAllTurns(camp.id)
-          .filter((t) => t.arc < camp.arcNumber);
-        const { projectedArcTurns } = resolveCampaignTimeline(camp);
-        const allTurns = [...archivedTurns, ...projectedArcTurns];
+        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
         const parsedFloors = parseFloorsArg(args.floors);
         const fromFloor = toFiniteNumber(args.fromFloor ?? args.startFloor);
@@ -1248,7 +1310,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           ...(maxChars !== undefined ? { maxChars } : {}),
         };
 
-        const res = recallFloorsHybrid(allTurns, opts);
+        const res = recallFloorsHybrid(allAncestryTurns, opts);
         return {
           content: [
             {
@@ -1289,16 +1351,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_get_compaction_context': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp, branch } = resolveBranchForModelTool();
         const cfg = store.getConfig();
         const activePreset =
           (camp.presetId ? store.getPreset(camp.presetId) : null) ||
           (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null) ||
           store.listPresets()[0] ||
           null;
-        const { projectedArcTurns } = resolveCampaignTimeline(camp);
-        const anchorTable = buildCompactionAnchorTable(projectedArcTurns);
-        const existingArchive = store.getArchive(camp.id).trim();
+        const { currentArcTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
+        const anchorTable = buildCompactionAnchorTable(currentArcTurns);
+        const existingArchive = store.getArchive(camp.id, branch.id).trim();
         const customTemplate = activePreset?.compactionTemplate?.trim();
         const templateText = customTemplate || SIX_DIM_ARCHIVE_TEMPLATE;
         const templateLabel = customTemplate
@@ -1306,13 +1368,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           : '默认 6 维活态导演档案模板';
 
         const text = [
-          `# Compaction Context — ${camp.name}（第 ${camp.arcNumber} 段 · 已完成 ${camp.compactionCount} 次压缩）`,
+          `# Compaction Context — ${camp.name}（${branch.label} · 第 ${branch.arcNumber} 段 · 本支线已完成 ${branch.compactionCount} 次压缩）`,
           '',
           anchorTable,
           '',
-          '## 既有归档档案（旧档基线）',
+          '## 既有归档档案（本支线旧档基线）',
           '',
-          existingArchive || '首次压缩，尚无旧档',
+          existingArchive || '本支线首次压缩，尚无旧档',
           '',
           `## 压缩模板指引（${templateLabel}）`,
           '',
@@ -1340,52 +1402,59 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 : allCamps.slice(0, 1);
 
         const entries = targetCamps.map((c) => {
-          const sessions = discoverAllCampaignSessions(c, store, hookState);
-          // Persist newly discovered sessions so history survives even if old brain logs rotate
-          if (sessions.length > 0) {
-            store.saveCampaignSessions(c.id, sessions);
-          }
+          const branches = buildBranchTreeSummaries({
+            store,
+            campaign: c,
+            hookState,
+            activeBranchId: c.activeBranchId,
+            getPendingIds: getPendingCommitIds,
+          });
           return {
             campaign: c,
             cardName: cardsById.get(c.cardId) || c.cardId || '未知角色卡',
-            sessions,
+            branches,
           };
         });
 
+        const turnCtx = store.getActiveTurnContext();
         const activeCamp = targetCamps[0];
-        const activeTimelineId = activeCamp
-          ? resolveCampaignTimeline(activeCamp).activeTimeline?.conversationId
-          : undefined;
-        const markdown = formatSessionsJumpMarkdown({
+        const currentConversationId =
+          turnCtx?.conversationId ||
+          (activeCamp ? store.getActiveBranch(activeCamp.id)?.conversationId : undefined);
+        const markdown = formatBranchTreeJumpMarkdown({
           entries,
-          currentConversationId: activeTimelineId,
+          currentConversationId,
         });
         return {
           content: [{ type: 'text', text: markdown }],
           structuredContent: {
-            sessionsByCampaign: entries.map((e) => ({
+            branchesByCampaign: entries.map((e) => ({
               campaignId: e.campaign.id,
               campaignName: e.campaign.name,
               cardName: e.cardName,
               arcNumber: e.campaign.arcNumber,
-              sessions: e.sessions,
+              branches: e.branches,
             })),
           },
         };
       }
 
       case 'rp_save_archive_draft': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp, branch } = resolveBranchForModelTool();
         const draft = String(args.draftMarkdown || '').trim();
         if (!draft) throw new Error('draftMarkdown 不能为空');
-        store.saveArchiveDraft(camp.id, draft);
+        store.saveArchiveDraft(camp.id, draft, branch.id);
+        // Ensure side panel points to this branch when opening the Archive tab
+        if (camp.activeBranchId !== branch.id) {
+          store.saveCampaign({ ...camp, activeBranchId: branch.id });
+        }
         invalidateDataWarningsCache();
         const state = buildStatePayload();
         return {
           content: [
             {
               type: 'text',
-              text: `已将本次压缩的 6 维活态导演档案草案保存至侧边栏「档案 & 压缩」页，请用户在侧边栏审阅并点击「确认压缩并归档（准备新对话续接）」。`,
+              text: `已将分支「${branch.label}」的 6 维活态导演档案草案保存至侧边栏「档案 & 压缩」页，请用户在侧边栏审阅并点击「确认压缩并归档（准备新对话续接）」。`,
             },
           ],
           structuredContent: { ...state, focusTab: 'archive' },
@@ -1576,10 +1645,54 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         } else if (action === 'switch_timeline') {
           const camp = getActiveCampaignOrThrow();
           const timelineId = typeof args.timelineId === 'string' ? args.timelineId.trim() : '';
+          const matchedBranch = timelineId
+            ? store.findBranchByConversation(camp.id, timelineId)
+            : null;
           store.saveCampaign({
             ...camp,
+            ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
             pinnedTimelineId: timelineId || undefined,
           });
+        } else if (action === 'switch_branch') {
+          const camp = getActiveCampaignOrThrow();
+          const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
+          const target = branchId ? store.getBranch(camp.id, branchId) : null;
+          if (!target || target.id !== branchId) {
+            throw new Error(`未找到分支：${branchId}`);
+          }
+          store.saveCampaign({
+            ...camp,
+            activeBranchId: target.id,
+            pinnedTimelineId: undefined,
+          });
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `switched_branch:${target.id}` }],
+            structuredContent: {
+              ...state,
+              toast: `已切换至分支「${target.label}」`,
+            },
+          };
+        } else if (action === 'rename_branch') {
+          const camp = getActiveCampaignOrThrow();
+          const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
+          const nextLabel = typeof args.label === 'string' ? args.label.trim() : '';
+          const target = branchId ? store.getBranch(camp.id, branchId) : null;
+          if (!target || target.id !== branchId) {
+            throw new Error(`未找到分支：${branchId}`);
+          }
+          if (!nextLabel) throw new Error('分支名称不能为空');
+          store.saveBranch(camp.id, { ...target, label: nextLabel });
+          invalidateDataWarningsCache();
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `renamed_branch:${target.id}` }],
+            structuredContent: {
+              ...state,
+              toast: `已重命名分支为「${nextLabel}」`,
+            },
+          };
         } else if (action === 'switch_preset') {
           const presetId = String(args.presetId || '').trim();
           const preset = presetId ? store.getPreset(presetId) : null;
@@ -1596,11 +1709,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           store.deletePreset(presetId);
         } else if (action === 'update_vars') {
           const camp = getActiveCampaignOrThrow();
+          const activeBranch = store.getActiveBranch(camp.id);
           const nextVars =
             args.vars && typeof args.vars === 'object' && !Array.isArray(args.vars)
               ? (args.vars as Record<string, unknown>)
               : {};
-          store.saveCampaignVars(camp.id, nextVars);
+          store.saveCampaignVars(camp.id, nextVars, activeBranch?.id);
         } else if (action === 'toggle_module') {
           const cfg = store.getConfig();
           const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
@@ -1789,11 +1903,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (typeof args.warnTokenK === 'number' && Number.isFinite(args.warnTokenK)) {
           store.saveCampaign({ ...camp, warnTokenK: args.warnTokenK });
         }
-        const timelineInfo = resolveCampaignTimeline(camp);
+        const activeBranch = store.getActiveBranch(camp.id);
+        const ancestry = activeBranch
+          ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
+          : null;
         const res = store.commitArchiveAndAdvanceArc(camp.id, markdown, {
           advanceArc: args.advanceArc !== false,
           keepTailTurns: typeof args.keepTailTurns === 'number' ? args.keepTailTurns : undefined,
-          turnsOverride: timelineInfo.projectedArcTurns,
+          turnsOverride: ancestry?.currentArcTurns,
+          branchId: activeBranch?.id,
         });
         invalidateDataWarningsCache();
         const state = buildStatePayload();
@@ -1803,16 +1921,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               type: 'text',
               text:
                 args.advanceArc !== false
-                  ? `上下文已压缩归档！已保留尾部 ${res.tailCount} 轮衔接原文（进入第 ${res.meta.arcNumber} 段）。在左侧新建一条对话（选 rp-director）即可无缝续写。`
-                  : `6 维活态导演档案已保存（继续留在当前第 ${res.meta.arcNumber} 段对话）。`,
+                  ? `分支「${activeBranch?.label || '主线'}」上下文已压缩归档！已保留尾部 ${res.tailCount} 轮衔接原文，生成续接分支「${res.branch.label}」。在左侧新建一条对话（选 rp-director）即可无缝续写。`
+                  : `分支「${res.branch.label}」的 6 维活态导演档案已保存（继续留在当前对话）。`,
             },
           ],
           structuredContent: {
             ...state,
             toast:
               args.advanceArc !== false
-                ? `压缩归档完成（已保留最近 ${res.tailCount} 轮原文），新开对话选 rp-director 即可无缝续写！`
-                : '档案已保存（未切新对话）。',
+                ? `压缩归档完成（已创建「${res.branch.label}」并保留最近 ${res.tailCount} 轮原文），新开对话选 rp-director 即可无缝续写！`
+                : `已保存分支「${res.branch.label}」档案（未切新对话）。`,
           },
         };
       }
@@ -1861,7 +1979,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const action = String(args.action || '');
         if (action === 'discard_draft') {
           const camp = getActiveCampaignOrThrow();
-          store.clearArchiveDraft(camp.id);
+          const activeBranch = store.getActiveBranch(camp.id);
+          store.clearArchiveDraft(camp.id, activeBranch?.id);
           invalidateDataWarningsCache();
           const state = buildStatePayload();
           return {
@@ -1871,9 +1990,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
         if (action === 'read_snapshot') {
           const camp = getActiveCampaignOrThrow();
+          const activeBranch = store.getActiveBranch(camp.id);
           const filename = String(args.filename || '').trim();
           if (!filename) throw new Error('filename 不能为空');
-          const snapshotContent = store.readArchiveSnapshot(camp.id, filename);
+          const snapshotContent = store.readArchiveSnapshot(camp.id, filename, activeBranch?.id);
           return {
             content: [{ type: 'text', text: snapshotContent }],
             structuredContent: {
@@ -1884,16 +2004,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
         if (action === 'restore_snapshot') {
           const camp = getActiveCampaignOrThrow();
+          const activeBranch = store.getActiveBranch(camp.id);
           const filename = String(args.filename || '').trim();
           if (!filename) throw new Error('filename 不能为空');
-          store.restoreArchiveSnapshot(camp.id, filename);
+          store.restoreArchiveSnapshot(camp.id, filename, activeBranch?.id);
           invalidateDataWarningsCache();
           const state = buildStatePayload();
           return {
             content: [{ type: 'text', text: `restored:${filename}` }],
             structuredContent: {
               ...state,
-              toast: '已回滚档案至所选历史快照（原档案已自动备份）',
+              toast: '已回滚当前分支档案至所选历史快照（原档案已自动备份）',
             },
           };
         }
@@ -1930,13 +2051,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
 
-        const archivedTurns = store
-          .readAllTurns(camp.id)
-          .filter((t) => t.arc < camp.arcNumber);
+        const activeBranch = store.getActiveBranch(camp.id);
+        const ancestry = activeBranch
+          ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
+          : null;
         let pool: StoryTurn[] =
           args.includeCurrentArc === true
-            ? [...archivedTurns, ...resolveCampaignTimeline(camp).projectedArcTurns]
-            : [...archivedTurns];
+            ? [...(ancestry?.allAncestryTurns || [])]
+            : [...(ancestry?.priorArcTurns || [])];
 
         const targetArc = toFiniteNumber(args.arc);
         if (targetArc !== undefined) {
@@ -2473,12 +2595,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (kind === 'campaign_markdown') {
           if (!camp) throw new Error('尚无激活的剧目可导出');
           const card = camp.cardId ? store.getCard(camp.cardId) : null;
-          const archivedTurns = store
-            .readAllTurns(camp.id)
-            .filter((t) => t.arc < camp.arcNumber);
-          const { projectedArcTurns } = resolveCampaignTimeline(camp);
-          const turns = [...archivedTurns, ...projectedArcTurns];
-          const archive = store.getArchive(camp.id);
+          const activeBranch = store.getActiveBranch(camp.id);
+          const ancestry = activeBranch
+            ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
+            : null;
+          const turns = ancestry?.allAncestryTurns || [];
+          const archive = store.getArchive(camp.id, activeBranch?.id);
           const { filename, markdown } = exportCampaignToMarkdown({
             campaign: camp,
             card,

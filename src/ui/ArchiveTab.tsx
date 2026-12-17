@@ -123,10 +123,10 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
     setGlobalTasteDraft(state.tasteAnchors?.global || '');
   }, [state.tasteAnchors?.global]);
 
-  // Reset snapshot preview when campaign switches
+  // Reset snapshot preview when campaign or branch switches
   useEffect(() => {
     setPreviewedSnap(null);
-  }, [camp?.id]);
+  }, [camp?.id, state.activeBranch?.id]);
 
   const diffResult = useMemo(
     () => computeLineDiff(state.archive || '', archiveEditor),
@@ -186,6 +186,7 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
           <h3 style={{ margin: 0 }}>
             6 维活态导演档案{' '}
+            {state.activeBranch && <span className="tag">{state.activeBranch.label}</span>}{' '}
             {state.archiveDraft ? (
               <span className="tag gold">有待审阅的新草案</span>
             ) : state.archive ? (
@@ -218,6 +219,38 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
             </button>
           </div>
         </div>
+
+        {state.branches && state.branches.length >= 2 && (
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8, fontSize: 12 }}>
+            <span style={{ color: 'var(--text-muted)' }}>
+              🌳 档案与压缩按分支完全隔离，切换可检视或回滚任意支线档案：
+            </span>
+            <select
+              disabled={busy}
+              value={state.activeBranch?.id || ''}
+              style={{ padding: '3px 8px', fontSize: 11.5, maxWidth: 260 }}
+              onChange={(e) => {
+                if (e.target.value) {
+                  callTool('rp_app_update_campaign', {
+                    action: 'switch_branch',
+                    branchId: e.target.value,
+                  });
+                }
+              }}
+            >
+              {state.branches.map((b) => {
+                const prefix = '　'.repeat(Math.min(4, b.depth)) + (b.depth > 0 ? '└ ' : '');
+                return (
+                  <option key={b.id} value={b.id}>
+                    {prefix}
+                    {b.label}
+                    {b.hasDraft ? ' · 📝草案' : b.hasArchive ? ' · 已归档' : ''}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        )}
 
         <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
           绝不使用 AGY 内置通用压缩。上下文变长时在左侧对话发送 <code>/rp-compact</code> 生成草案（支持场景中途无痕断点）→ 在此审改或对照 Diff → 点击「确认压缩并归档」后新开对话即可无缝续写（自动携带新版档案 + 最近 {keepTailDraft} 轮原文）。

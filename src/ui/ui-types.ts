@@ -178,6 +178,39 @@ export interface CampaignSessionItem {
   isFork?: boolean;
 }
 
+export interface BranchSummary {
+  id: string;
+  label: string;
+  arcNumber: number;
+  kind: 'root' | 'compaction' | 'fork';
+  parentBranchId?: string;
+  forkedFromTurnId?: string;
+  forkedFromFloor?: number;
+  conversationId?: string;
+  depth: number;
+  turnCount: number;
+  firstFloor: number | null;
+  lastFloor: number | null;
+  totalUserTurns: number;
+  hasArchive: boolean;
+  hasDraft: boolean;
+  isActive: boolean;
+  isPendingNext: boolean;
+  lastActiveAt: string;
+  lastSummary?: string;
+}
+
+export interface ActiveBranchInfo {
+  id: string;
+  label: string;
+  arcNumber: number;
+  kind: 'root' | 'compaction' | 'fork';
+  parentBranchId?: string;
+  forkedFromFloor?: number;
+  conversationId?: string;
+  compactionCount: number;
+}
+
 export interface StudioState {
   config: {
     activeCampaignId: string;
@@ -220,7 +253,11 @@ export interface StudioState {
     lastCompactedAt?: string;
     authorsNote?: string;
     pinnedTimelineId?: string;
+    activeBranchId?: string;
+    pendingNextBranchId?: string;
   } | null;
+  activeBranch?: ActiveBranchInfo | null;
+  branches?: BranchSummary[];
   activeCard: {
     id: string;
     name: string;

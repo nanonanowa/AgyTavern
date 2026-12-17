@@ -248,10 +248,11 @@ export async function runSessionStartProcessor(params: {
   card: CharacterCardData | null;
   preset: PresetProfile | null;
   sections: string[];
+  branchId?: string;
 }): Promise<{ sections: string[]; vars: Record<string, unknown> }> {
-  const { store, campaign, card, preset } = params;
+  const { store, campaign, card, preset, branchId } = params;
   let sections = [...params.sections];
-  let vars = store.getCampaignVars(campaign.id);
+  let vars = store.getCampaignVars(campaign.id, branchId);
 
   const proc = await loadCompanionProcessor(store, preset);
   if (proc?.beforeSessionStart && preset) {
@@ -267,7 +268,7 @@ export async function runSessionStartProcessor(params: {
         if (Array.isArray(res.sections)) sections = res.sections;
         if (Array.isArray(res.extraSections)) sections.push(...res.extraSections.filter(Boolean));
         if (res.varsPatch && typeof res.varsPatch === 'object') {
-          vars = store.mergeCampaignVars(campaign.id, res.varsPatch);
+          vars = store.mergeCampaignVars(campaign.id, res.varsPatch, branchId);
         }
       }
     } catch (err) {
@@ -287,9 +288,10 @@ export async function runPreTurnProcessor(params: {
   preset: PresetProfile | null;
   lastUserInput: string;
   turnCount: number;
+  branchId?: string;
 }): Promise<{ extraBlocks: string[]; vars: Record<string, unknown> }> {
-  const { store, campaign, card, preset, lastUserInput, turnCount } = params;
-  let vars = store.getCampaignVars(campaign.id);
+  const { store, campaign, card, preset, lastUserInput, turnCount, branchId } = params;
+  let vars = store.getCampaignVars(campaign.id, branchId);
   const extraBlocks = evaluateDeclarativePreRules(preset?.preRules, {
     mode: campaign.mode,
     turnCount,
@@ -313,7 +315,7 @@ export async function runPreTurnProcessor(params: {
           extraBlocks.push(res.extraTail.trim());
         }
         if (res.varsPatch && typeof res.varsPatch === 'object') {
-          vars = store.mergeCampaignVars(campaign.id, res.varsPatch);
+          vars = store.mergeCampaignVars(campaign.id, res.varsPatch, branchId);
         }
       }
     } catch (err) {
@@ -332,9 +334,10 @@ export async function runPostCommitProcessor(params: {
   card: CharacterCardData | null;
   preset: PresetProfile | null;
   draft: PostCommitDraft;
+  branchId?: string;
 }): Promise<{ draft: PostCommitDraft; vars: Record<string, unknown> }> {
-  const { store, campaign, card, preset } = params;
-  let vars = store.getCampaignVars(campaign.id);
+  const { store, campaign, card, preset, branchId } = params;
+  let vars = store.getCampaignVars(campaign.id, branchId);
   let draft = applyPostRegexRules(params.draft, preset?.postRegex);
   draft = applyPostExtractTagRules(draft, preset?.postExtractTags);
 
@@ -353,7 +356,7 @@ export async function runPostCommitProcessor(params: {
           ...(Array.isArray(res.panels) ? { panels: res.panels } : {}),
         };
         if (res.varsPatch && typeof res.varsPatch === 'object') {
-          vars = store.mergeCampaignVars(campaign.id, res.varsPatch);
+          vars = store.mergeCampaignVars(campaign.id, res.varsPatch, branchId);
         }
       }
     } catch (err) {

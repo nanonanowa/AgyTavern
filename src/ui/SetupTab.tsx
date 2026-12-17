@@ -1871,16 +1871,16 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 </div>
               </div>
 
-              {(state.campaignSessions?.length || 0) > 0 && (
+              {(state.branches?.length || 0) > 0 && (
                 <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-main)' }}>
                   <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
                     <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>
-                      🗂 本剧目历史对话时间线（{state.campaignSessions!.length} 条）
+                      🌳 剧目分支树与对话直跳（{state.branches!.length} 条分支）
                     </strong>
                     <button
                       className="btn sm"
                       disabled={busy}
-                      title="在主对话框输出带 conversation:// 链接的清单，点击即可直接跳转到对应历史对话"
+                      title="本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支树清单"
                       onClick={() =>
                         canSendMessage
                           ? sendToChat('/sessions')
@@ -1891,47 +1891,74 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     </button>
                   </div>
                   <div className="module-stack">
-                    {state.campaignSessions!.map((s) => {
+                    {state.branches!.map((b) => {
                       const floorSpan =
-                        s.firstFloor && s.lastFloor
-                          ? s.firstFloor === s.lastFloor
-                            ? `#${s.firstFloor}`
-                            : `#${s.firstFloor}–#${s.lastFloor}`
+                        b.firstFloor && b.lastFloor
+                          ? b.firstFloor === b.lastFloor
+                            ? `#${b.firstFloor}`
+                            : `#${b.firstFloor}–#${b.lastFloor}`
                           : '0 楼';
-                      const isCurrentConv = state.activeTimelineId === s.conversationId;
                       return (
-                        <div key={s.conversationId} className="session-map-row">
-                          <div style={{ flex: 1, minWidth: 140 }}>
+                        <div
+                          key={b.id}
+                          className={`branch-tree-row ${b.isActive ? 'active' : ''}`}
+                          style={{ marginLeft: Math.min(4, b.depth) * 14 }}
+                        >
+                          <div style={{ flex: 1, minWidth: 150 }}>
                             <div className="row" style={{ gap: 5 }}>
-                              <span className={`tag ${isCurrentConv ? 'gold' : ''}`}>
-                                第 {s.arcNumber} 段
-                              </span>
+                              {b.depth > 0 && (
+                                <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>└</span>
+                              )}
+                              <strong style={{ fontSize: 12 }}>{b.label}</strong>
                               <span className="tag">{floorSpan}</span>
-                              {s.totalUserTurns ? <span className="tag">{s.totalUserTurns} 轮</span> : null}
-                              {s.isFork && <span className="tag gold">🌿 Fork</span>}
-                              {isCurrentConv && <span className="tag gold">当前</span>}
+                              {b.totalUserTurns > 0 && (
+                                <span className="tag">{b.totalUserTurns} 轮</span>
+                              )}
+                              {b.isActive && <span className="tag gold">当前</span>}
+                              {b.isPendingNext && !b.conversationId && (
+                                <span className="tag gold">待新对话续接</span>
+                              )}
+                              {b.hasDraft && <span className="tag gold">📝 有草案</span>}
+                              {b.hasArchive && <span className="tag">📦 已归档</span>}
                               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                                {formatShortTime(s.lastActiveAt)}
+                                {formatShortTime(b.lastActiveAt)}
                               </span>
                             </div>
-                            {(s.lastSummary || s.firstUserMessage) && (
-                              <div className="snap-preview-snippet">
-                                {s.lastSummary || s.firstUserMessage}
-                              </div>
+                            {b.lastSummary && (
+                              <div className="snap-preview-snippet">{b.lastSummary}</div>
                             )}
                           </div>
-                          <button
-                            className="btn sm"
-                            title={`复制直跳链接：conversation://${s.conversationId}`}
-                            onClick={() =>
-                              copyText(
-                                `[${camp.name} · 第 ${s.arcNumber} 段 (${floorSpan})](conversation://${s.conversationId})`,
-                                '已复制直跳链接，粘贴到对话即可点击跳转',
-                              )
-                            }
-                          >
-                            复制链接
-                          </button>
+                          <div className="row" style={{ gap: 4 }}>
+                            {!b.isActive && (
+                              <button
+                                className="btn sm"
+                                disabled={busy}
+                                title="在侧边栏切换查看此分支的剧情与压缩档案"
+                                onClick={() =>
+                                  callTool('rp_app_update_campaign', {
+                                    action: 'switch_branch',
+                                    branchId: b.id,
+                                  })
+                                }
+                              >
+                                切换查看
+                              </button>
+                            )}
+                            {b.conversationId && (
+                              <button
+                                className="btn sm"
+                                title={`复制直跳链接：conversation://${b.conversationId}`}
+                                onClick={() =>
+                                  copyText(
+                                    `[${camp.name} · ${b.label} (${floorSpan})](conversation://${b.conversationId})`,
+                                    '已复制直跳链接，粘贴到对话即可点击跳转',
+                                  )
+                                }
+                              >
+                                复制链接
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}

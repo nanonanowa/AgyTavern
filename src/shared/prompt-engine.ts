@@ -1,4 +1,5 @@
 import type {
+  CampaignBranch,
   CampaignMeta,
   CharacterCardData,
   HandoffTailTurn,
@@ -133,6 +134,7 @@ export function buildSessionStartSections(params: {
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
   outputMode?: OutputMode;
+  branch?: CampaignBranch | null;
 }): {
   sections: string[];
   constantKeys: string[];
@@ -147,8 +149,10 @@ export function buildSessionStartSections(params: {
     handoffTail,
     campaignVars,
     tasteAnchors,
-    outputMode = 'chat_inline',
+    branch,
   } = params;
+  const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
+  const effectiveCompactions = branch?.compactionCount ?? campaign.compactionCount;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
@@ -162,7 +166,9 @@ export function buildSessionStartSections(params: {
 
   const sections: string[] = [];
   sections.push(
-    `[AgyTavern · 当前剧目：${campaign.name} | 第 ${campaign.arcNumber} 段 | 预设：${preset?.name || '默认'} | 用户：${vars.user} | 角色：${vars.char}]`,
+    `[AgyTavern · 当前剧目：${campaign.name} | 第 ${effectiveArc} 段 | id:${campaign.id}${
+      branch ? ` | 分支:${branch.id}` : ''
+    } | 预设：${preset?.name || '默认'} | 用户：${vars.user} | 角色：${vars.char}]`,
   );
 
   if (preset?.personaRolePrompt) {
@@ -235,7 +241,7 @@ export function buildSessionStartSections(params: {
 
   if (archiveMarkdown.trim()) {
     sections.push(
-      `## 活态导演压缩档案（截至第 ${Math.max(1, campaign.compactionCount || campaign.arcNumber - 1)} 次压缩归档）\n` +
+      `## 活态导演压缩档案（截至第 ${Math.max(1, effectiveCompactions || effectiveArc - 1)} 次压缩归档）\n` +
         '以下为本局已归档的硬事实、角色信息差边界与设定账本，请严格遵循；如需查阅某历史原楼层原文，请调用 `rp_recall_floors` 工具：\n\n' +
         archiveMarkdown.trim(),
     );

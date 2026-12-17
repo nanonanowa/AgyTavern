@@ -3,7 +3,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { sanitizeHostUserMessage, stripLegacyStoryWrappers } from './telemetry.js';
 import type {
+  ActiveTurnContext,
   ArchiveSnapshotInfo,
+  CampaignBranch,
   CampaignMeta,
   CampaignSessionRecord,
   CharacterCardData,
@@ -601,9 +603,12 @@ export class TavernStore {
     campaignId: string,
     turnInput: Omit<StoryTurn, 'id' | 'floor' | 'arc' | 'timestamp'>,
     explicitFloor?: number,
+    explicitArc?: number,
   ): StoryTurn {
     const meta = this.getCampaign(campaignId);
     if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
+    const targetArc =
+      typeof explicitArc === 'number' && explicitArc >= 1 ? explicitArc : meta.arcNumber;
     const all = this.readAllTurns(campaignId);
     const fallbackFloor = all.length > 0 ? Math.max(...all.map((t) => t.floor)) + 1 : 1;
     const nextFloor =
@@ -611,11 +616,11 @@ export class TavernStore {
     const turn: StoryTurn = {
       id: `turn_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
       floor: nextFloor,
-      arc: meta.arcNumber,
+      arc: targetArc,
       timestamp: new Date().toISOString(),
       ...turnInput,
     };
-    const fp = this.arcFilePath(campaignId, meta.arcNumber);
+    const fp = this.arcFilePath(campaignId, targetArc);
     fs.mkdirSync(path.dirname(fp), { recursive: true });
     fs.appendFileSync(fp, JSON.stringify(turn) + '\n', 'utf8');
     this.saveCampaign(meta);
@@ -662,39 +667,241 @@ export class TavernStore {
     return null;
   }
 
-  // ---- 6-Dim Director Archive & Handoff Tail ----
-  getArchive(campaignId: string): string {
-    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'archive.md'));
+  // ---- Branch Tree (Git-style DAG per campaign) ----
+  private branchesFilePath(campaignId: string): string {
+    return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'branches.json'));
+  }
+
+  public branchDir(campaignId: string, branchId: string): string {
+    const safeBranch = sanitizeId(branchId, 'br');
+    return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'branches', safeBranch));
+  }
+
+  /**
+   * Ensure `branches.json` exists for a campaign, lazily migrating legacy linear
+   * campaigns (1..meta.arcNumber + top-level archive/handoff/vars/snapshots) into
+   * a lossless branch chain without modifying or deleting any legacy files.
+   */
+  ensureBranches(campaignId: string): CampaignBranch[] {
+    if (!campaignId) return [];
+    const meta = this.getCampaign(campaignId);
+    if (!meta) return [];
+    const fp = this.branchesFilePath(campaignId);
+    if (fs.existsSync(fp)) {
+      const existing = this.readJsonSafe<CampaignBranch[]>(fp, []);
+      if (Array.isArray(existing) && existing.length > 0) return existing;
+    }
+
+    const now = meta.createdAt || new Date().toISOString();
+    const maxArc = Math.max(1, meta.arcNumber || 1, ...this.listArcNumbers(campaignId));
+    const sessions = this.getCampaignSessions(campaignId);
+    const hookState = this.getHookState();
+
+    const branches: CampaignBranch[] = [];
+    let prevBranchId: string | undefined;
+
+    for (let arc = 1; arc <= maxArc; arc++) {
+      const id = `main_arc${arc}`;
+      const prevTurns = arc > 1 ? this.readArcTurns(campaignId, arc - 1) : [];
+      const prevLast = prevTurns[prevTurns.length - 1];
+
+      // Find any known conversation for this arc (prefer sessions.json, fallback hook-state.json)
+      const sess = sessions.find((s) => s.arcNumber === arc && !s.isFork);
+      let convId = sess?.conversationId;
+      let transcriptPath = sess?.transcriptPath;
+      if (!convId) {
+        const hookMatch = Object.entries(hookState.conversations || {}).find(
+          ([, h]) => h.campaignId === campaignId && h.arcNumber === arc,
+        );
+        if (hookMatch) {
+          convId = hookMatch[0];
+          transcriptPath = hookMatch[1].transcriptPath;
+        }
+      }
+
+      branches.push({
+        id,
+        label: `主线 · 第 ${arc} 段`,
+        arcNumber: arc,
+        kind: arc === 1 ? 'root' : 'compaction',
+        ...(prevBranchId ? { parentBranchId: prevBranchId } : {}),
+        ...(prevLast ? { forkedFromTurnId: prevLast.id, forkedFromFloor: prevLast.floor } : {}),
+        ...(convId ? { conversationId: convId } : {}),
+        ...(transcriptPath ? { transcriptPath } : {}),
+        compactionCount: Math.max(0, arc - 1),
+        createdAt: now,
+        updatedAt: meta.updatedAt || now,
+        ...(arc === maxArc && meta.lastSyncedHeadTurnId
+          ? { lastSyncedHeadTurnId: meta.lastSyncedHeadTurnId }
+          : {}),
+      });
+      prevBranchId = id;
+    }
+
+    const headBranch = branches[branches.length - 1];
+    const headDir = this.branchDir(campaignId, headBranch.id);
+    fs.mkdirSync(path.join(headDir, 'archive-snapshots'), { recursive: true });
+
+    // Migrate legacy top-level archive/draft/handoff/vars/snapshots into latest main branch dir (non-destructive copy)
+    const campDir = this.campaignDir(campaignId);
+    for (const fname of ['archive.md', 'archive-draft.md', 'handoff-tail.json', 'vars.json']) {
+      const src = path.join(campDir, fname);
+      const dst = path.join(headDir, fname);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        try {
+          fs.copyFileSync(src, dst);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const legacySnapsDir = path.join(campDir, 'archive-snapshots');
+    if (fs.existsSync(legacySnapsDir)) {
+      for (const f of fs.readdirSync(legacySnapsDir)) {
+        if (!f.endsWith('.md')) continue;
+        const src = path.join(legacySnapsDir, f);
+        const dst = path.join(headDir, 'archive-snapshots', f);
+        if (!fs.existsSync(dst)) {
+          try {
+            fs.copyFileSync(src, dst);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    this.writeJsonAtomic(fp, branches);
+    if (!meta.activeBranchId) {
+      this.saveCampaign({ ...meta, activeBranchId: headBranch.id });
+    }
+    return branches;
+  }
+
+  listBranches(campaignId: string): CampaignBranch[] {
+    return this.ensureBranches(campaignId);
+  }
+
+  getBranch(campaignId: string, branchId?: string): CampaignBranch | null {
+    if (!campaignId) return null;
+    const branches = this.ensureBranches(campaignId);
+    if (branches.length === 0) return null;
+    if (branchId) {
+      const found = branches.find((b) => b.id === branchId);
+      if (found) return found;
+    }
+    const meta = this.getCampaign(campaignId);
+    if (meta?.activeBranchId) {
+      const active = branches.find((b) => b.id === meta.activeBranchId);
+      if (active) return active;
+    }
+    return branches[branches.length - 1] || null;
+  }
+
+  getActiveBranch(campaignId: string): CampaignBranch | null {
+    return this.getBranch(campaignId);
+  }
+
+  findBranchByConversation(campaignId: string, conversationId: string): CampaignBranch | null {
+    if (!campaignId || !conversationId) return null;
+    const branches = this.ensureBranches(campaignId);
+    return branches.find((b) => b.conversationId === conversationId) || null;
+  }
+
+  saveBranch(campaignId: string, branch: CampaignBranch): CampaignBranch {
+    const branches = this.ensureBranches(campaignId);
+    const normalized: CampaignBranch = {
+      ...branch,
+      id: sanitizeId(branch.id, 'br'),
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = branches.findIndex((b) => b.id === normalized.id);
+    if (idx !== -1) branches[idx] = normalized;
+    else branches.push(normalized);
+    this.writeJsonAtomic(this.branchesFilePath(campaignId), branches);
+    fs.mkdirSync(path.join(this.branchDir(campaignId, normalized.id), 'archive-snapshots'), {
+      recursive: true,
+    });
+    return normalized;
+  }
+
+  /** Copy starting archive & handoffTail (and optional initial vars) from parent branch into a newly created fork branch */
+  seedForkBranchState(
+    campaignId: string,
+    parentBranchId: string,
+    childBranchId: string,
+    initialVars?: Record<string, unknown>,
+  ): void {
+    const parentDir = this.branchDir(campaignId, parentBranchId);
+    const childDir = this.branchDir(campaignId, childBranchId);
+    fs.mkdirSync(path.join(childDir, 'archive-snapshots'), { recursive: true });
+    for (const fname of ['archive.md', 'handoff-tail.json']) {
+      const src = path.join(parentDir, fname);
+      const dst = path.join(childDir, fname);
+      if (fs.existsSync(src)) {
+        try {
+          fs.copyFileSync(src, dst);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (initialVars && Object.keys(initialVars).length > 0) {
+      this.saveCampaignVars(campaignId, initialVars, childBranchId);
+    }
+  }
+
+  private resolveStateDir(campaignId: string, branchId?: string): string {
+    const branch = this.getBranch(campaignId, branchId);
+    if (branch) {
+      const dir = this.branchDir(campaignId, branch.id);
+      fs.mkdirSync(path.join(dir, 'archive-snapshots'), { recursive: true });
+      return dir;
+    }
+    return this.campaignDir(campaignId);
+  }
+
+  // ---- 6-Dim Director Archive & Handoff Tail (Per-Branch Isolated!) ----
+  getArchive(campaignId: string, branchId?: string): string {
+    if (!campaignId) return '';
+    const fp = this.assertInDataDir(path.join(this.resolveStateDir(campaignId, branchId), 'archive.md'));
     return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
   }
 
-  getArchiveDraft(campaignId: string): string {
-    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'archive-draft.md'));
+  getArchiveDraft(campaignId: string, branchId?: string): string {
+    if (!campaignId) return '';
+    const fp = this.assertInDataDir(
+      path.join(this.resolveStateDir(campaignId, branchId), 'archive-draft.md'),
+    );
     return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
   }
 
-  saveArchiveDraft(campaignId: string, draftMarkdown: string): void {
-    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'archive-draft.md'));
-    fs.mkdirSync(path.dirname(fp), { recursive: true });
-    fs.writeFileSync(fp, draftMarkdown.trim() + '\n', 'utf8');
+  saveArchiveDraft(campaignId: string, draftMarkdown: string, branchId?: string): void {
+    const fp = this.assertInDataDir(
+      path.join(this.resolveStateDir(campaignId, branchId), 'archive-draft.md'),
+    );
+    this.writeFileAtomic(fp, draftMarkdown.trim() + '\n');
   }
 
-  clearArchiveDraft(campaignId: string): void {
-    const fp = this.assertInDataDir(path.join(this.campaignDir(campaignId), 'archive-draft.md'));
+  clearArchiveDraft(campaignId: string, branchId?: string): void {
+    const fp = this.assertInDataDir(
+      path.join(this.resolveStateDir(campaignId, branchId), 'archive-draft.md'),
+    );
     if (fs.existsSync(fp)) fs.unlinkSync(fp);
   }
 
-  getHandoffTail(campaignId: string): HandoffTailTurn[] {
+  getHandoffTail(campaignId: string, branchId?: string): HandoffTailTurn[] {
+    if (!campaignId) return [];
     return this.readJsonSafe<HandoffTailTurn[]>(
-      path.join(this.campaignDir(campaignId), 'handoff-tail.json'),
+      path.join(this.resolveStateDir(campaignId, branchId), 'handoff-tail.json'),
       [],
     );
   }
 
-  getCampaignVars(campaignId: string): Record<string, unknown> {
+  getCampaignVars(campaignId: string, branchId?: string): Record<string, unknown> {
     if (!campaignId) return {};
     return this.readJsonSafe<Record<string, unknown>>(
-      path.join(this.campaignDir(campaignId), 'vars.json'),
+      path.join(this.resolveStateDir(campaignId, branchId), 'vars.json'),
       {},
     );
   }
@@ -702,20 +909,22 @@ export class TavernStore {
   saveCampaignVars(
     campaignId: string,
     vars: Record<string, unknown>,
+    branchId?: string,
   ): Record<string, unknown> {
     const clean = vars && typeof vars === 'object' && !Array.isArray(vars) ? vars : {};
-    this.writeJsonAtomic(path.join(this.campaignDir(campaignId), 'vars.json'), clean);
+    this.writeJsonAtomic(path.join(this.resolveStateDir(campaignId, branchId), 'vars.json'), clean);
     return clean;
   }
 
   mergeCampaignVars(
     campaignId: string,
     patch: Record<string, unknown>,
+    branchId?: string,
   ): Record<string, unknown> {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      return this.getCampaignVars(campaignId);
+      return this.getCampaignVars(campaignId, branchId);
     }
-    const current = this.getCampaignVars(campaignId);
+    const current = this.getCampaignVars(campaignId, branchId);
     const next: Record<string, unknown> = { ...current };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined || v === null) {
@@ -724,66 +933,128 @@ export class TavernStore {
         next[k] = v;
       }
     }
-    return this.saveCampaignVars(campaignId, next);
+    return this.saveCampaignVars(campaignId, next, branchId);
   }
 
   /**
-   * Commit approved 6-dim archive, snapshot previous archive, capture keepTailTurns
-   * for seamless next-arc handoff, and advance arcNumber.
+   * Commit approved 6-dim archive for a specific branch:
+   * - `advanceArc: false`: updates archive in-place on `sourceBranch` (backing up prior version).
+   * - `advanceArc: true`: creates a NEW child compaction branch under `sourceBranch` with its own
+   *   isolated `archive.md`, `handoff-tail.json`, and `vars.json`, sets `pendingNextBranchId`
+   *   for the next new conversation, and NEVER overwrites sibling branches!
    */
   commitArchiveAndAdvanceArc(
     campaignId: string,
     approvedArchiveMarkdown: string,
-    options?: { advanceArc?: boolean; keepTailTurns?: number; turnsOverride?: StoryTurn[] },
-  ): { meta: CampaignMeta; tailCount: number; snapshotPath: string } {
+    options?: {
+      advanceArc?: boolean;
+      keepTailTurns?: number;
+      turnsOverride?: StoryTurn[];
+      branchId?: string;
+    },
+  ): { meta: CampaignMeta; branch: CampaignBranch; tailCount: number; snapshotPath: string } {
     const meta = this.getCampaign(campaignId);
     if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
-    const dir = this.campaignDir(campaignId);
-    const archivePath = this.assertInDataDir(path.join(dir, 'archive.md'));
-    const prev = this.getArchive(campaignId);
-    const snapName = `arc-${meta.arcNumber}_${new Date().toISOString().replace(/[:.]/g, '-')}.md`;
-    const snapshotPath = this.assertInDataDir(path.join(dir, 'archive-snapshots', snapName));
+    const sourceBranch = this.getBranch(campaignId, options?.branchId);
+    if (!sourceBranch) throw new Error(`No branch found for campaign: ${campaignId}`);
+
+    const sourceDir = this.branchDir(campaignId, sourceBranch.id);
+    const prev = this.getArchive(campaignId, sourceBranch.id);
+    const snapName = `arc-${sourceBranch.arcNumber}_${new Date().toISOString().replace(/[:.]/g, '-')}.md`;
+    const snapshotPath = this.assertInDataDir(path.join(sourceDir, 'archive-snapshots', snapName));
     fs.mkdirSync(path.dirname(snapshotPath), { recursive: true });
     if (prev) {
-      fs.writeFileSync(snapshotPath, prev, 'utf8');
+      this.writeFileAtomic(snapshotPath, prev);
     }
-
-    const tmp = `${archivePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, approvedArchiveMarkdown.trim() + '\n', 'utf8');
-    fs.renameSync(tmp, archivePath);
-    this.clearArchiveDraft(campaignId);
 
     const keepN = Math.max(0, Math.min(100, options?.keepTailTurns ?? meta.keepTailTurns));
     const sourceTurns = options?.turnsOverride ?? this.readAllTurns(campaignId);
-    const tail: HandoffTailTurn[] = keepN > 0
-      ? sourceTurns.slice(-keepN).map((t) => ({
-          floor: t.floor,
-          arc: t.arc,
-          mode: t.mode,
-          userMessage: t.userMessage,
-          game: t.game,
-          comment: t.comment || undefined,
-        }))
-      : [];
-    this.writeJsonAtomic(path.join(dir, 'handoff-tail.json'), tail);
+    const lastSourceTurn = sourceTurns[sourceTurns.length - 1];
+    const tail: HandoffTailTurn[] =
+      keepN > 0
+        ? sourceTurns.slice(-keepN).map((t) => ({
+            floor: t.floor,
+            arc: t.arc,
+            mode: t.mode,
+            userMessage: t.userMessage,
+            game: t.game,
+            comment: t.comment || undefined,
+          }))
+        : [];
 
     const shouldAdvance = options?.advanceArc !== false;
-    const updated = this.saveCampaign({
-      ...meta,
-      arcNumber: shouldAdvance ? meta.arcNumber + 1 : meta.arcNumber,
-      keepTailTurns: keepN,
-      lastCompactedAt: new Date().toISOString(),
-      compactionCount: shouldAdvance ? (meta.compactionCount || 0) + 1 : meta.compactionCount,
-      ...(shouldAdvance ? { pinnedTimelineId: undefined, lastSyncedHeadTurnId: undefined } : {}),
+    this.clearArchiveDraft(campaignId, sourceBranch.id);
+
+    if (!shouldAdvance) {
+      const archivePath = this.assertInDataDir(path.join(sourceDir, 'archive.md'));
+      this.writeFileAtomic(archivePath, approvedArchiveMarkdown.trim() + '\n');
+      const updated = this.saveCampaign({
+        ...meta,
+        keepTailTurns: keepN,
+        lastCompactedAt: new Date().toISOString(),
+        activeBranchId: sourceBranch.id,
+      });
+      return { meta: updated, branch: sourceBranch, tailCount: tail.length, snapshotPath };
+    }
+
+    // Create a brand-new child compaction branch under sourceBranch
+    const nextArc = sourceBranch.arcNumber + 1;
+    const isMainLine = sourceBranch.id.startsWith('main_');
+    const existingBranches = this.listBranches(campaignId);
+    let childId = isMainLine
+      ? `main_arc${nextArc}`
+      : `br_arc${nextArc}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+    if (existingBranches.some((b) => b.id === childId)) {
+      childId = `br_arc${nextArc}_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+    }
+
+    const baseLineLabel = sourceBranch.label.replace(/\s*·\s*第\s*\d+\s*段.*$/, '').trim() || '分支';
+    const childBranch = this.saveBranch(campaignId, {
+      id: childId,
+      label: `${baseLineLabel} · 第 ${nextArc} 段`,
+      arcNumber: nextArc,
+      kind: 'compaction',
+      parentBranchId: sourceBranch.id,
+      ...(lastSourceTurn
+        ? { forkedFromTurnId: lastSourceTurn.id, forkedFromFloor: lastSourceTurn.floor }
+        : {}),
+      compactionCount: (sourceBranch.compactionCount || 0) + 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     });
 
-    return { meta: updated, tailCount: tail.length, snapshotPath };
+    const childDir = this.branchDir(campaignId, childBranch.id);
+    this.writeFileAtomic(path.join(childDir, 'archive.md'), approvedArchiveMarkdown.trim() + '\n');
+    this.writeJsonAtomic(path.join(childDir, 'handoff-tail.json'), tail);
+    const currentVars = this.getCampaignVars(campaignId, sourceBranch.id);
+    if (Object.keys(currentVars).length > 0) {
+      this.saveCampaignVars(campaignId, currentVars, childBranch.id);
+    }
+    // Also copy pre-compaction snapshot into child branch's snapshot list for convenient rollback
+    if (prev) {
+      this.writeFileAtomic(path.join(childDir, 'archive-snapshots', snapName), prev);
+    }
+
+    const updated = this.saveCampaign({
+      ...meta,
+      arcNumber: Math.max(meta.arcNumber || 1, nextArc),
+      keepTailTurns: keepN,
+      lastCompactedAt: new Date().toISOString(),
+      compactionCount: (meta.compactionCount || 0) + 1,
+      activeBranchId: childBranch.id,
+      pendingNextBranchId: childBranch.id,
+      pinnedTimelineId: undefined,
+      lastSyncedHeadTurnId: undefined,
+    });
+
+    return { meta: updated, branch: childBranch, tailCount: tail.length, snapshotPath };
   }
 
-  // ---- Archive Snapshots ----
+  // ---- Archive Snapshots (Per-Branch) ----
   private resolveArchiveSnapshotPath(
     campaignId: string,
     filename: string,
+    branchId?: string,
   ): { safeName: string; fullPath: string } {
     const raw = String(filename || '').trim();
     const safeName = path.basename(raw);
@@ -799,7 +1070,7 @@ export class TavernStore {
       throw new Error(`Invalid archive snapshot filename: ${filename}`);
     }
     const snapDir = this.assertInDataDir(
-      path.join(this.campaignDir(campaignId), 'archive-snapshots'),
+      path.join(this.resolveStateDir(campaignId, branchId), 'archive-snapshots'),
     );
     const fullPath = this.assertInDataDir(path.join(snapDir, safeName));
     if (!fullPath.startsWith(snapDir + path.sep)) {
@@ -808,10 +1079,10 @@ export class TavernStore {
     return { safeName, fullPath };
   }
 
-  listArchiveSnapshots(campaignId: string): ArchiveSnapshotInfo[] {
+  listArchiveSnapshots(campaignId: string, branchId?: string): ArchiveSnapshotInfo[] {
     if (!campaignId) return [];
     const snapDir = this.assertInDataDir(
-      path.join(this.campaignDir(campaignId), 'archive-snapshots'),
+      path.join(this.resolveStateDir(campaignId, branchId), 'archive-snapshots'),
     );
     if (!fs.existsSync(snapDir)) return [];
     const entries: Array<ArchiveSnapshotInfo & { mtimeNs: bigint }> = [];
@@ -841,8 +1112,8 @@ export class TavernStore {
     return entries.map(({ mtimeNs: _mtimeNs, ...info }) => info);
   }
 
-  readArchiveSnapshot(campaignId: string, filename: string): string {
-    const { safeName, fullPath } = this.resolveArchiveSnapshotPath(campaignId, filename);
+  readArchiveSnapshot(campaignId: string, filename: string, branchId?: string): string {
+    const { safeName, fullPath } = this.resolveArchiveSnapshotPath(campaignId, filename, branchId);
     if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
       throw new Error(`Archive snapshot not found: ${safeName}`);
     }
@@ -852,19 +1123,21 @@ export class TavernStore {
   restoreArchiveSnapshot(
     campaignId: string,
     filename: string,
+    branchId?: string,
   ): { archive: string; backupSnapshot: string } {
     const meta = this.getCampaign(campaignId);
     if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
-    const targetContent = this.readArchiveSnapshot(campaignId, filename);
-    const dir = this.campaignDir(campaignId);
+    const branch = this.getBranch(campaignId, branchId);
+    const targetContent = this.readArchiveSnapshot(campaignId, filename, branch?.id);
+    const dir = this.resolveStateDir(campaignId, branch?.id);
     const snapDir = this.assertInDataDir(path.join(dir, 'archive-snapshots'));
     fs.mkdirSync(snapDir, { recursive: true });
 
     let backupSnapshot = '';
-    const currentArchive = this.getArchive(campaignId);
+    const currentArchive = this.getArchive(campaignId, branch?.id);
     if (currentArchive.trim()) {
       const stamp = `${new Date().toISOString().replace(/[:.]/g, '-')}_${crypto.randomBytes(2).toString('hex')}`;
-      backupSnapshot = `pre-restore_arc-${meta.arcNumber}_${stamp}.md`;
+      backupSnapshot = `pre-restore_arc-${branch?.arcNumber ?? meta.arcNumber}_${stamp}.md`;
       const backupPath = this.assertInDataDir(path.join(snapDir, backupSnapshot));
       this.writeFileAtomic(backupPath, currentArchive);
     }
@@ -873,6 +1146,18 @@ export class TavernStore {
     this.writeFileAtomic(archivePath, targetContent);
 
     return { archive: targetContent, backupSnapshot };
+  }
+
+  // ---- Active Turn Routing Context (set by PreInvocation, read by MCP model tools) ----
+  getActiveTurnContext(): ActiveTurnContext | null {
+    return this.readJsonSafe<ActiveTurnContext | null>(
+      path.join(this.dataDir, 'runtime', 'active-turn.json'),
+      null,
+    );
+  }
+
+  saveActiveTurnContext(ctx: ActiveTurnContext): void {
+    this.writeJsonAtomic(path.join(this.dataDir, 'runtime', 'active-turn.json'), ctx);
   }
 
   // ---- Taste Anchors ----

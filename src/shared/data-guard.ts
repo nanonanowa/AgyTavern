@@ -343,6 +343,48 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
         }
       }
 
+      // 6c2. branches.json & per-branch JSON files
+      const branchesPath = path.join(campRoot, 'branches.json');
+      if (fs.existsSync(branchesPath)) {
+        const parsed = readAndParseJson(dataDir, branchesPath, issues);
+        if (parsed.ok && !Array.isArray(parsed.value)) {
+          issues.push({
+            file: relPosix(dataDir, branchesPath),
+            severity: 'error',
+            message: 'Campaign branches.json must be a JSON array',
+          });
+        }
+      }
+      const branchesDir = path.join(campRoot, 'branches');
+      if (fs.existsSync(branchesDir)) {
+        for (const brEntry of fs.readdirSync(branchesDir, { withFileTypes: true })) {
+          if (!brEntry.isDirectory()) continue;
+          const brRoot = path.join(branchesDir, brEntry.name);
+          const brVars = path.join(brRoot, 'vars.json');
+          if (fs.existsSync(brVars)) {
+            const p = readAndParseJson(dataDir, brVars, issues);
+            if (p.ok && !isPlainObject(p.value)) {
+              issues.push({
+                file: relPosix(dataDir, brVars),
+                severity: 'error',
+                message: 'Branch vars.json must be a JSON object',
+              });
+            }
+          }
+          const brTail = path.join(brRoot, 'handoff-tail.json');
+          if (fs.existsSync(brTail)) {
+            const p = readAndParseJson(dataDir, brTail, issues);
+            if (p.ok && !Array.isArray(p.value)) {
+              issues.push({
+                file: relPosix(dataDir, brTail),
+                severity: 'error',
+                message: 'Branch handoff-tail.json must be a JSON array',
+              });
+            }
+          }
+        }
+      }
+
       // 6d. turns/*.jsonl
       const turnsDir = path.join(campRoot, 'turns');
       if (fs.existsSync(turnsDir)) {

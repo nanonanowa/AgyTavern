@@ -37,6 +37,7 @@ interface TurnBarPayload {
   turn: TurnBarTurn;
   campaignName: string;
   arcNumber: number;
+  branchLabel?: string;
   outputMode: 'chat_inline' | 'side_panel';
   estimatedArcTokens: number;
   warnTokenK: number;
@@ -182,6 +183,9 @@ function render() {
   const meta = el('div', 'tb-meta');
   meta.appendChild(el('span', 'tb-tag gold', `#${turn.floor}`));
   meta.appendChild(el('span', 'tb-tag', `第 ${turn.arc} 段`));
+  if (payload.branchLabel && payload.branchLabel.includes('分支')) {
+    meta.appendChild(el('span', 'tb-tag gold', payload.branchLabel));
+  }
   if (turn.mode === 'chat') {
     meta.appendChild(el('span', 'tb-tag', 'OOC'));
   }

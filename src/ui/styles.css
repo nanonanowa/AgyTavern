@@ -1906,7 +1906,8 @@ details.comment-details[open] summary.comment-label::before {
   color: var(--text-main);
 }
 
-.session-map-row {
+.session-map-row,
+.branch-tree-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1917,6 +1918,11 @@ details.comment-details[open] summary.comment-label::before {
   background: var(--bg-soft);
   border: 1px solid var(--border-main);
   font-size: 12px;
+}
+
+.branch-tree-row.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 @media (max-width: 480px) {

@@ -1,0 +1,727 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  CampaignBranch,
+  CampaignMeta,
+  HookRuntimeState,
+  StoryTurn,
+} from './types.js';
+import type { TavernStore } from './storage.js';
+import {
+  projectArcTurnsForTimeline,
+  readTranscriptTelemetry,
+  resolveTranscriptPath,
+  sanitizeHostUserMessage,
+  type LiveTranscriptTelemetry,
+} from './telemetry.js';
+
+export interface TranscriptHeaderMeta {
+  campaignName: string;
+  arcNumber: number;
+  campaignId?: string;
+  branchId?: string;
+}
+
+export interface BranchTreeSummary {
+  id: string;
+  label: string;
+  arcNumber: number;
+  kind: CampaignBranch['kind'];
+  parentBranchId?: string;
+  forkedFromTurnId?: string;
+  forkedFromFloor?: number;
+  conversationId?: string;
+  depth: number;
+  turnCount: number;
+  firstFloor: number | null;
+  lastFloor: number | null;
+  totalUserTurns: number;
+  hasArchive: boolean;
+  hasDraft: boolean;
+  isActive: boolean;
+  isPendingNext: boolean;
+  lastActiveAt: string;
+  lastSummary?: string;
+}
+
+/**
+ * Parse the SessionStart banner from the first 12KB of an Antigravity transcript.jsonl.
+ * Supports both new headers (`| id:camp_xxx | 分支:br_xxx`) and legacy headers (`[AgyTavern · 当前剧目：NAME | 第 N 段]`).
+ */
+export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
+  try {
+    const fd = fs.openSync(transcriptFile, 'r');
+    const buf = Buffer.alloc(12288);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const head = buf.subarray(0, bytesRead).toString('utf8');
+    const startIdx = head.indexOf('[AgyTavern · 当前剧目：');
+    if (startIdx === -1) return null;
+    const endIdx = head.indexOf(']', startIdx);
+    const banner = head.slice(startIdx, endIdx === -1 ? startIdx + 300 : endIdx + 1);
+
+    const mainMatch = banner.match(/\[AgyTavern\s*·\s*当前剧目：([^|\]]+?)\s*\|\s*第\s*(\d+)\s*[段幕]/);
+    if (!mainMatch) return null;
+    const campaignName = mainMatch[1].trim();
+    const arcNumber = Number(mainMatch[2]);
+    const idMatch = banner.match(/\|\s*id:([a-zA-Z0-9_\-\u4e00-\u9fff]+)/);
+    const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
+
+    return {
+      campaignName,
+      arcNumber,
+      ...(idMatch ? { campaignId: idMatch[1] } : {}),
+      ...(brMatch ? { branchId: brMatch[1] } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractFirstUserPreview(transcriptFile: string): string {
+  try {
+    const fd = fs.openSync(transcriptFile, 'r');
+    const buf = Buffer.alloc(16384);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const head = buf.subarray(0, bytesRead).toString('utf8');
+    for (const line of head.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
+          const clean = sanitizeHostUserMessage(obj.content).replace(/\s+/g, ' ').trim();
+          if (clean) return clean.slice(0, 60);
+        }
+      } catch {
+        // partial last line
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function pickBestParentBranchForFork(
+  store: TavernStore,
+  campaign: CampaignMeta,
+  branches: CampaignBranch[],
+  headerArcNumber: number,
+  headerBranchId: string | undefined,
+  survivingTurnIds: Set<string>,
+  survivingLastTurn: StoryTurn | undefined,
+): CampaignBranch {
+  // 1. If the last surviving turn itself carries a branchId matching an existing branch, that's the exact fork parent!
+  if (survivingLastTurn?.branchId) {
+    const byTurnBranch = branches.find((b) => b.id === survivingLastTurn.branchId);
+    if (byTurnBranch) return byTurnBranch;
+  }
+  // 2. If header specifies a branchId that exists, check if any child fork in the same arc shares more surviving turns
+  const sameArcBranches = branches.filter((b) => b.arcNumber === headerArcNumber);
+  if (survivingTurnIds.size > 0 && sameArcBranches.length > 1) {
+    let best: CampaignBranch | null = null;
+    let bestScore = -1;
+    for (const candidate of sameArcBranches) {
+      if (!candidate.conversationId) continue;
+      const candTel = readTranscriptTelemetry(candidate.transcriptPath, candidate.conversationId);
+      if (!candTel) continue;
+      const candStored = store.readArcTurns(campaign.id, headerArcNumber);
+      const candProjected = projectArcTurnsForTimeline(candStored, candTel.committedRefs);
+      let overlap = 0;
+      for (const t of candProjected) {
+        if (survivingTurnIds.has(t.id)) overlap += 1;
+      }
+      if (overlap > bestScore) {
+        bestScore = overlap;
+        best = candidate;
+      }
+    }
+    if (best && bestScore > 0) return best;
+  }
+  if (headerBranchId) {
+    const exact = branches.find((b) => b.id === headerBranchId);
+    if (exact) return exact;
+  }
+  return sameArcBranches[0] || branches[branches.length - 1];
+}
+
+function registerForkBranchFromTranscript(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  conversationId: string;
+  transcriptPath: string;
+  header: TranscriptHeaderMeta;
+}): CampaignBranch {
+  const { store, campaign, conversationId, transcriptPath, header } = params;
+  const branches = store.ensureBranches(campaign.id);
+  const existing = branches.find((b) => b.conversationId === conversationId);
+  if (existing) return existing;
+
+  const tel = readTranscriptTelemetry(transcriptPath, conversationId);
+  const storedArcTurns = store.readArcTurns(campaign.id, header.arcNumber);
+  const survivingTurns = tel ? projectArcTurnsForTimeline(storedArcTurns, tel.committedRefs) : [];
+  const forkHead = survivingTurns[survivingTurns.length - 1];
+  const survivingIds = new Set(survivingTurns.map((t) => t.id));
+
+  // If an existing unattached branch in this arc has no conversationId yet (e.g. freshly compacted child or legacy main), claim it!
+  const unattached =
+    (header.branchId
+      ? branches.find((b) => b.id === header.branchId && !b.conversationId)
+      : undefined) ||
+    branches.find((b) => b.arcNumber === header.arcNumber && !b.conversationId);
+  if (unattached && survivingTurns.length === 0) {
+    const claimed = store.saveBranch(campaign.id, {
+      ...unattached,
+      conversationId,
+      transcriptPath,
+    });
+    store.upsertCampaignSession(campaign.id, {
+      conversationId,
+      arcNumber: claimed.arcNumber,
+      transcriptPath,
+    });
+    return claimed;
+  }
+
+  const parentBranch = pickBestParentBranchForFork(
+    store,
+    campaign,
+    branches,
+    header.arcNumber,
+    header.branchId,
+    survivingIds,
+    forkHead,
+  );
+
+  // If the parent branch itself had no conversationId recorded yet (legacy campaign whose Arc 1 wasn't bound),
+  // AND this transcript matches ALL stored turns of that arc (not a truncated fork), bind it to parentBranch.
+  if (
+    !parentBranch.conversationId &&
+    parentBranch.arcNumber === header.arcNumber &&
+    (storedArcTurns.length === 0 || survivingTurns.length >= storedArcTurns.length)
+  ) {
+    const claimed = store.saveBranch(campaign.id, {
+      ...parentBranch,
+      conversationId,
+      transcriptPath,
+    });
+    store.upsertCampaignSession(campaign.id, {
+      conversationId,
+      arcNumber: claimed.arcNumber,
+      transcriptPath,
+      firstFloor: survivingTurns[0]?.floor ?? null,
+      lastFloor: forkHead?.floor ?? null,
+      committedCount: survivingTurns.length,
+      totalUserTurns: tel?.totalUserTurns ?? 0,
+    });
+    return claimed;
+  }
+
+  const forkCount = branches.filter((b) => b.kind === 'fork').length + 1;
+  const splitFloor = forkHead?.floor ?? parentBranch.forkedFromFloor ?? 0;
+  const label =
+    splitFloor > 0
+      ? `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉 · 第 ${header.arcNumber} 段）`
+      : `🌿 分支 ${forkCount}（第 ${header.arcNumber} 段）`;
+
+  const forkBranchId = `br_fork_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+  const now = new Date().toISOString();
+  const forkBranch = store.saveBranch(campaign.id, {
+    id: forkBranchId,
+    label,
+    arcNumber: header.arcNumber,
+    kind: 'fork',
+    parentBranchId: parentBranch.id,
+    ...(forkHead
+      ? { forkedFromTurnId: forkHead.id, forkedFromFloor: forkHead.floor }
+      : parentBranch.forkedFromTurnId
+        ? {
+            forkedFromTurnId: parentBranch.forkedFromTurnId,
+            forkedFromFloor: parentBranch.forkedFromFloor,
+          }
+        : {}),
+    conversationId,
+    transcriptPath,
+    compactionCount: parentBranch.compactionCount,
+    createdAt: now,
+    updatedAt: now,
+    ...(forkHead ? { lastSyncedHeadTurnId: forkHead.id } : {}),
+  });
+
+  // Seed starting archive/handoffTail from parentBranch (same arc start!) + varsSnapshot from exact fork point
+  const seedVars = forkHead?.varsSnapshot ?? (survivingTurns.length === 0 ? store.getCampaignVars(campaign.id, parentBranch.id) : {});
+  store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
+
+  store.upsertCampaignSession(campaign.id, {
+    conversationId,
+    arcNumber: forkBranch.arcNumber,
+    transcriptPath,
+    firstFloor: survivingTurns[0]?.floor ?? null,
+    lastFloor: forkHead?.floor ?? null,
+    committedCount: survivingTurns.length,
+    totalUserTurns: tel?.totalUserTurns ?? 0,
+    isFork: true,
+  });
+
+  return forkBranch;
+}
+
+/**
+ * Scan ~/.gemini/antigravity/brain/* and hook-state.json for any conversations
+ * (including freshly Forked ones before their first message!) belonging to `campaign`,
+ * ensuring every conversation has its own branch node in `branches.json`.
+ */
+export function syncDiscoveredBranchesFromBrain(
+  store: TavernStore,
+  campaign: CampaignMeta,
+  hookState: HookRuntimeState,
+  brainRootOverride?: string,
+): CampaignBranch[] {
+  let branches = store.ensureBranches(campaign.id);
+  const candidates = new Map<string, { fp: string; header: TranscriptHeaderMeta }>();
+
+  // 1. Check hook-state entries for this campaign
+  for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
+    if (meta.campaignId !== campaign.id) continue;
+    const fp = resolveTranscriptPath(meta.transcriptPath, convId);
+    if (!fp) continue;
+    const header = parseTranscriptHeaderMeta(fp) || {
+      campaignName: campaign.name,
+      campaignId: campaign.id,
+      arcNumber: meta.arcNumber || 1,
+    };
+    candidates.set(convId, { fp, header });
+  }
+
+  // 2. Scan brainRoot for any legacy or freshly Forked conversations matching this campaign
+  const brainDir =
+    brainRootOverride ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  if (fs.existsSync(brainDir)) {
+    try {
+      for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const convId = entry.name;
+        if (candidates.has(convId)) continue;
+        const fp = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+        if (!fs.existsSync(fp)) continue;
+        const header = parseTranscriptHeaderMeta(fp);
+        if (!header) continue;
+        const matchesCamp =
+          (header.campaignId && header.campaignId === campaign.id) ||
+          (!header.campaignId && header.campaignName === campaign.name);
+        if (!matchesCamp) continue;
+        candidates.set(convId, { fp, header });
+      }
+    } catch {
+      // ignore unreadable brain dir
+    }
+  }
+
+  // Sort candidates by file creation/mtime oldest-first so parent branches are registered before their forks
+  const ordered = Array.from(candidates.entries())
+    .map(([convId, item]) => {
+      let createdMs = Date.now();
+      try {
+        const st = fs.statSync(item.fp);
+        createdMs = st.birthtimeMs || st.ctimeMs || st.mtimeMs;
+      } catch {
+        // ignore
+      }
+      return { convId, ...item, createdMs };
+    })
+    .sort((a, b) => a.header.arcNumber - b.header.arcNumber || a.createdMs - b.createdMs);
+
+  for (const item of ordered) {
+    branches = store.listBranches(campaign.id);
+    if (branches.some((b) => b.conversationId === item.convId)) continue;
+    registerForkBranchFromTranscript({
+      store,
+      campaign,
+      conversationId: item.convId,
+      transcriptPath: item.fp,
+      header: item.header,
+    });
+  }
+
+  return store.listBranches(campaign.id);
+}
+
+/**
+ * Resolve which campaign & branch a live conversation belongs to (used by PreInvocation & Stop hooks).
+ * Auto-detects and registers freshly Forked conversations across ANY historical arc!
+ */
+export function resolveOrRegisterConversationBranch(params: {
+  store: TavernStore;
+  conversationId?: string;
+  transcriptPath?: string;
+  fallbackCampaignId?: string;
+  hookState: HookRuntimeState;
+  brainRootOverride?: string;
+}): { campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null {
+  const { store, conversationId, transcriptPath, fallbackCampaignId, hookState } = params;
+  const allCampaigns = store.listCampaigns();
+  if (allCampaigns.length === 0) return null;
+
+  // 1. Direct lookup: is conversationId already registered on any campaign's branch tree?
+  if (conversationId) {
+    for (const camp of allCampaigns) {
+      const existing = store.findBranchByConversation(camp.id, conversationId);
+      if (existing) {
+        if (transcriptPath && existing.transcriptPath !== transcriptPath) {
+          const updated = store.saveBranch(camp.id, { ...existing, transcriptPath });
+          return { campaign: camp, branch: updated, isNewlyForked: false };
+        }
+        return { campaign: camp, branch: existing, isNewlyForked: false };
+      }
+    }
+  }
+
+  // 2. Freshly Forked (or legacy unregistered) conversation: inspect its transcript header!
+  const resolvedFp = resolveTranscriptPath(transcriptPath, conversationId);
+  if (conversationId && resolvedFp) {
+    const header = parseTranscriptHeaderMeta(resolvedFp);
+    if (header) {
+      const matchedCamp =
+        (header.campaignId ? allCampaigns.find((c) => c.id === header.campaignId) : undefined) ||
+        allCampaigns.find((c) => c.name === header.campaignName) ||
+        (fallbackCampaignId ? allCampaigns.find((c) => c.id === fallbackCampaignId) : undefined);
+
+      if (matchedCamp) {
+        // Sync older conversations from brain/ first so legacy root arcs claim main_arc* before newer forks do
+        syncDiscoveredBranchesFromBrain(store, matchedCamp, hookState, params.brainRootOverride);
+        const discovered = store.findBranchByConversation(matchedCamp.id, conversationId);
+        if (discovered) {
+          const synced =
+            transcriptPath && discovered.transcriptPath !== transcriptPath
+              ? store.saveBranch(matchedCamp.id, { ...discovered, transcriptPath })
+              : discovered;
+          return {
+            campaign: matchedCamp,
+            branch: synced,
+            isNewlyForked: synced.kind === 'fork',
+          };
+        }
+
+        const beforeCount = store.ensureBranches(matchedCamp.id).length;
+        const branch = registerForkBranchFromTranscript({
+          store,
+          campaign: matchedCamp,
+          conversationId,
+          transcriptPath: resolvedFp,
+          header,
+        });
+        const afterCount = store.listBranches(matchedCamp.id).length;
+        return {
+          campaign: matchedCamp,
+          branch,
+          isNewlyForked: afterCount > beforeCount && branch.kind === 'fork',
+        };
+      }
+    }
+  }
+
+  // 3. Fallback: active campaign's active branch (e.g. unit test without transcript file)
+  const fallbackCamp =
+    (fallbackCampaignId ? store.getCampaign(fallbackCampaignId) : null) || allCampaigns[0];
+  if (!fallbackCamp) return null;
+  const activeBranch = store.getActiveBranch(fallbackCamp.id);
+  if (!activeBranch) return null;
+  return { campaign: fallbackCamp, branch: activeBranch, isNewlyForked: false };
+}
+
+function sliceTurnsUpToId(turns: StoryTurn[], cutoffTurnId?: string): StoryTurn[] {
+  if (!cutoffTurnId) return turns;
+  const idx = turns.findIndex((t) => t.id === cutoffTurnId);
+  return idx !== -1 ? turns.slice(0, idx + 1) : turns;
+}
+
+function resolveSegmentTurnsForBranch(
+  store: TavernStore,
+  campaign: CampaignMeta,
+  branch: CampaignBranch,
+  allBranches: CampaignBranch[],
+  cutoffTurnId?: string,
+  pendingTurnIds: string[] = [],
+): StoryTurn[] {
+  const stored = store.readArcTurns(campaign.id, branch.arcNumber);
+
+  // Best source of truth: this branch's live transcript.jsonl (handles Revert & Fork prefix natively!)
+  if (branch.conversationId) {
+    const tel = readTranscriptTelemetry(branch.transcriptPath, branch.conversationId);
+    if (tel) {
+      const projected = projectArcTurnsForTimeline(stored, tel.committedRefs, pendingTurnIds);
+      return sliceTurnsUpToId(projected, cutoffTurnId);
+    }
+  }
+
+  // Brand-new or migrated compaction child without a live transcript yet
+  if (branch.kind === 'compaction' && !branch.conversationId) {
+    const own = stored.filter((t) =>
+      t.branchId ? t.branchId === branch.id : branch.id.startsWith('main_'),
+    );
+    return sliceTurnsUpToId(own, cutoffTurnId);
+  }
+
+  // Fallback when no transcript file exists (e.g. synthetic unit tests or rotated logs):
+  // Recursively assemble prefix from same-arc parent up to forkedFromTurnId + own branch turns
+  let prefix: StoryTurn[] = [];
+  if (branch.kind === 'fork' && branch.parentBranchId) {
+    const parent = allBranches.find((b) => b.id === branch.parentBranchId);
+    if (parent && parent.arcNumber === branch.arcNumber) {
+      prefix = resolveSegmentTurnsForBranch(
+        store,
+        campaign,
+        parent,
+        allBranches,
+        branch.forkedFromTurnId,
+      );
+    }
+  }
+  const own = stored.filter((t) => {
+    if (t.branchId) return t.branchId === branch.id;
+    // Legacy turns without branchId belong to the main_arc* branch
+    return branch.id.startsWith('main_');
+  });
+  const combined: StoryTurn[] = [];
+  const seen = new Set<string>();
+  for (const t of [...prefix, ...own]) {
+    if (!seen.has(t.id)) {
+      seen.add(t.id);
+      combined.push(t);
+    }
+  }
+  return sliceTurnsUpToId(combined, cutoffTurnId);
+}
+
+/**
+ * Compute the complete, branch-isolated story timeline (all prior compacted ancestor arcs
+ * + current arc turns) for ANY branch in the campaign's DAG.
+ * Guarantees zero cross-branch spoiler leakage across infinite Forks & Compactions!
+ */
+export function getBranchAncestryTurns(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  branch: CampaignBranch;
+  pendingTurnIds?: string[];
+}): {
+  priorArcTurns: StoryTurn[];
+  currentArcTurns: StoryTurn[];
+  allAncestryTurns: StoryTurn[];
+  ancestryBranches: CampaignBranch[];
+  liveTelemetry: LiveTranscriptTelemetry | null;
+} {
+  const { store, campaign, branch, pendingTurnIds = [] } = params;
+  const allBranches = store.ensureBranches(campaign.id);
+  const byId = new Map(allBranches.map((b) => [b.id, b]));
+
+  // Walk up parent pointers to build [root, ..., branch]
+  const chain: CampaignBranch[] = [];
+  const visited = new Set<string>();
+  let cur: CampaignBranch | undefined = branch;
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    chain.push(cur);
+    cur = cur.parentBranchId ? byId.get(cur.parentBranchId) : undefined;
+  }
+  chain.reverse();
+
+  // For each compaction boundary in the ancestry chain (`child.arcNumber > parent.arcNumber`),
+  // collect the parent's turns up to `child.forkedFromTurnId` as that prior arc's authoritative history!
+  const priorArcTurns: StoryTurn[] = [];
+  const seenPrior = new Set<string>();
+  for (let i = 0; i < chain.length - 1; i++) {
+    const anc = chain[i];
+    const next = chain[i + 1];
+    if (next.arcNumber > anc.arcNumber) {
+      const seg = resolveSegmentTurnsForBranch(
+        store,
+        campaign,
+        anc,
+        allBranches,
+        next.forkedFromTurnId,
+      );
+      for (const t of seg) {
+        if (!seenPrior.has(t.id)) {
+          seenPrior.add(t.id);
+          priorArcTurns.push(t);
+        }
+      }
+    }
+  }
+
+  // Current segment turns belong strictly to the tip `branch`
+  const currentArcTurns = resolveSegmentTurnsForBranch(
+    store,
+    campaign,
+    branch,
+    allBranches,
+    undefined,
+    pendingTurnIds,
+  );
+
+  const liveTelemetry = branch.conversationId
+    ? readTranscriptTelemetry(branch.transcriptPath, branch.conversationId)
+    : null;
+
+  return {
+    priorArcTurns,
+    currentArcTurns,
+    allAncestryTurns: [...priorArcTurns, ...currentArcTurns],
+    ancestryBranches: chain,
+    liveTelemetry,
+  };
+}
+
+/**
+ * Build DFS-ordered Branch Tree summaries for the UI & `/sessions` command.
+ */
+export function buildBranchTreeSummaries(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  hookState: HookRuntimeState;
+  activeBranchId?: string;
+  getPendingIds?: (convId: string) => string[];
+  brainRootOverride?: string;
+}): BranchTreeSummary[] {
+  const { store, campaign, hookState, activeBranchId, getPendingIds, brainRootOverride } = params;
+  const branches = syncDiscoveredBranchesFromBrain(store, campaign, hookState, brainRootOverride);
+  const effectiveActiveId = activeBranchId || store.getActiveBranch(campaign.id)?.id;
+  const byId = new Map(branches.map((b) => [b.id, b]));
+  const childrenMap = new Map<string, CampaignBranch[]>();
+  const roots: CampaignBranch[] = [];
+
+  for (const b of branches) {
+    if (b.parentBranchId && byId.has(b.parentBranchId)) {
+      const list = childrenMap.get(b.parentBranchId) || [];
+      list.push(b);
+      childrenMap.set(b.parentBranchId, list);
+    } else {
+      roots.push(b);
+    }
+  }
+
+  const sortSiblings = (list: CampaignBranch[]) =>
+    list.sort((a, b) => {
+      // Compaction continuations appear cleanly first, then forks ordered by split floor & creation time
+      if (a.kind !== b.kind) {
+        if (a.kind === 'compaction') return -1;
+        if (b.kind === 'compaction') return 1;
+      }
+      return (a.forkedFromFloor ?? 0) - (b.forkedFromFloor ?? 0) || a.createdAt.localeCompare(b.createdAt);
+    });
+
+  sortSiblings(roots);
+  for (const list of childrenMap.values()) sortSiblings(list);
+
+  const ordered: BranchTreeSummary[] = [];
+  const visited = new Set<string>();
+
+  const walk = (b: CampaignBranch, depth: number) => {
+    if (visited.has(b.id)) return;
+    visited.add(b.id);
+
+    const pending = b.conversationId && getPendingIds ? getPendingIds(b.conversationId) : [];
+    const { currentArcTurns, liveTelemetry } = getBranchAncestryTurns({
+      store,
+      campaign,
+      branch: b,
+      pendingTurnIds: pending,
+    });
+    const firstTurn = currentArcTurns[0];
+    const lastTurn = currentArcTurns[currentArcTurns.length - 1];
+    const lastActiveAt = liveTelemetry
+      ? new Date(liveTelemetry.mtimeMs).toISOString()
+      : b.updatedAt || b.createdAt;
+    const firstUserSnippet =
+      !lastTurn && b.transcriptPath && fs.existsSync(b.transcriptPath)
+        ? extractFirstUserPreview(b.transcriptPath)
+        : '';
+
+    ordered.push({
+      id: b.id,
+      label: b.label,
+      arcNumber: b.arcNumber,
+      kind: b.kind,
+      ...(b.parentBranchId ? { parentBranchId: b.parentBranchId } : {}),
+      ...(b.forkedFromTurnId ? { forkedFromTurnId: b.forkedFromTurnId } : {}),
+      ...(b.forkedFromFloor !== undefined ? { forkedFromFloor: b.forkedFromFloor } : {}),
+      ...(b.conversationId ? { conversationId: b.conversationId } : {}),
+      depth,
+      turnCount: currentArcTurns.length,
+      firstFloor: firstTurn ? firstTurn.floor : null,
+      lastFloor: lastTurn ? lastTurn.floor : null,
+      totalUserTurns: liveTelemetry?.totalUserTurns ?? currentArcTurns.length,
+      hasArchive: Boolean(store.getArchive(campaign.id, b.id).trim()),
+      hasDraft: Boolean(store.getArchiveDraft(campaign.id, b.id).trim()),
+      isActive: Boolean(effectiveActiveId && b.id === effectiveActiveId),
+      isPendingNext: (store.getCampaign(campaign.id)?.pendingNextBranchId ?? campaign.pendingNextBranchId) === b.id,
+      lastActiveAt,
+      lastSummary:
+        lastTurn?.status?.summary ||
+        lastTurn?.status?.location ||
+        firstUserSnippet ||
+        undefined,
+    });
+
+    for (const child of childrenMap.get(b.id) || []) {
+      walk(child, depth + 1);
+    }
+  };
+
+  for (const r of roots) walk(r, 0);
+  // Safety net for any disconnected branch
+  for (const b of branches) {
+    if (!visited.has(b.id)) walk(b, 0);
+  }
+
+  return ordered;
+}
+
+export function formatBranchTreeJumpMarkdown(params: {
+  entries: Array<{
+    campaign: CampaignMeta;
+    cardName: string;
+    branches: BranchTreeSummary[];
+  }>;
+  currentConversationId?: string;
+}): string {
+  const { entries, currentConversationId } = params;
+  const nonEmpty = entries.filter((e) => e.branches.length > 0);
+  if (nonEmpty.length === 0) {
+    return '暂未记录到任何剧目分支与历史对话。';
+  }
+
+  const lines: string[] = ['### 🌳 AgyTavern 剧目分支树与历史对话（点击直跳）', ''];
+  for (const { campaign, cardName, branches } of nonEmpty) {
+    lines.push(`#### ${campaign.name}（角色卡：${cardName}）`);
+    for (const b of branches) {
+      const indent = '  '.repeat(Math.min(4, b.depth));
+      const floorSpan =
+        b.firstFloor && b.lastFloor
+          ? b.firstFloor === b.lastFloor
+            ? `#${b.firstFloor}`
+            : `#${b.firstFloor}–#${b.lastFloor}`
+          : '0 楼';
+      const curTag =
+        currentConversationId && b.conversationId === currentConversationId ? ' · **当前对话**' : '';
+      const pendingTag = b.isPendingNext && !b.conversationId ? ' · *(待新开对话续接)*' : '';
+      const draftTag = b.hasDraft ? ' · 📝有压缩草案' : '';
+      const hint = b.lastSummary ? ` — ${b.lastSummary}` : '';
+      const title = `${b.label}（${floorSpan} · ${b.totalUserTurns} 轮）`;
+
+      if (b.conversationId) {
+        lines.push(
+          `${indent}- [${title}](conversation://${b.conversationId})${curTag}${draftTag}${hint}`,
+        );
+      } else {
+        lines.push(`${indent}- ${title}${pendingTag}${draftTag}${hint}`);
+      }
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim();
+}

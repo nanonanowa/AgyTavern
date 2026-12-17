@@ -79,6 +79,7 @@ function AgyTavernApp() {
 
   const syncSigRef = useRef('');
   const prevDraftLenRef = useRef(0);
+  const prevBranchIdRef = useRef('');
   const hasStateRef = useRef(false);
 
   const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
@@ -171,6 +172,14 @@ function AgyTavernApp() {
         warnTokenK: next.activeCampaign?.warnTokenK,
         pinnedTl: next.activeCampaign?.pinnedTimelineId || '',
         activeTl: next.activeTimelineId || '',
+        activeBr: next.activeBranch?.id || '',
+        activeBrLabel: next.activeBranch?.label || '',
+        branchesSig: (next.branches || [])
+          .map(
+            (b) =>
+              `${b.id}:${b.label}:${b.turnCount}:${b.lastFloor}:${b.hasDraft ? 1 : 0}:${b.isActive ? 1 : 0}:${b.isPendingNext ? 1 : 0}`,
+          )
+          .join(','),
         timelines: (next.timelines || []).map(
           (t) => `${t.conversationId}:${t.committedCount}:${t.lastFloor}`,
         ),
@@ -208,7 +217,10 @@ function AgyTavernApp() {
       });
       if (isPoll && sig === syncSigRef.current) return;
       const prevDraftLen = prevDraftLenRef.current;
+      const prevBranchId = prevBranchIdRef.current;
+      const nextBranchId = next.activeBranch?.id || '';
       prevDraftLenRef.current = next.archiveDraft?.length || 0;
+      prevBranchIdRef.current = nextBranchId;
       syncSigRef.current = sig;
       setState(next);
       if (!isPoll) {
@@ -222,6 +234,8 @@ function AgyTavernApp() {
           setKeepTailDraft(next.activeCampaign.keepTailTurns ?? 15);
           setWarnKDraft(next.activeCampaign.warnTokenK ?? 110);
         }
+      } else if (nextBranchId !== prevBranchId) {
+        setArchiveEditor(next.archiveDraft || next.archive || '');
       } else if (next.archiveDraft && next.archiveDraft.length !== prevDraftLen) {
         setArchiveEditor(next.archiveDraft);
       }
@@ -330,7 +344,7 @@ function AgyTavernApp() {
 
   useEffect(() => {
     const campId = state?.activeCampaign?.id || '';
-    const timelineId = state?.activeTimelineId || '';
+    const timelineId = state?.activeBranch?.id || state?.activeTimelineId || '';
     const turns = state?.currentArcTurns || [];
     const count = turns.length;
     const lastTurn = count > 0 ? turns[count - 1] : null;
@@ -368,7 +382,7 @@ function AgyTavernApp() {
       }
     }
     prevFloorCtxRef.current = { campId, timelineId, count, lastId };
-  }, [tab, state?.activeCampaign?.id, state?.activeTimelineId, state?.currentArcTurns]);
+  }, [tab, state?.activeCampaign?.id, state?.activeBranch?.id, state?.activeTimelineId, state?.currentArcTurns]);
 
   const openInspector = useCallback(
     async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
@@ -1167,35 +1181,44 @@ function AgyTavernApp() {
                     )}
                   </div>
 
-                  {((state.timelines && state.timelines.length >= 2) ||
+                  {((state.branches && state.branches.length >= 2) ||
                     (state.storedArcTurnCount || 0) > allCurrentTurns.length) && (
                     <div className="timeline-bar">
                       <span>
-                        🌿 时间线对齐：当前显示 <strong>{allCurrentTurns.length}</strong> 楼
-                        {(state.storedArcTurnCount || 0) > allCurrentTurns.length
-                          ? `（已自动隐藏 ${(state.storedArcTurnCount || 0) - allCurrentTurns.length} 条回滚/其他分支楼层）`
-                          : ''}
+                        🌳 分支：<strong>{state.activeBranch?.label || `第 ${camp.arcNumber} 段`}</strong>（本段 {allCurrentTurns.length} 楼）
                       </span>
-                      {state.timelines && state.timelines.length >= 2 && (
+                      {state.branches && state.branches.length >= 2 && (
                         <select
                           disabled={busy}
-                          value={camp.pinnedTimelineId || ''}
-                          title="在原对话与 Fork 分支之间切换阅读视图（默认为自动跟随最新对话）"
-                          style={{ padding: '3px 8px', fontSize: 11.5 }}
-                          onChange={(e) =>
-                            callTool('rp_app_update_campaign', {
-                              action: 'switch_timeline',
-                              timelineId: e.target.value,
-                            })
-                          }
+                          value={state.activeBranch?.id || ''}
+                          title="在主线各压缩段与任意 Fork 分支之间切换阅读与档案视图（聊天时会自动跟随当前对话分支）"
+                          style={{ padding: '3px 8px', fontSize: 11.5, maxWidth: 260 }}
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              callTool('rp_app_update_campaign', {
+                                action: 'switch_branch',
+                                branchId: e.target.value,
+                              });
+                            }
+                          }}
                         >
-                          <option value="">自动跟随最新对话</option>
-                          {state.timelines.map((tl, idx) => (
-                            <option key={tl.conversationId} value={tl.conversationId}>
-                              分支 {idx + 1}（{tl.conversationId.slice(0, 8)} · {tl.committedCount} 楼
-                              {tl.lastFloor ? ` · 至 #${tl.lastFloor}` : ''}）
-                            </option>
-                          ))}
+                          {state.branches.map((b) => {
+                            const prefix =
+                              '　'.repeat(Math.min(4, b.depth)) + (b.depth > 0 ? '└ ' : '');
+                            const span =
+                              b.firstFloor && b.lastFloor
+                                ? b.firstFloor === b.lastFloor
+                                  ? `#${b.firstFloor}`
+                                  : `#${b.firstFloor}–#${b.lastFloor}`
+                                : '0 楼';
+                            return (
+                              <option key={b.id} value={b.id}>
+                                {prefix}
+                                {b.label}（{span}
+                                {b.hasDraft ? ' · 📝草案' : ''}）
+                              </option>
+                            );
+                          })}
                         </select>
                       )}
                     </div>
@@ -1409,8 +1432,9 @@ function AgyTavernApp() {
                   )}
 
                   {filteredTurns.map((turn, idx) => {
+                    const activeArcNum = state.activeBranch?.arcNumber ?? camp.arcNumber;
                     const prevTurn = idx > 0 ? filteredTurns[idx - 1] : null;
-                    const isPriorArc = turn.arc < camp.arcNumber;
+                    const isPriorArc = turn.arc < activeArcNum;
                     const isArcCollapsed = !isReaderFiltered && isPriorArc && Boolean(collapsedPriorArcs[turn.arc]);
                     const startsNewArc = prevTurn ? prevTurn.arc !== turn.arc : isPriorArc;
                     const arcTurnCount = allReaderTurns.filter((t) => t.arc === turn.arc).length;
@@ -1707,9 +1731,11 @@ function AgyTavernApp() {
                   {priorArcTurns.length > 0 && allCurrentTurns.length === 0 && (
                     <div className="arc-ready-banner">
                       <div>
-                        <strong>✦ 第 {camp.arcNumber - 1} 段已压缩归档，现已进入第 {camp.arcNumber} 段</strong>
+                        <strong>
+                          ✦ 上一段已压缩归档，现已进入「{state.activeBranch?.label || `第 ${camp.arcNumber} 段`}」
+                        </strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                          在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带新版 6 维档案
+                          在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带本分支新版 6 维档案
                           {state.handoffTail && state.handoffTail.length > 0
                             ? ` + 最近 ${state.handoffTail.length} 轮原文`
                             : ''}

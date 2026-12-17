@@ -202,7 +202,11 @@ export interface StoryTurn {
   panels?: StoryPanel[];
   /** Originating Antigravity conversation ID for branch/fork disambiguation */
   conversationId?: string;
-  /** Snapshot of campaign vars.json right after this turn committed (enables auto-rollback on Revert/Fork) */
+  /** Branch ID within campaign branches.json */
+  branchId?: string;
+  /** Parent turn ID forming the story DAG across forks & compactions */
+  parentTurnId?: string;
+  /** Snapshot of branch vars.json right after this turn committed (enables auto-rollback on Revert/Fork) */
   varsSnapshot?: Record<string, unknown>;
   starred?: boolean;
   starNote?: string;
@@ -216,6 +220,33 @@ export interface HandoffTailTurn {
   userMessage: string;
   game: string;
   comment?: string;
+}
+
+export type BranchKind = 'root' | 'compaction' | 'fork';
+
+export interface CampaignBranch {
+  id: string;
+  label: string;
+  arcNumber: number;
+  kind: BranchKind;
+  parentBranchId?: string;
+  forkedFromTurnId?: string;
+  forkedFromFloor?: number;
+  conversationId?: string;
+  transcriptPath?: string;
+  compactionCount: number;
+  createdAt: string;
+  updatedAt: string;
+  lastSyncedHeadTurnId?: string;
+}
+
+export interface ActiveTurnContext {
+  conversationId: string;
+  campaignId: string;
+  branchId: string;
+  arcNumber: number;
+  transcriptPath?: string;
+  updatedAt: string;
 }
 
 export interface CampaignMeta {
@@ -243,6 +274,10 @@ export interface CampaignMeta {
   lastCompactedAt?: string;
   compactionCount: number;
   authorsNote?: string;
+  /** Currently active/selected branch ID in branches.json */
+  activeBranchId?: string;
+  /** Pending child branch created by compaction, waiting to be claimed by the next new conversation */
+  pendingNextBranchId?: string;
   /** Optional user-pinned conversation timeline ID when viewing multiple Fork branches */
   pinnedTimelineId?: string;
   /** Last reconciled timeline head turn ID (used to trigger varsSnapshot rollback on Revert/Fork) */
