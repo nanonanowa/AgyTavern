@@ -28,7 +28,9 @@ export async function runPreInvocation(
   payload: PreInvocationPayload,
   workspaceRoot?: string,
 ): Promise<{
-  injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
+  injectSteps?: Array<{
+    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
+  }>;
   terminationBehavior?: string;
 }> {
   // Strictly gate on invocationNum === 0 so follow-up calls after tool results are never duplicated
@@ -130,14 +132,64 @@ export async function runPreInvocation(
       ? liveTelemetry.realContextTokens
       : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
 
-  const preProc = await runPreTurnProcessor({
-    store,
-    campaign,
-    card,
-    preset,
-    lastUserInput: input,
-    turnCount: convState.turnCounter + 1,
-  });
+  const outputMode = cfg.outputMode || 'chat_inline';
+
+  // Parse /ooc and /theater slash commands:
+  // - `/ooc <msg>`: single-turn OOC discussion (auto-returns to Theater next turn, skips lore scan)
+  // - `/ooc on` | `/ooc lock`: switch campaign persistently to OOC mode
+  // - `/ooc off` | `/ooc unlock` | `/theater`: switch campaign persistently back to Theater mode
+  let effectiveMode = campaign.mode;
+  let isSingleTurnOoc = false;
+  let modeSwitchNotice: string | undefined;
+  let effectiveUserInput = input;
+
+  const oocMatch = input.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
+  const theaterMatch = input.match(/^\/theater(?:\s+([\s\S]*))?$/i);
+  if (oocMatch) {
+    const rest = (oocMatch[1] || '').trim();
+    if (/^(on|lock|开启|锁定)$/i.test(rest)) {
+      if (campaign.mode !== 'chat') {
+        store.saveCampaign({ ...campaign, mode: 'chat' });
+        campaign.mode = 'chat';
+      }
+      effectiveMode = 'chat';
+      modeSwitchNotice = '[模式切换] 已切换为持久 OOC 模式（发送 `/ooc off` 或 `/theater` 恢复剧场），请简短确认即可。';
+    } else if (/^(off|unlock|关闭|退出)$/i.test(rest)) {
+      if (campaign.mode !== 'theater') {
+        store.saveCampaign({ ...campaign, mode: 'theater' });
+        campaign.mode = 'theater';
+      }
+      effectiveMode = 'theater';
+      modeSwitchNotice = '[模式切换] 已切回剧场模式，如用户没有附带行动指令请简短确认准备继续。';
+    } else {
+      effectiveMode = 'chat';
+      isSingleTurnOoc = true;
+      effectiveUserInput = rest || input;
+    }
+  } else if (theaterMatch) {
+    const rest = (theaterMatch[1] || '').trim();
+    if (campaign.mode !== 'theater') {
+      store.saveCampaign({ ...campaign, mode: 'theater' });
+      campaign.mode = 'theater';
+    }
+    effectiveMode = 'theater';
+    effectiveUserInput = rest;
+    if (!rest) {
+      modeSwitchNotice = '[模式切换] 已切回剧场模式，请简短确认准备继续剧情。';
+    }
+  }
+
+  const preProc =
+    effectiveMode === 'theater'
+      ? await runPreTurnProcessor({
+          store,
+          campaign,
+          card,
+          preset,
+          lastUserInput: effectiveUserInput,
+          turnCount: convState.turnCounter + 1,
+        })
+      : { extraBlocks: [] as string[] };
 
   const nextTurnNum = convState.turnCounter + 1;
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
@@ -146,12 +198,17 @@ export async function runPreInvocation(
     card,
     preset,
     worldbooks,
-    lastUserInput: input,
+    lastUserInput: effectiveUserInput,
     recentTurns: arcTurns,
     alreadyInjectedKeys: alreadyInjected,
     estimatedArcTokens: estimatedTokens,
     extraPreBlocks: preProc.extraBlocks,
     turnNum: nextTurnNum,
+    outputMode,
+    effectiveMode,
+    isSingleTurnOoc,
+    modeSwitchNotice,
+    skipLoreScan: effectiveMode === 'chat',
   });
 
   convState.turnCounter += 1;
@@ -177,8 +234,28 @@ export async function runPreInvocation(
   store.saveHookState(state);
 
   if (!tail.text.trim()) return {};
+  const injectSteps: Array<{
+    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
+  }> = [{ systemMessage: { systemMessage: tail.text } }];
+
+  // Optional user-only lore trigger echo (OFF by default: cfg.showLoreTriggerNotice === false)
+  if (cfg.showLoreTriggerNotice === true && tail.newlyTriggeredRecords.length > 0) {
+    const names = tail.newlyTriggeredRecords
+      .map((r) => {
+        const kw = r.matchedKeys.length > 0 ? `（${r.matchedKeys.slice(0, 3).join('/')}）` : '';
+        return `${r.comment}${kw}`;
+      })
+      .join('、');
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: '',
+        metadata: { user_markdown: `> 📚 *本轮触发世界书：${names}*` },
+      },
+    });
+  }
+
   return {
-    injectSteps: [{ systemMessage: { systemMessage: tail.text } }],
+    injectSteps,
     terminationBehavior: '',
   };
 }

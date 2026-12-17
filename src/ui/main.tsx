@@ -183,6 +183,8 @@ function AgyTavernApp() {
         readerWidthPx: next.config?.readerWidthPx,
         showCommentByDefault: next.config?.showCommentByDefault,
         showStatusBadge: next.config?.showStatusBadge,
+        outputMode: next.config?.outputMode || 'chat_inline',
+        showLoreTriggerNotice: Boolean(next.config?.showLoreTriggerNotice),
         draftLen: next.archiveDraft?.length || 0,
         archLen: next.archive?.length || 0,
         cards: next.cards?.length || 0,
@@ -1068,6 +1070,61 @@ function AgyTavernApp() {
                                 }
                               />
                               <span>显示状态标签（地点/时间/心情/穿搭）</span>
+                            </label>
+
+                            <div className="typo-divider" />
+
+                            <div className="typo-row">
+                              <span className="typo-label">输出通道</span>
+                              <div className="mode-pill">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className={
+                                    (state.config.outputMode || 'chat_inline') === 'chat_inline'
+                                      ? 'active'
+                                      : ''
+                                  }
+                                  title="主对话框逐字流式输出正文 + 底部轻量交互条（推荐）"
+                                  onClick={() =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      outputMode: 'chat_inline',
+                                    })
+                                  }
+                                >
+                                  主对话框流式
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  className={state.config.outputMode === 'side_panel' ? 'active' : ''}
+                                  title="经典模式：正文提交至右侧 AgyTavern 精装阅读器"
+                                  onClick={() =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      outputMode: 'side_panel',
+                                    })
+                                  }
+                                >
+                                  侧边栏阅读
+                                </button>
+                              </div>
+                            </div>
+
+                            <label className="check-label typo-check">
+                              <input
+                                type="checkbox"
+                                disabled={busy}
+                                checked={Boolean(state.config.showLoreTriggerNotice)}
+                                onChange={(e) =>
+                                  callTool('rp_app_update_campaign', {
+                                    action: 'update_ui_config',
+                                    showLoreTriggerNotice: e.target.checked,
+                                  })
+                                }
+                              />
+                              <span>在对话流内回显本轮触发的世界书</span>
                             </label>
                           </div>
                         )}

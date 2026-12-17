@@ -13,6 +13,13 @@
         "command": "node ./dist/hooks/pre-invocation.js",
         "timeout": 15
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/stop.js",
+        "timeout": 15
+      }
     ]
   }
 }

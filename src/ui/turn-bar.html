@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgyTavern Turn Bar</title>
+    <style>
+      :root {
+        --bg-card: var(--color-background-secondary, #211e1b);
+        --bg-soft: var(--color-background-tertiary, #2b2622);
+        --text-main: var(--color-text-primary, #ede6db);
+        --text-muted: var(--color-text-secondary, #a89f93);
+        --border-main: var(--color-border-primary, rgba(217, 168, 108, 0.24));
+        --accent: #d9a86c;
+        --accent-contrast: #1c1610;
+        --accent-soft: rgba(217, 168, 108, 0.14);
+        --warn: var(--color-text-warning, #ffb74d);
+        --danger: var(--color-text-danger, #e57373);
+        --ok: var(--color-text-success, #81c784);
+        --font-ui: var(--font-sans, system-ui, -apple-system, 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', sans-serif);
+      }
+      [data-theme="light"] {
+        --accent: #9a6523;
+        --accent-contrast: #fffdf9;
+        --accent-soft: rgba(154, 101, 35, 0.12);
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        color: var(--text-main);
+        font-family: var(--font-ui);
+        font-size: 13px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+      }
+      .tb-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--bg-card);
+        border: 1px solid var(--border-main);
+      }
+      .tb-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px 8px;
+      }
+      .tb-meta, .tb-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+      }
+      .tb-tag {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--bg-soft);
+        color: var(--text-muted);
+        font-size: 11.5px;
+        white-space: nowrap;
+      }
+      .tb-tag.gold {
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .tb-tag.warn { color: var(--warn); }
+      .tb-tag.danger { color: var(--danger); font-weight: 600; }
+      .tb-btn {
+        border: 1px solid var(--border-main);
+        background: var(--bg-soft);
+        color: var(--text-main);
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-size: 11.5px;
+        font-family: inherit;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: border-color 0.15s, color 0.15s, background 0.15s;
+      }
+      .tb-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .tb-btn.on {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .tb-btn.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-contrast);
+        font-weight: 600;
+      }
+      .tb-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .tb-note-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 9px;
+        border-radius: 8px;
+        background: var(--accent-soft);
+        border: 1px solid var(--border-main);
+        font-size: 12px;
+        color: var(--accent);
+      }
+      .tb-note-text { flex: 1; min-width: 140px; word-break: break-word; }
+      .tb-note-input {
+        flex: 1;
+        min-width: 160px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border-main);
+        background: var(--bg-card);
+        color: var(--text-main);
+        font-family: inherit;
+        font-size: 12px;
+      }
+      .tb-panels { display: flex; flex-direction: column; gap: 6px; }
+      .tb-panel {
+        border: 1px solid var(--border-main);
+        border-radius: 8px;
+        background: var(--bg-soft);
+        overflow: hidden;
+        font-size: 12.5px;
+      }
+      .tb-panel-head {
+        padding: 6px 10px;
+        font-weight: 600;
+        color: var(--accent);
+        cursor: pointer;
+        user-select: none;
+      }
+      .tb-panel-body {
+        padding: 8px 10px;
+        border-top: 1px solid var(--border-main);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .tb-comment {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--accent-soft);
+        border: 1px solid var(--border-main);
+        font-size: 12.5px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .tb-comment-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--accent);
+        margin-bottom: 3px;
+      }
+      .tb-options {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .tb-opt {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        text-align: left;
+        padding: 7px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--border-main);
+        background: var(--bg-soft);
+        color: var(--text-main);
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.45;
+        cursor: pointer;
+        transition: border-color 0.15s, background 0.15s;
+      }
+      .tb-opt:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .tb-opt:disabled { opacity: 0.55; cursor: not-allowed; }
+      .tb-opt-arrow {
+        color: var(--accent);
+        font-size: 12px;
+        flex-shrink: 0;
+      }
+      .tb-toast {
+        font-size: 11.5px;
+        color: var(--ok);
+        padding: 2px 4px;
+      }
+      .tb-toast.err { color: var(--danger); }
+      .tb-loading {
+        font-size: 12px;
+        color: var(--text-muted);
+        padding: 4px 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"><div class="tb-loading">✦ 正在同步楼层控件…</div></div>
+    <script type="module" src="./turn-bar.ts"></script>
+  </body>
+</html>

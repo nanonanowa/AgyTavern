@@ -12,6 +12,7 @@ import {
 } from '../src/shared/prompt-engine.js';
 import {
   discoverCampaignTimelines,
+  extractLatestTurnFromTranscript,
   parseCommittedRefFromText,
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
@@ -24,6 +25,7 @@ import {
 } from '../src/shared/processor.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
+import { runStop } from '../src/hooks/stop.js';
 
 describe('AgyTavern Core & Hooks', () => {
   it('cleans ST comments, catgodml macros, and legacy adversarial markers', () => {
@@ -649,6 +651,176 @@ describe('AgyTavern Core & Hooks', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
       fs.rmSync(brainRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports chat-first streaming mode, /ooc slash commands, toggleable lore notice, and Stop hook prose backfill', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-chatfirst-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const preset = store.savePreset({
+        id: 'stream_preset',
+        name: '流式测试预设',
+        importedAt: new Date().toISOString(),
+        personaRolePrompt: '叙事导演',
+        modules: [],
+        outputContractTheater: '输出正文',
+        outputContractChat: 'OOC 自由交流',
+        postRegex: [
+          { name: 'clean_tag', pattern: '<think>[\\s\\S]*?</think>', flags: 'gi', replacement: '', target: 'game' },
+        ],
+        postExtractTags: [
+          { tag: 'summary', title: '场记卡', collapsible: true, defaultCollapsed: true, stripFromGame: true },
+        ],
+      });
+      const card = store.saveCard({
+        id: 'stream_card',
+        name: '林晚',
+        description: '旧书馆馆员',
+        personality: '',
+        scenario: '',
+        firstMessage: '你好，{{user}}，雨停了。',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: [
+          {
+            uid: 'l1',
+            comment: '银怀表设定',
+            content: '怀表会在午夜停摆。',
+            keys: ['怀表'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 10,
+            position: 'in_chat',
+            depth: 1,
+            useRegex: false,
+          },
+        ],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.createCampaign({
+        name: '雨夜流式局',
+        cardId: card.id,
+        presetId: preset.id,
+        userName: '陈墨',
+      });
+
+      // 1. Default outputMode === 'chat_inline' emits user_markdown opening card on SessionStart
+      expect(store.getConfig().outputMode).toBe('chat_inline');
+      expect(store.getConfig().showLoreTriggerNotice).toBe(false);
+      const startChat = await runSessionStart({ conversationId: 'conv-stream' }, tmpRoot);
+      const userCardStep = startChat.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
+      expect(userCardStep).toBeDefined();
+      expect(String(userCardStep!.systemMessage.metadata!.user_markdown)).toContain('你好，陈墨，雨停了。');
+
+      // Switching to side_panel suppresses the chat opening card
+      store.saveConfig({ outputMode: 'side_panel' });
+      const startSide = await runSessionStart({ conversationId: 'conv-side' }, tmpRoot);
+      expect(startSide.injectSteps?.some((s) => s.systemMessage.metadata?.user_markdown)).toBe(false);
+      store.saveConfig({ outputMode: 'chat_inline' });
+
+      // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and skips dynamic lore scan
+      const preOocSingle = await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc 先聊一下怀表这个伏笔怎么埋' },
+        tmpRoot,
+      );
+      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('单轮 OOC 讨论');
+      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).not.toContain('怀表会在午夜停摆');
+      expect(store.getCampaign(camp.id)?.mode).toBe('theater');
+
+      // 3. Next normal turn automatically returns to Theater, triggers dynamic lore, and hides user notice by default
+      const preTheater = await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '我拿出银怀表。' },
+        tmpRoot,
+      );
+      expect(preTheater.injectSteps?.length).toBe(1);
+      expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('正文流式模式');
+      expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('怀表会在午夜停摆');
+
+      // Enabling showLoreTriggerNotice adds the user_markdown notice when lore triggers
+      store.saveConfig({ showLoreTriggerNotice: true });
+      const preWithNotice = await runPreInvocation(
+        { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: '我看着怀表。' },
+        tmpRoot,
+      );
+      expect(preWithNotice.injectSteps?.length).toBe(2);
+      expect(String(preWithNotice.injectSteps?.[1].systemMessage.metadata?.user_markdown)).toContain('银怀表设定');
+
+      // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode
+      await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc on' },
+        tmpRoot,
+      );
+      expect(store.getCampaign(camp.id)?.mode).toBe('chat');
+      await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc off' },
+        tmpRoot,
+      );
+      expect(store.getCampaign(camp.id)?.mode).toBe('theater');
+
+      // 5. Stop hook captures full untruncated prose from transcript_full.jsonl and backfills empty `game`
+      const committed = store.appendTurn(
+        camp.id,
+        {
+          mode: 'theater',
+          userMessage: '',
+          game: '',
+          options: ['推门进去', '在窗外观察'],
+          comment: '节奏稳住了',
+          conversationId: 'conv-stream',
+        },
+        1,
+      );
+      const logsDir = path.join(tmpRoot, 'conv-logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const compactFp = path.join(logsDir, 'transcript.jsonl');
+      const fullFp = path.join(logsDir, 'transcript_full.jsonl');
+      fs.writeFileSync(compactFp, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'short' }) + '\n', 'utf8');
+      fs.writeFileSync(
+        fullFp,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n我推开旧书馆的木门\n</USER_REQUEST>' }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            content: '<think>内部草稿</think>门铃轻响了一声，暖黄色的台灯光落在新擦过的红木柜台上。<summary>初入旧书馆</summary>',
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'GENERIC',
+            content: `✦ 第 #1 楼已归档（第 1 段） [id:${committed.id}]`,
+          }),
+          JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: '✦' }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      const cap = extractLatestTurnFromTranscript(compactFp);
+      expect(cap?.userMessage).toBe('我推开旧书馆的木门');
+      expect(cap?.latestCommittedTurnId).toBe(committed.id);
+      expect(cap?.streamedProse).toContain('门铃轻响了一声');
+
+      await runStop(
+        {
+          conversationId: 'conv-stream',
+          transcriptPath: compactFp,
+          terminationReason: 'NO_TOOL_CALL',
+        },
+        tmpRoot,
+      );
+      const backfilled = store.readArcTurns(camp.id, 1).find((t) => t.id === committed.id)!;
+      expect(backfilled.userMessage).toBe('我推开旧书馆的木门');
+      expect(backfilled.game).toBe('门铃轻响了一声，暖黄色的台灯光落在新擦过的红木柜台上。');
+      expect(backfilled.panels?.[0]?.title).toBe('场记卡');
+      expect(backfilled.panels?.[0]?.content).toBe('初入旧书馆');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

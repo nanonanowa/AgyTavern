@@ -24,6 +24,8 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   readerWidthPx: 760,
   showCommentByDefault: true,
   showStatusBadge: true,
+  outputMode: 'chat_inline',
+  showLoreTriggerNotice: false,
 };
 
 export function resolveWorkspaceRoot(): string {
@@ -625,6 +627,25 @@ export class TavernStore {
       if (idx !== -1) {
         turns[idx] = { ...turns[idx], ...patch };
         if (patch.starred === false) delete turns[idx].starNote;
+        this.writeArcTurnsAtomic(campaignId, arc, turns);
+        return turns[idx];
+      }
+    }
+    return null;
+  }
+
+  /** Backfill/update turn content fields (e.g. streamed prose captured by Stop hook in chat_inline mode) */
+  updateTurnContent(
+    campaignId: string,
+    turnId: string,
+    patch: Partial<Pick<StoryTurn, 'userMessage' | 'game' | 'comment' | 'tags' | 'panels' | 'varsSnapshot'>>,
+  ): StoryTurn | null {
+    if (!turnId) return null;
+    for (const arc of this.listArcNumbers(campaignId)) {
+      const turns = this.readArcTurns(campaignId, arc);
+      const idx = turns.findIndex((t) => t.id === turnId);
+      if (idx !== -1) {
+        turns[idx] = { ...turns[idx], ...patch };
         this.writeArcTurnsAtomic(campaignId, arc, turns);
         return turns[idx];
       }

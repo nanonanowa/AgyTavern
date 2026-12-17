@@ -26,6 +26,7 @@ import {
 } from '../shared/prompt-engine.js';
 import {
   discoverCampaignTimelines,
+  extractLatestTurnFromTranscript,
   projectArcTurnsForTimeline,
   type CampaignTimelineSummary,
   type LiveTranscriptTelemetry,
@@ -71,10 +72,12 @@ import type {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
+const TURN_BAR_URI = 'ui://agy-tavern/turn-bar.html';
 
 const store = new TavernStore();
 
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
+let cachedTurnBarHtml: { fp: string; mtimeMs: number; html: string } | null = null;
 let cachedCatalog: { at: number; value: ReturnType<typeof scanStCatalog> } | null = null;
 let cachedDataWarnings: { at: number; value: DataIntegrityIssue[] } | null = null;
 const ST_CATALOG_TTL_MS = 15_000;
@@ -326,6 +329,37 @@ function readReaderHtmlCached(): string {
   return html;
 }
 
+function resolveTurnBarHtmlPath(): string {
+  const candidates = [
+    process.env.AGY_TAVERN_TURNBAR_HTML,
+    path.resolve(__dirname, '../ui/turn-bar.html'),
+    path.resolve(store.rootDir, 'dist/ui/turn-bar.html'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const fp of candidates) {
+    if (fs.existsSync(fp)) return fp;
+  }
+  return path.resolve(__dirname, '../ui/turn-bar.html');
+}
+
+function readTurnBarHtmlCached(): string {
+  const htmlPath = resolveTurnBarHtmlPath();
+  if (!fs.existsSync(htmlPath)) {
+    return '<!doctype html><html><body><div>AgyTavern TurnBar UI not built yet. Run npm run build.</div></body></html>';
+  }
+  const stat = fs.statSync(htmlPath);
+  if (
+    cachedTurnBarHtml &&
+    cachedTurnBarHtml.fp === htmlPath &&
+    cachedTurnBarHtml.mtimeMs === stat.mtimeMs
+  ) {
+    return cachedTurnBarHtml.html;
+  }
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  cachedTurnBarHtml = { fp: htmlPath, mtimeMs: stat.mtimeMs, html };
+  return html;
+}
+
 function buildStatePayload(
   opts: { forceCatalogRefresh?: boolean; extraPendingTurnId?: string } = {},
 ) {
@@ -473,24 +507,47 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
         },
       },
     },
+    {
+      uri: TURN_BAR_URI,
+      name: 'AgyTavern Inline Turn Control Bar',
+      description: 'Lightweight inline floor controls rendered directly beneath streamed story turns in chat.',
+      mimeType: 'text/html;profile=mcp-app',
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+        'com.google.antigravity/ui': {
+          scrollable: false,
+        },
+      },
+    },
   ],
 }));
 
 server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
-  if (req.params.uri !== APP_URI) {
-    throw new Error(`Unknown resource URI: ${req.params.uri}`);
+  if (req.params.uri === APP_URI) {
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: 'text/html;profile=mcp-app',
+          text: readReaderHtmlCached(),
+        },
+      ],
+    };
   }
-  const html = readReaderHtmlCached();
-
-  return {
-    contents: [
-      {
-        uri: APP_URI,
-        mimeType: 'text/html;profile=mcp-app',
-        text: html,
-      },
-    ],
-  };
+  if (req.params.uri === TURN_BAR_URI) {
+    return {
+      contents: [
+        {
+          uri: TURN_BAR_URI,
+          mimeType: 'text/html;profile=mcp-app',
+          text: readTurnBarHtmlCached(),
+        },
+      ],
+    };
+  }
+  throw new Error(`Unknown resource URI: ${req.params.uri}`);
 });
 
 // ---- Tools ----
@@ -525,17 +582,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_commit_turn',
       description:
-        'Commit a completed RP story turn to the active campaign and update the AgyTavern side panel reader. Only `game` is required; all other fields (`options`, `comment`, `tags`, `panels`, status fields) are optional and controlled by the active preset contract.',
+        'Commit a completed RP story turn and render inline floor controls (action options, status tags, comment, star bookmark, context meter). In chat-first streaming mode (default), omit `game` (prose is streamed directly in chat and auto-archived from transcript); in side-panel mode, pass full prose in `game`.',
       inputSchema: {
         type: 'object',
-        required: ['game'],
         properties: {
-          userMessage: { type: 'string', description: 'The user prompt/action for this turn.' },
-          game: { type: 'string', description: 'Main narrative prose (required).' },
+          userMessage: { type: 'string', description: 'Optional user prompt/action for this turn.' },
+          game: {
+            type: 'string',
+            description:
+              'Main narrative prose. Omit in chat-first streaming mode (already streamed in chat); required in side-panel mode.',
+          },
           options: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Optional player action options (omit or leave empty if the active preset does not use options).',
+            description: 'Optional player action options (rendered as direct-send buttons).',
           },
           comment: { type: 'string', description: 'Optional director/OOC remark (omit or leave empty if unused).' },
           commentLabel: { type: 'string', description: 'Optional custom heading for the comment box.' },
@@ -567,7 +627,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
         },
       },
-      _meta: { 'antigravity/alwaysLoad': true },
+      _meta: {
+        'antigravity/alwaysLoad': true,
+        ui: {
+          resourceUri: TURN_BAR_URI,
+        },
+      },
     },
     {
       name: 'rp_recall_floors',
@@ -758,6 +823,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           readerWidthPx: { type: 'number' },
           showCommentByDefault: { type: 'boolean' },
           showStatusBadge: { type: 'boolean' },
+          outputMode: { type: 'string', enum: ['chat_inline', 'side_panel'] },
+          showLoreTriggerNotice: { type: 'boolean' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -932,8 +999,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_commit_turn': {
         const camp = getActiveCampaignOrThrow();
-        const rawGame = String(args.game || '').trim();
-        if (!rawGame) throw new Error('`game` 正文不能为空');
+        const cfg = store.getConfig();
+        const outputMode = cfg.outputMode || 'chat_inline';
+        const rawGameArg = String(args.game || '').trim();
         const options = Array.isArray(args.options)
           ? args.options.map(String).map((s) => s.trim()).filter(Boolean)
           : [];
@@ -968,7 +1036,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               .filter((p) => p.title && p.content)
           : [];
 
-        const cfg = store.getConfig();
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset =
           (camp.presetId ? store.getPreset(camp.presetId) : null) ||
@@ -992,26 +1059,48 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           .reduce((m, t) => Math.max(m, t.floor), 0);
         const nextFloor = prevHead ? prevHead.floor + 1 : archivedMaxFloor + 1;
 
-        const processed = await runPostCommitProcessor({
-          store,
-          campaign: camp,
-          card,
-          preset,
-          draft: {
-            mode,
-            userMessage: String(args.userMessage || '').trim(),
-            game: rawGame,
-            options,
-            comment,
-            commentLabel:
-              (typeof args.commentLabel === 'string' && args.commentLabel.trim()) ||
-              preset?.commentLabel ||
-              undefined,
-            tags,
-            panels,
-            status,
-          },
-        });
+        // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
+        // if transcript hasn't flushed yet, Stop hook will backfill `game` right when the turn finishes.
+        const captured =
+          !rawGameArg || !String(args.userMessage || '').trim()
+            ? extractLatestTurnFromTranscript(
+                timelineInfo.activeTimeline?.transcriptPath,
+                timelineInfo.activeTimeline?.conversationId,
+              )
+            : null;
+        const rawGame = rawGameArg || captured?.streamedProse || '';
+        const rawUserMsg = String(args.userMessage || '').trim() || captured?.userMessage || '';
+
+        if (!rawGame && outputMode === 'side_panel') {
+          throw new Error('`game` 正文不能为空（当前处于侧边栏精装阅读模式）');
+        }
+
+        const baseDraft = {
+          mode,
+          userMessage: rawUserMsg,
+          game: rawGame,
+          options,
+          comment,
+          commentLabel:
+            (typeof args.commentLabel === 'string' && args.commentLabel.trim()) ||
+            preset?.commentLabel ||
+            undefined,
+          tags,
+          panels,
+          status,
+        };
+
+        // Run post-commit rules/processors immediately when prose is present;
+        // if prose is deferred to Stop hook backfill, let Stop hook run it once to avoid double side-effects.
+        const processed = rawGame
+          ? await runPostCommitProcessor({
+              store,
+              campaign: camp,
+              card,
+              preset,
+              draft: baseDraft,
+            })
+          : { draft: baseDraft, vars: store.getCampaignVars(camp.id) };
 
         const turn = store.appendTurn(
           camp.id,
@@ -1052,15 +1141,44 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ]
           .filter(Boolean)
           .join(' · ');
-        const state = buildStatePayload({ extraPendingTurnId: turn.id });
+
+        const liveTel = timelineInfo.activeTimeline;
+        const archive = store.getArchive(camp.id);
+        const handoffTail = store.getHandoffTail(camp.id);
+        const staticChars =
+          (card?.description.length || 0) +
+          (card?.personality.length || 0) +
+          (card?.scenario.length || 0) +
+          archive.length +
+          4000;
+        const estimatedArcTokens =
+          liveTel && liveTel.realContextTokens > 0
+            ? liveTel.realContextTokens
+            : estimateArcContextTokens(staticChars, [...liveTurns, turn], handoffTail);
+
+        const commitText =
+          outputMode === 'chat_inline'
+            ? `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}；请勿重复输出正文，直接结束本轮即可） [id:${turn.id}]`
+            : `✦ 第 #${turn.floor} 楼已落笔至侧边栏（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}） [id:${turn.id}]`;
+
         return {
-          content: [
-            {
-              type: 'text',
-              text: `✦ 第 #${turn.floor} 楼已落笔至侧边栏（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}） [id:${turn.id}]`,
+          content: [{ type: 'text', text: commitText }],
+          structuredContent: {
+            turnBar: {
+              turn,
+              campaignName: camp.name,
+              arcNumber: camp.arcNumber,
+              outputMode,
+              estimatedArcTokens,
+              warnTokenK: camp.warnTokenK || 110,
+              cacheHitRatePct: liveTel?.cacheHitRatePct ?? null,
+              totalUserTurns: liveTel?.totalUserTurns ?? liveTurns.length + 1,
+              showCommentByDefault: cfg.showCommentByDefault,
+              showStatusBadge: cfg.showStatusBadge,
+              commentLabel: turn.commentLabel || preset?.commentLabel || '💬 导演备注',
             },
-          ],
-          structuredContent: { ...state, focusTab: 'reader', lastCommittedFloor: turn.floor },
+            lastCommittedFloor: turn.floor,
+          },
         };
       }
 
@@ -1312,6 +1430,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               : {}),
             ...(typeof args.showStatusBadge === 'boolean'
               ? { showStatusBadge: args.showStatusBadge }
+              : {}),
+            ...(args.outputMode === 'chat_inline' || args.outputMode === 'side_panel'
+              ? { outputMode: args.outputMode }
+              : {}),
+            ...(typeof args.showLoreTriggerNotice === 'boolean'
+              ? { showLoreTriggerNotice: args.showLoreTriggerNotice }
               : {}),
           });
         } else if (action === 'switch' && typeof args.campaignId === 'string') {

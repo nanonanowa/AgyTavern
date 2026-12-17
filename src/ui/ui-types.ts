@@ -172,6 +172,8 @@ export interface StudioState {
     readerWidthPx?: number;
     showCommentByDefault?: boolean;
     showStatusBadge?: boolean;
+    outputMode?: 'chat_inline' | 'side_panel';
+    showLoreTriggerNotice?: boolean;
   };
   campaigns: Array<{
     id: string;

@@ -60,7 +60,7 @@ export function resolveTranscriptPath(
 }
 
 const TURN_ID_RE = /\[id:(turn_[a-zA-Z0-9_-]+)\]/;
-const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已落笔至侧边栏/;
+const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档)/;
 
 export function parseCommittedRefFromText(
   text: string,
@@ -278,4 +278,97 @@ export function projectArcTurnsForTimeline(
   }
 
   return projected;
+}
+
+export interface LatestTurnTranscriptCapture {
+  userMessage: string;
+  streamedProse: string;
+  latestCommittedTurnId?: string;
+}
+
+function stripUserRequestTag(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  const match = trimmed.match(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i);
+  return match ? match[1].trim() : trimmed;
+}
+
+function isBareTurnStub(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (t === '✦') return true;
+  if (t.length < 140 && /^✦\s*第\s*#\d+\s*楼已(?:落笔|归档)/.test(t)) return true;
+  return false;
+}
+
+/**
+ * Extract the latest turn's user input, full untruncated streamed assistant prose,
+ * and committed turn ID from Antigravity's transcript_full.jsonl (fallback transcript.jsonl).
+ * Enables chat-first streaming mode without requiring the model to repeat prose in tool args.
+ */
+export function extractLatestTurnFromTranscript(
+  transcriptPath?: string,
+  conversationId?: string,
+): LatestTurnTranscriptCapture | null {
+  const baseFp = resolveTranscriptPath(transcriptPath, conversationId);
+  if (!baseFp) return null;
+
+  const fullCandidate = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
+  const fp = fs.existsSync(fullCandidate) ? fullCandidate : baseFp;
+
+  try {
+    const raw = fs.readFileSync(fp, 'utf8');
+    const lines = raw.split('\n');
+    const records: Array<Record<string, unknown>> = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        records.push(JSON.parse(trimmed) as Record<string, unknown>);
+      } catch {
+        // skip partially flushed line
+      }
+    }
+    if (records.length === 0) return null;
+
+    let lastUserIdx = -1;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (records[i].type === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx === -1) return null;
+
+    const userMessage =
+      typeof records[lastUserIdx].content === 'string'
+        ? stripUserRequestTag(records[lastUserIdx].content as string)
+        : '';
+
+    const proseParts: string[] = [];
+    let latestCommittedTurnId: string | undefined;
+
+    for (let i = lastUserIdx + 1; i < records.length; i++) {
+      const rec = records[i];
+      const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
+      if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+        const text = rec.content.trim();
+        if (text && !isBareTurnStub(text)) {
+          proseParts.push(text);
+        }
+      } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
+        const ref = parseCommittedRefFromText(rec.content, stepIdx);
+        if (ref?.turnId) {
+          latestCommittedTurnId = ref.turnId;
+        }
+      }
+    }
+
+    return {
+      userMessage,
+      streamedProse: proseParts.join('\n\n').trim(),
+      ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
+    };
+  } catch {
+    return null;
+  }
 }

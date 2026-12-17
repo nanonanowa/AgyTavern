@@ -1856,6 +1856,42 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     <span className="tag">世界书 {camp.activeWorldbookIds.length} 本</span>
                     <span className="tag">玩家：{camp.userName || 'User'}</span>
                   </div>
+                  <div className="row" style={{ gap: 8, marginTop: 8, alignItems: 'center' }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>输出通道：</span>
+                    <div className="mode-pill">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className={
+                          (state.config.outputMode || 'chat_inline') === 'chat_inline' ? 'active' : ''
+                        }
+                        onClick={() =>
+                          callTool('rp_app_update_campaign', {
+                            action: 'update_ui_config',
+                            outputMode: 'chat_inline',
+                          })
+                        }
+                      >
+                        主对话框流式（推荐）
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className={state.config.outputMode === 'side_panel' ? 'active' : ''}
+                        onClick={() =>
+                          callTool('rp_app_update_campaign', {
+                            action: 'update_ui_config',
+                            outputMode: 'side_panel',
+                          })
+                        }
+                      >
+                        侧边栏阅读
+                      </button>
+                    </div>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      临时场外讨论请直接发 <code>/ooc 你的话</code>
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -2381,19 +2417,35 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 />
               </label>
             </div>
-            <button
-              className="btn sm primary"
-              disabled={busy || !camp}
-              onClick={() =>
-                callTool('rp_app_update_campaign', {
-                  action: 'update',
-                  loreScanDepth: loreScanDepthDraft,
-                  loreMaxRecursion: loreMaxRecDraft,
-                })
-              }
-            >
-              保存扫描设置
-            </button>
+            <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <button
+                className="btn sm primary"
+                disabled={busy || !camp}
+                onClick={() =>
+                  callTool('rp_app_update_campaign', {
+                    action: 'update',
+                    loreScanDepth: loreScanDepthDraft,
+                    loreMaxRecursion: loreMaxRecDraft,
+                  })
+                }
+              >
+                保存扫描设置
+              </button>
+              <label className="check-label" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={Boolean(state.config.showLoreTriggerNotice)}
+                  onChange={(e) =>
+                    callTool('rp_app_update_campaign', {
+                      action: 'update_ui_config',
+                      showLoreTriggerNotice: e.target.checked,
+                    })
+                  }
+                />
+                <span>在主对话框回显每轮触发的世界书词条（默认关闭）</span>
+              </label>
+            </div>
           </div>
         </>
       )}

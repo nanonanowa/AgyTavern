@@ -234,6 +234,8 @@ export interface CampaignMeta {
   lastSyncedHeadTurnId?: string;
 }
 
+export type OutputMode = 'chat_inline' | 'side_panel';
+
 export interface GlobalConfig {
   activeCampaignId: string;
   activePresetId: string;
@@ -242,6 +244,10 @@ export interface GlobalConfig {
   readerWidthPx: number;
   showCommentByDefault: boolean;
   showStatusBadge: boolean;
+  /** Primary display surface: 'chat_inline' streams prose in main chat + inline turn bar; 'side_panel' uses side reader */
+  outputMode: OutputMode;
+  /** Whether to show an inline user-only notice in chat when dynamic worldbook entries trigger (default: false) */
+  showLoreTriggerNotice: boolean;
 }
 
 export interface HookRuntimeState {

@@ -1,0 +1,380 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+
+interface StoryPanel {
+  key?: string;
+  title: string;
+  content: string;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+}
+
+interface TurnBarTurn {
+  id: string;
+  floor: number;
+  arc: number;
+  mode: 'theater' | 'chat';
+  options: string[];
+  comment: string;
+  commentLabel?: string;
+  status?: {
+    location?: string;
+    timeOfDay?: string;
+    mood?: string;
+    outfit?: string;
+    summary?: string;
+  };
+  tags?: Record<string, string>;
+  panels?: StoryPanel[];
+  starred?: boolean;
+  starNote?: string;
+}
+
+interface TurnBarPayload {
+  turn: TurnBarTurn;
+  campaignName: string;
+  arcNumber: number;
+  outputMode: 'chat_inline' | 'side_panel';
+  estimatedArcTokens: number;
+  warnTokenK: number;
+  cacheHitRatePct: number | null;
+  totalUserTurns: number;
+  showCommentByDefault: boolean;
+  showStatusBadge: boolean;
+  commentLabel: string;
+}
+
+const root = document.getElementById('root')!;
+const app = new App({ name: 'AgyTavern-TurnBar', version: '0.2.0' }, {});
+
+let payload: TurnBarPayload | null = null;
+let canSendMessage = false;
+let busy = false;
+let sendingOptIdx: number | null = null;
+let editingNote = false;
+let noteDraft = '';
+let toastText = '';
+let toastErr = false;
+let toastTimer: number | undefined;
+
+function setToast(msg: string, isErr = false) {
+  toastText = msg;
+  toastErr = isErr;
+  if (toastTimer !== undefined) window.clearTimeout(toastTimer);
+  if (!isErr && msg) {
+    toastTimer = window.setTimeout(() => {
+      toastText = '';
+      render();
+    }, 3000);
+  }
+  render();
+}
+
+async function copyFallback(text: string, okMsg: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    setToast(okMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      setToast(okMsg);
+    } catch {
+      setToast('复制失败，请手动选中复制', true);
+    } finally {
+      document.body.removeChild(ta);
+    }
+  }
+}
+
+async function sendText(text: string, optIdx?: number) {
+  if (!canSendMessage) {
+    await copyFallback(text, '当前视图不支持直发，已复制到剪贴板');
+    return;
+  }
+  if (sendingOptIdx !== null) return;
+  sendingOptIdx = optIdx ?? -1;
+  render();
+  try {
+    await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text }],
+    });
+    setToast('已发送');
+  } catch (err) {
+    setToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, true);
+  } finally {
+    window.setTimeout(() => {
+      sendingOptIdx = null;
+      render();
+    }, 700);
+  }
+}
+
+async function toggleMeta(patch: { starred?: boolean; starNote?: string }) {
+  if (!payload || busy) return;
+  busy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'rp_app_toggle_floor_meta',
+      arguments: {
+        floor: payload.turn.floor,
+        turnId: payload.turn.id,
+        ...patch,
+      },
+    });
+    if ((res as { isError?: boolean })?.isError) {
+      setToast('更新标星状态失败', true);
+    } else {
+      if (typeof patch.starred === 'boolean') {
+        payload.turn.starred = patch.starred;
+        if (!patch.starred) {
+          payload.turn.starNote = undefined;
+          editingNote = false;
+        }
+      }
+      if (typeof patch.starNote === 'string') {
+        payload.turn.starNote = patch.starNote;
+        editingNote = false;
+        setToast('已保存标星批注');
+      }
+    }
+  } catch (err) {
+    setToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, true);
+  } finally {
+    busy = false;
+    render();
+  }
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function render() {
+  root.replaceChildren();
+  if (!payload) {
+    root.appendChild(el('div', 'tb-loading', '✦ 等待楼层数据…'));
+    return;
+  }
+
+  const { turn } = payload;
+  const wrap = el('div', 'tb-wrap');
+
+  // 1. Header row: floor + status tags on left; ctx meter + compact + star on right
+  const head = el('div', 'tb-head');
+  const meta = el('div', 'tb-meta');
+  meta.appendChild(el('span', 'tb-tag gold', `#${turn.floor}`));
+  meta.appendChild(el('span', 'tb-tag', `第 ${turn.arc} 段`));
+  if (turn.mode === 'chat') {
+    meta.appendChild(el('span', 'tb-tag', 'OOC'));
+  }
+  if (payload.outputMode === 'side_panel') {
+    meta.appendChild(el('span', 'tb-tag', '已落笔至右侧 AgyTavern'));
+  }
+  if (payload.showStatusBadge !== false) {
+    if (turn.status?.timeOfDay) meta.appendChild(el('span', 'tb-tag', `🕒 ${turn.status.timeOfDay}`));
+    if (turn.status?.location) meta.appendChild(el('span', 'tb-tag', `📍 ${turn.status.location}`));
+    if (turn.status?.mood) meta.appendChild(el('span', 'tb-tag', `💭 ${turn.status.mood}`));
+    if (turn.status?.outfit) meta.appendChild(el('span', 'tb-tag', `👔 ${turn.status.outfit}`));
+    if (turn.tags) {
+      for (const [k, v] of Object.entries(turn.tags)) {
+        meta.appendChild(el('span', 'tb-tag', `${k}：${v}`));
+      }
+    }
+  }
+  head.appendChild(meta);
+
+  const actions = el('div', 'tb-actions');
+  const est = payload.estimatedArcTokens || 0;
+  const warnK = payload.warnTokenK || 110;
+  const estK = est >= 100000 ? String(Math.round(est / 1000)) : (est / 1000).toFixed(1);
+  const pct = Math.round((est / Math.max(1, warnK * 1000)) * 100);
+  const ctxCls = pct >= 100 ? 'tb-tag danger' : pct >= 75 ? 'tb-tag warn' : 'tb-tag';
+  const cachePart =
+    payload.cacheHitRatePct !== null ? ` · 缓存 ${payload.cacheHitRatePct}%` : '';
+  actions.appendChild(el('span', ctxCls, `${estK}k / ${warnK}k${cachePart}`));
+
+  if (canSendMessage) {
+    const compactBtn = el('button', pct >= 85 ? 'tb-btn primary' : 'tb-btn', '压缩');
+    compactBtn.type = 'button';
+    compactBtn.disabled = busy || sendingOptIdx !== null;
+    compactBtn.title = '立即执行 /rp-compact 压缩当前上下文';
+    compactBtn.addEventListener('click', () => {
+      void sendText('/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。');
+    });
+    actions.appendChild(compactBtn);
+  }
+
+  const starBtn = el(
+    'button',
+    turn.starred ? 'tb-btn on' : 'tb-btn',
+    turn.starred ? '★ 已标星' : '☆ 标星',
+  );
+  starBtn.type = 'button';
+  starBtn.disabled = busy;
+  starBtn.title = '标记此楼供压缩锚点与改卡助手重点审阅';
+  starBtn.addEventListener('click', () => {
+    void toggleMeta({ starred: !turn.starred });
+  });
+  actions.appendChild(starBtn);
+  head.appendChild(actions);
+  wrap.appendChild(head);
+
+  // 2. Inline starNote row when starred
+  if (turn.starred) {
+    const noteRow = el('div', 'tb-note-row');
+    if (editingNote) {
+      const inp = el('input', 'tb-note-input');
+      inp.type = 'text';
+      inp.value = noteDraft;
+      inp.placeholder = '输入标星批注（例如：这里人设很棒 / OOC 需修正）…';
+      inp.addEventListener('input', () => {
+        noteDraft = inp.value;
+      });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          void toggleMeta({ starred: true, starNote: noteDraft.trim() });
+        } else if (e.key === 'Escape') {
+          editingNote = false;
+          render();
+        }
+      });
+      const saveBtn = el('button', 'tb-btn primary', '保存');
+      saveBtn.type = 'button';
+      saveBtn.disabled = busy;
+      saveBtn.addEventListener('click', () => {
+        void toggleMeta({ starred: true, starNote: noteDraft.trim() });
+      });
+      const cancelBtn = el('button', 'tb-btn', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => {
+        editingNote = false;
+        render();
+      });
+      noteRow.append(inp, saveBtn, cancelBtn);
+      window.setTimeout(() => inp.focus(), 0);
+    } else {
+      noteRow.appendChild(
+        el(
+          'span',
+          'tb-note-text',
+          turn.starNote ? `★ 批注：${turn.starNote}` : '★ 已标星（可加批注，/rp-compact 会保留此锚点）',
+        ),
+      );
+      const editBtn = el('button', 'tb-btn', turn.starNote ? '编辑批注' : '+ 批注');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => {
+        noteDraft = turn.starNote || '';
+        editingNote = true;
+        render();
+      });
+      noteRow.appendChild(editBtn);
+    }
+    wrap.appendChild(noteRow);
+  }
+
+  // 3. Optional panels
+  if (turn.panels && turn.panels.length > 0) {
+    const panelsBox = el('div', 'tb-panels');
+    for (const p of turn.panels) {
+      if (p.collapsible === false) {
+        const box = el('div', 'tb-panel');
+        const h = el('div', 'tb-panel-head', p.title);
+        h.style.cursor = 'default';
+        box.append(h, el('div', 'tb-panel-body', p.content));
+        panelsBox.appendChild(box);
+      } else {
+        const det = el('details', 'tb-panel');
+        if (!p.defaultCollapsed) det.open = true;
+        det.append(el('summary', 'tb-panel-head', p.title), el('div', 'tb-panel-body', p.content));
+        panelsBox.appendChild(det);
+      }
+    }
+    wrap.appendChild(panelsBox);
+  }
+
+  // 4. Optional director comment
+  if (turn.comment) {
+    const label = turn.commentLabel || payload.commentLabel || '💬 导演备注';
+    if (payload.showCommentByDefault === false) {
+      const det = el('details', 'tb-panel');
+      det.append(el('summary', 'tb-panel-head', label), el('div', 'tb-panel-body', turn.comment));
+      wrap.appendChild(det);
+    } else {
+      const box = el('div', 'tb-comment');
+      box.append(el('div', 'tb-comment-label', label), el('div', '', turn.comment));
+      wrap.appendChild(box);
+    }
+  }
+
+  // 5. Direct-send Action Option buttons
+  if (turn.options && turn.options.length > 0) {
+    const list = el('div', 'tb-options');
+    turn.options.forEach((opt, idx) => {
+      const btn = el('button', 'tb-opt');
+      btn.type = 'button';
+      btn.disabled = sendingOptIdx !== null;
+      btn.title = canSendMessage ? '点击直接发送此选项' : '点击复制此选项';
+      btn.append(
+        el('span', '', opt),
+        el('span', 'tb-opt-arrow', sendingOptIdx === idx ? '发送中…' : canSendMessage ? '→' : '复制'),
+      );
+      btn.addEventListener('click', () => {
+        void sendText(opt, idx);
+      });
+      list.appendChild(btn);
+    });
+    wrap.appendChild(list);
+  }
+
+  if (toastText) {
+    wrap.appendChild(el('div', toastErr ? 'tb-toast err' : 'tb-toast', toastText));
+  }
+
+  root.appendChild(wrap);
+}
+
+// Register handlers BEFORE connect()
+app.ontoolresult = (result) => {
+  const sc = (result as { structuredContent?: { turnBar?: TurnBarPayload } })?.structuredContent;
+  if (sc?.turnBar) {
+    payload = sc.turnBar;
+    render();
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+app
+  .connect()
+  .then(() => {
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+    canSendMessage = Boolean(caps?.message);
+    render();
+  })
+  .catch((err) => {
+    setToast(`初始化失败：${err instanceof Error ? err.message : String(err)}`, true);
+  });

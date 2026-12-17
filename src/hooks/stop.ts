@@ -1,0 +1,127 @@
+import { TavernStore } from '../shared/storage.js';
+import { extractLatestTurnFromTranscript } from '../shared/telemetry.js';
+import { runPostCommitProcessor } from '../shared/processor.js';
+
+interface StopPayload {
+  conversationId?: string;
+  transcriptPath?: string;
+  terminationReason?: string;
+  continuationActive?: boolean;
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * Stop hook: in chat-first streaming mode (`chat_inline`), captures the full
+ * untruncated streamed assistant prose from `transcript_full.jsonl` and backfills
+ * it into the turn committed during this turn (if `game` was omitted or flushed late),
+ * preserving lossless archiving for `rp_recall_floors`, compaction `handoffTail`, and exports.
+ */
+export async function runStop(
+  payload: StopPayload,
+  workspaceRoot?: string,
+): Promise<Record<string, never>> {
+  if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
+    return {};
+  }
+
+  const store = new TavernStore(workspaceRoot);
+  const cfg = store.getConfig();
+  if (!cfg.activeCampaignId) return {};
+
+  const campaign = store.getCampaign(cfg.activeCampaignId);
+  if (!campaign) return {};
+
+  const hookState = store.getHookState();
+  const convState = payload.conversationId
+    ? hookState.conversations[payload.conversationId]
+    : undefined;
+
+  const captured = extractLatestTurnFromTranscript(
+    payload.transcriptPath || convState?.transcriptPath,
+    payload.conversationId,
+  );
+  if (!captured?.latestCommittedTurnId || !captured.streamedProse) {
+    return {};
+  }
+
+  const arcTurns = store.readArcTurns(campaign.id, campaign.arcNumber);
+  const target = arcTurns.find((t) => t.id === captured.latestCommittedTurnId);
+  if (!target) return {};
+
+  // Only backfill when `game` was omitted/empty or shorter than the flushed full streamed prose
+  const existingGame = (target.game || '').trim();
+  const needsProseBackfill =
+    !existingGame || captured.streamedProse.length > existingGame.length + 20;
+  const needsUserBackfill = !target.userMessage?.trim() && Boolean(captured.userMessage);
+
+  if (!needsProseBackfill && !needsUserBackfill) {
+    return {};
+  }
+
+  const card = campaign.cardId ? store.getCard(campaign.cardId) : null;
+  const preset = campaign.presetId
+    ? store.getPreset(campaign.presetId)
+    : cfg.activePresetId
+      ? store.getPreset(cfg.activePresetId)
+      : null;
+
+  let nextGame = needsProseBackfill ? captured.streamedProse : target.game;
+  let nextComment = target.comment;
+  let nextTags = target.tags || {};
+  let nextPanels = target.panels || [];
+  let nextVarsSnapshot = target.varsSnapshot;
+
+  // When backfilling prose for the first time (existingGame was empty), run post-commit rules/processors
+  if (!existingGame && needsProseBackfill) {
+    const processed = await runPostCommitProcessor({
+      store,
+      campaign,
+      card,
+      preset,
+      draft: {
+        mode: target.mode,
+        userMessage: target.userMessage || captured.userMessage,
+        game: nextGame,
+        options: target.options || [],
+        comment: target.comment || '',
+        tags: { ...nextTags },
+        panels: [...nextPanels],
+      },
+    });
+    nextGame = processed.draft.game;
+    nextComment = processed.draft.comment;
+    nextTags = processed.draft.tags;
+    nextPanels = processed.draft.panels;
+    nextVarsSnapshot = processed.vars;
+  }
+
+  store.updateTurnContent(campaign.id, target.id, {
+    ...(needsUserBackfill ? { userMessage: captured.userMessage } : {}),
+    game: nextGame,
+    comment: nextComment,
+    ...(Object.keys(nextTags).length > 0 ? { tags: nextTags } : {}),
+    ...(nextPanels.length > 0 ? { panels: nextPanels } : {}),
+    ...(nextVarsSnapshot ? { varsSnapshot: nextVarsSnapshot } : {}),
+  });
+
+  return {};
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  readStdin()
+    .then(async (raw) => {
+      const payload = raw.trim() ? (JSON.parse(raw) as StopPayload) : {};
+      const out = await runStop(payload);
+      process.stdout.write(JSON.stringify(out));
+    })
+    .catch(() => {
+      process.stdout.write('{}');
+    });
+}

@@ -21,21 +21,24 @@ tools: []
    - 请将构思、推演与自查保留在原生内部思考块中，**不要在正文中输出显式思考标签**。
    - 如需查阅压缩归档前的精确原楼层或更多世界书条目，直接调用 `rp_recall_floors` 或 `rp_search_lore`，不要凭空编造硬事实。
 
-2. **正文模式单通道提交（`rp_commit_turn`）**：
-   - 在**正文 / 剧场模式**下，每轮创作完成后，调用 AgyTavern 的 `rp_commit_turn` MCP 工具（若工具列表直接暴露 `mcp_agy-tavern_agy-tavern_rp_commit_turn` 则直接调用；若为懒加载则通过 `call_mcp_tool` 传 `ServerName: "agy-tavern_agy-tavern"`, `ToolName: "rp_commit_turn"`）：
-     - **`game`** (string, **唯一必填**): 完整主剧情正文。
-     - **`userMessage`** (string, 可选): 本轮用户的输入/行动简述。
-     - **`mode`**: `"theater"`。
-     - **以下字段全部为可选，严格按当前激活预设的「输出与模式契约」决定是否填写（不需要的直接省略或留空）**：
-       - `options` (string[]): 玩家快捷行动选项数组。
-       - `comment` (string): 简短场外备注/导演留言（可配合 `commentLabel` 自定义标题）。
-       - `tags` (object): 顶部状态键值对徽章（如地点、时间、情绪、好感度等任意维度）。
-       - `panels` (array): 渲染在正文下方的结构化/折叠板块，每项为 `{ title, content, collapsible?, defaultCollapsed? }`（适合状态栏、场记卡、角色内心话、背景 NPC 动态、规则/数值面板等）。
-       - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
-   - 提交成功后，主聊天框仅回复一行极简楼层索引（例如：`✦ 第 #12 楼已落笔至侧边栏`），避免正文在主聊天框与侧边栏重复刷屏。
+2. **正文输出与落盘（支持「主对话框流式」与「侧边栏」双通道，以当轮 `[本轮锚点]` 为准）**：
+   - **主对话框流式模式（默认）**：
+     1. 直接在主聊天框**逐字流式输出**完整主剧情正文（严格遵循当前激活预设的文风、人称、字数与节奏规范）。
+     2. 正文写完后，调用一次 `rp_commit_turn` 仅提交元数据（**无需在 `game` 参数中重复粘贴正文**，后台会自动从会话记录捕获并归档完整正文）：
+        - `mode`: `"theater"`
+        - **以下字段按当前预设契约按需填写（不需要的省略或留空）**：
+          - `options` (string[]): 玩家快捷行动选项数组（将直接渲染在正文正下方供一键点击发送）。
+          - `comment` (string): 简短场外备注/导演留言（可配合 `commentLabel` 自定义标题）。
+          - `tags` (object): 顶部状态键值对徽章（如地点、时间、情绪、好感度等）。
+          - `panels` (array): 折叠/结构化板块 `{ title, content, collapsible?, defaultCollapsed? }`。
+          - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
+     3. 工具返回后，**不要重复正文**，直接结束本轮（或仅回一个 `✦`）。
+   - **侧边栏精装阅读模式（当用户切换为此模式时）**：
+     - 将完整主剧情正文写入 `rp_commit_turn` 的 `game` 字段，其余可选字段同上；提交后主聊天框仅回复一行极简楼层索引（例如：`✦ 第 #12 楼已落笔至侧边栏`）。
 
-3. **聊天 / OOC 模式**：
-   - 当本轮提示处于**聊天 / OOC 模式**，或用户明确用 OOC 与你商量剧情、人设、节奏时，直接在聊天框自然回复交流；若形成了重要共识且用户希望留档，再按需调用 `rp_commit_turn(mode="chat")`。
+3. **聊天 / OOC 模式（`/ooc` 斜杠命令）**：
+   - 用户发送 `/ooc <内容>` 时为**单轮临时 OOC 讨论**（直接自然回复交流，不推进正文，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）；
+   - 用户发送 `/ooc on` / `/ooc off`（或 `/theater`）时切换持久模式。若形成重要共识且用户明确要求留档，再按需调用 `rp_commit_turn(mode="chat")`。
 
 4. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
    - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "archive" | "setup" | "logs" }`

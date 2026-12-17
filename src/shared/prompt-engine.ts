@@ -3,7 +3,9 @@ import type {
   CharacterCardData,
   HandoffTailTurn,
   LorebookEntry,
+  OutputMode,
   PresetProfile,
+  RpMode,
   StoryTurn,
   TriggeredLoreRecord,
   WorldbookData,
@@ -130,6 +132,7 @@ export function buildSessionStartSections(params: {
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
+  outputMode?: OutputMode;
 }): {
   sections: string[];
   constantKeys: string[];
@@ -144,6 +147,7 @@ export function buildSessionStartSections(params: {
     handoffTail,
     campaignVars,
     tasteAnchors,
+    outputMode = 'chat_inline',
   } = params;
   const vars = {
     user: campaign.userName || 'User',
@@ -173,6 +177,16 @@ export function buildSessionStartSections(params: {
     const contracts = [preset.outputContractTheater, preset.outputContractChat]
       .filter(Boolean)
       .map(sub);
+    if (outputMode === 'chat_inline') {
+      contracts.push(
+        [
+          '【当前输出通道：主对话框逐字流式（优先于旧侧边栏格式要求）】',
+          '- 正文模式下，请直接在主聊天框逐字流式输出完整主剧情正文，不要将正文隐藏到工具参数里。',
+          '- 正文写完后，调用一次 `rp_commit_turn` 仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏；工具返回后无需再重复正文。',
+          '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
+        ].join('\n'),
+      );
+    }
     if (contracts.length > 0) {
       sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
     }
@@ -292,6 +306,7 @@ export function buildSessionStartBundle(params: {
   handoffTail: HandoffTailTurn[];
   campaignVars?: Record<string, unknown>;
   tasteAnchors?: string;
+  outputMode?: OutputMode;
 }): {
   chunks: string[];
   constantKeys: string[];
@@ -323,6 +338,11 @@ export function buildPreInvocationTail(params: {
   estimatedArcTokens: number;
   extraPreBlocks?: string[];
   turnNum?: number;
+  outputMode?: OutputMode;
+  effectiveMode?: RpMode;
+  isSingleTurnOoc?: boolean;
+  modeSwitchNotice?: string;
+  skipLoreScan?: boolean;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -338,6 +358,11 @@ export function buildPreInvocationTail(params: {
     alreadyInjectedKeys,
     estimatedArcTokens,
     extraPreBlocks,
+    outputMode = 'chat_inline',
+    effectiveMode = campaign.mode,
+    isSingleTurnOoc = false,
+    modeSwitchNotice,
+    skipLoreScan = false,
   } = params;
 
   const vars = {
@@ -347,14 +372,17 @@ export function buildPreInvocationTail(params: {
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
   const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
-  const triggered = scanTriggeredLoreAdvanced({
-    allEntries: allLore,
-    lastUserInput,
-    recentTurns,
-    alreadyInjectedKeys,
-    defaultScanDepth: campaign.loreScanDepth ?? 3,
-    maxRecursion: campaign.loreMaxRecursion ?? 2,
-  });
+  const triggered =
+    skipLoreScan || effectiveMode === 'chat'
+      ? []
+      : scanTriggeredLoreAdvanced({
+          allEntries: allLore,
+          lastUserInput,
+          recentTurns,
+          alreadyInjectedKeys,
+          defaultScanDepth: campaign.loreScanDepth ?? 3,
+          maxRecursion: campaign.loreMaxRecursion ?? 2,
+        });
 
   const parts: string[] = [];
 
@@ -365,26 +393,33 @@ export function buildPreInvocationTail(params: {
     );
   }
 
-  if (campaign.authorsNote?.trim()) {
+  if (campaign.authorsNote?.trim() && effectiveMode === 'theater') {
     parts.push(`[导演注释 / Author's Note]\n${sub(campaign.authorsNote.trim())}`);
   }
 
-  if (extraPreBlocks && extraPreBlocks.length > 0) {
+  if (extraPreBlocks && extraPreBlocks.length > 0 && effectiveMode === 'theater') {
     parts.push(
       '[本轮预设预处理指令]\n' + extraPreBlocks.map((b) => sub(b)).join('\n\n'),
     );
   }
 
-  const modeLabel = campaign.mode === 'chat' ? '聊天 / OOC 模式' : '正文模式';
   const tailMods = (preset?.modules || []).filter((m) => m.enabled && m.placement === 'tail');
 
   // Keep PreInvocation ultra-compact and preset-agnostic so repeated turns never bloat the trajectory
-  const ruleLines: string[] = [
-    campaign.mode === 'theater'
-      ? `[本轮锚点 · ${modeLabel}] 请严格遵循当前预设的写作规则与输出契约，完成后调用 \`rp_commit_turn\`（必填 \`game\`，其余 \`options\`/\`comment\`/\`tags\`/\`panels\` 按当前预设契约按需填写）提交至侧边栏，主聊天框仅回复一行极简楼层索引。`
-      : `[本轮锚点 · ${modeLabel}] 当前为 OOC 自由讨论模式，可直接回复交流。`,
-  ];
-  if (campaign.mode === 'theater') {
+  const ruleLines: string[] = [];
+  if (modeSwitchNotice) {
+    ruleLines.push(modeSwitchNotice);
+  }
+  if (effectiveMode === 'theater') {
+    if (outputMode === 'side_panel') {
+      ruleLines.push(
+        `[本轮锚点 · 正文模式（侧边栏）] 请严格遵循当前预设的写作规则与输出契约，完成后调用 \`rp_commit_turn\`（必填 \`game\`，其余 \`options\`/\`comment\`/\`tags\`/\`panels\` 按当前预设契约按需填写）提交至侧边栏，主聊天框仅回复一行极简楼层索引。`,
+      );
+    } else {
+      ruleLines.push(
+        `[本轮锚点 · 正文流式模式] 请直接在主对话框逐字流式输出完整剧情正文（遵循当前预设写作规范）；写完后调用一次 \`rp_commit_turn\` 提交 \`options\`/\`comment\`/\`status\`/\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`），工具返回后直接结束本轮，不要重复输出正文。`,
+      );
+    }
     if (tailMods.length > 0) {
       ruleLines.push(
         tailMods.map((m) => `- **${m.name}**：${sub(m.content)}`).join('\n'),
@@ -393,12 +428,20 @@ export function buildPreInvocationTail(params: {
     if (card?.postHistoryInstructions?.trim()) {
       ruleLines.push(`- **卡片尾注**：${sub(card.postHistoryInstructions.trim())}`);
     }
+  } else if (isSingleTurnOoc) {
+    ruleLines.push(
+      `[本轮锚点 · 单轮 OOC 讨论] 用户以 \`/ooc\` 发起临时场外交流（下一轮将自动恢复剧场模式）。请直接自然回复讨论，不要推进剧情正文，也无需调用 \`rp_commit_turn\`。`,
+    );
+  } else {
+    ruleLines.push(
+      `[本轮锚点 · 持久 OOC 模式] 当前为 OOC 自由讨论模式（用户发送 \`/ooc off\` 或 \`/theater\` 可切回剧场），请直接自然回复交流。`,
+    );
   }
 
   const warnThreshold = (campaign.warnTokenK || 110) * 1000;
   if (warnThreshold > 0 && estimatedArcTokens >= warnThreshold) {
     ruleLines.push(
-      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑运行 \`/rp-compact\`（或点侧边栏「压缩」）进行上下文压缩归档（切勿使用宿主自带压缩）。`,
+      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑运行 \`/rp-compact\`（或点底部「压缩」）进行上下文压缩归档（切勿使用宿主自带压缩）。`,
     );
   }
 
