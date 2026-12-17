@@ -808,11 +808,16 @@ describe('AgyTavern Core & Hooks', () => {
       fs.writeFileSync(
         fullFp,
         [
-          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n我推开旧书馆的木门\n</USER_REQUEST>' }),
+          JSON.stringify({
+            step_index: 0,
+            type: 'USER_INPUT',
+            content:
+              '<USER_REQUEST>\n我推开旧书馆的木门\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-17T20:30:56+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting Model Selection.\n</USER_SETTINGS_CHANGE>',
+          }),
           JSON.stringify({
             step_index: 1,
             type: 'PLANNER_RESPONSE',
-            content: '<think>内部草稿</think>门铃轻响了一声，暖黄色的台灯光落在新擦过的红木柜台上。<summary>初入旧书馆</summary>',
+            content: '<game>\n<think>内部草稿</think>门铃轻响了一声，暖黄色的台灯光落在新擦过的红木柜台上。<summary>初入旧书馆</summary>\n</game>',
           }),
           JSON.stringify({
             step_index: 2,

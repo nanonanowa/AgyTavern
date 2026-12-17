@@ -177,16 +177,15 @@ export function buildSessionStartSections(params: {
     const contracts = [preset.outputContractTheater, preset.outputContractChat]
       .filter(Boolean)
       .map(sub);
-    if (outputMode === 'chat_inline') {
-      contracts.push(
-        [
-          '【当前输出通道：主对话框逐字流式（优先于旧侧边栏格式要求）】',
-          '- 正文模式下，请直接在主聊天框逐字流式输出完整主剧情正文，不要将正文隐藏到工具参数里。',
-          '- 正文写完后，调用一次 `rp_commit_turn` 仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏；工具返回后无需再重复正文。',
-          '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
-        ].join('\n'),
-      );
-    }
+    contracts.push(
+      [
+        '【当前输出通道：主对话框逐字流式（优先于旧酒馆 XML/JSON 格式要求）】',
+        '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
+        '- 正文写完后，调用一次 `rp_commit_turn` 仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
+        '- `rp_commit_turn` 返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
+        '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
+      ].join('\n'),
+    );
     if (contracts.length > 0) {
       sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
     }
@@ -411,15 +410,9 @@ export function buildPreInvocationTail(params: {
     ruleLines.push(modeSwitchNotice);
   }
   if (effectiveMode === 'theater') {
-    if (outputMode === 'side_panel') {
-      ruleLines.push(
-        `[本轮锚点 · 正文模式（侧边栏）] 请严格遵循当前预设的写作规则与输出契约，完成后调用 \`rp_commit_turn\`（必填 \`game\`，其余 \`options\`/\`comment\`/\`tags\`/\`panels\` 按当前预设契约按需填写）提交至侧边栏，主聊天框仅回复一行极简楼层索引。`,
-      );
-    } else {
-      ruleLines.push(
-        `[本轮锚点 · 正文流式模式] 请直接在主对话框逐字流式输出完整剧情正文（遵循当前预设写作规范）；写完后调用一次 \`rp_commit_turn\` 提交 \`options\`/\`comment\`/\`status\`/\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`），工具返回后直接结束本轮，不要重复输出正文。`,
-      );
-    }
+    ruleLines.push(
+      `[本轮锚点 · 正文流式模式] 请直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\` 等旧 XML 外壳标签**）；写完后调用一次 \`rp_commit_turn\` 提交 \`options\`/\`comment\`/\`status\`/\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`），工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
+    );
     if (tailMods.length > 0) {
       ruleLines.push(
         tailMods.map((m) => `- **${m.name}**：${sub(m.content)}`).join('\n'),

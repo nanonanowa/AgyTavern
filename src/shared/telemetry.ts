@@ -499,10 +499,33 @@ export interface LatestTurnTranscriptCapture {
   latestCommittedTurnId?: string;
 }
 
-function stripUserRequestTag(raw: string): string {
+const HOST_META_BLOCK_RE =
+  /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|CONTEXT_SUMMARY|ACTIVE_WORKSPACE|OPEN_FILES)\b[^>]*>[\s\S]*?<\/\1>/gi;
+
+export function sanitizeHostUserMessage(raw: string): string {
   const trimmed = String(raw || '').trim();
-  const match = trimmed.match(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i);
-  return match ? match[1].trim() : trimmed;
+  if (!trimmed) return '';
+  // Prefer the exact inner content of <USER_REQUEST>...</USER_REQUEST>, ignoring any trailing host metadata blocks
+  const reqMatch = trimmed.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const base = reqMatch ? reqMatch[1] : trimmed;
+  return base
+    .replace(HOST_META_BLOCK_RE, '')
+    .replace(/<\/?USER_REQUEST>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function stripLegacyStoryWrappers(raw: string): string {
+  return String(raw || '')
+    .replace(/^\s*<game\b[^>]*>\s*/i, '')
+    .replace(/\s*<\/game>\s*$/i, '')
+    .replace(/<\/?game\b[^>]*>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function stripUserRequestTag(raw: string): string {
+  return sanitizeHostUserMessage(raw);
 }
 
 function isBareTurnStub(text: string): boolean {
@@ -578,7 +601,7 @@ export function extractLatestTurnFromTranscript(
 
     return {
       userMessage,
-      streamedProse: proseParts.join('\n\n').trim(),
+      streamedProse: stripLegacyStoryWrappers(proseParts.join('\n\n').trim()),
       ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
     };
   } catch {

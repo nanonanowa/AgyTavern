@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { sanitizeHostUserMessage, stripLegacyStoryWrappers } from './telemetry.js';
 import type {
   ArchiveSnapshotInfo,
   CampaignMeta,
@@ -563,7 +564,14 @@ export class TavernStore {
     const out: StoryTurn[] = [];
     for (const line of lines) {
       try {
-        out.push(JSON.parse(line) as StoryTurn);
+        const parsed = JSON.parse(line) as StoryTurn;
+        if (typeof parsed.userMessage === 'string' && /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b/i.test(parsed.userMessage)) {
+          parsed.userMessage = sanitizeHostUserMessage(parsed.userMessage);
+        }
+        if (typeof parsed.game === 'string' && /<\/?game\b/i.test(parsed.game)) {
+          parsed.game = stripLegacyStoryWrappers(parsed.game);
+        }
+        out.push(parsed);
       } catch {
         // skip corrupted line
       }

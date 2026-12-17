@@ -1,5 +1,9 @@
 import { TavernStore } from '../shared/storage.js';
-import { extractLatestTurnFromTranscript } from '../shared/telemetry.js';
+import {
+  extractLatestTurnFromTranscript,
+  sanitizeHostUserMessage,
+  stripLegacyStoryWrappers,
+} from '../shared/telemetry.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 
 interface StopPayload {
@@ -55,11 +59,19 @@ export async function runStop(
   const target = arcTurns.find((t) => t.id === captured.latestCommittedTurnId);
   if (!target) return {};
 
-  // Only backfill when `game` was omitted/empty or shorter than the flushed full streamed prose
-  const existingGame = (target.game || '').trim();
+  const cleanCapturedUser = sanitizeHostUserMessage(captured.userMessage);
+  const cleanCapturedProse = stripLegacyStoryWrappers(captured.streamedProse);
+  const existingGame = stripLegacyStoryWrappers(target.game || '');
+  const existingUserClean = sanitizeHostUserMessage(target.userMessage || '');
+
+  // Backfill when `game` was omitted/empty/had <game> wrappers, or `userMessage` needs capture/host-tag cleanup
   const needsProseBackfill =
-    !existingGame || captured.streamedProse.length > existingGame.length + 20;
-  const needsUserBackfill = !target.userMessage?.trim() && Boolean(captured.userMessage);
+    !existingGame ||
+    existingGame !== (target.game || '').trim() ||
+    cleanCapturedProse.length > existingGame.length + 20;
+  const needsUserBackfill =
+    (!existingUserClean && Boolean(cleanCapturedUser)) ||
+    existingUserClean !== (target.userMessage || '').trim();
 
   if (!needsProseBackfill && !needsUserBackfill) {
     return {};
@@ -72,7 +84,8 @@ export async function runStop(
       ? store.getPreset(cfg.activePresetId)
       : null;
 
-  let nextGame = needsProseBackfill ? captured.streamedProse : target.game;
+  let nextGame = needsProseBackfill ? cleanCapturedProse || existingGame : target.game;
+  const nextUser = existingUserClean || cleanCapturedUser;
   let nextComment = target.comment;
   let nextTags = target.tags || {};
   let nextPanels = target.panels || [];
@@ -87,7 +100,7 @@ export async function runStop(
       preset,
       draft: {
         mode: target.mode,
-        userMessage: target.userMessage || captured.userMessage,
+        userMessage: nextUser,
         game: nextGame,
         options: target.options || [],
         comment: target.comment || '',
@@ -95,7 +108,7 @@ export async function runStop(
         panels: [...nextPanels],
       },
     });
-    nextGame = processed.draft.game;
+    nextGame = stripLegacyStoryWrappers(processed.draft.game);
     nextComment = processed.draft.comment;
     nextTags = processed.draft.tags;
     nextPanels = processed.draft.panels;
@@ -103,7 +116,7 @@ export async function runStop(
   }
 
   store.updateTurnContent(campaign.id, target.id, {
-    ...(needsUserBackfill ? { userMessage: captured.userMessage } : {}),
+    ...(needsUserBackfill ? { userMessage: nextUser } : {}),
     game: nextGame,
     comment: nextComment,
     ...(Object.keys(nextTags).length > 0 ? { tags: nextTags } : {}),

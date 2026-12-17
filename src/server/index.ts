@@ -30,6 +30,8 @@ import {
   extractLatestTurnFromTranscript,
   formatSessionsJumpMarkdown,
   projectArcTurnsForTimeline,
+  sanitizeHostUserMessage,
+  stripLegacyStoryWrappers,
   type CampaignTimelineSummary,
   type LiveTranscriptTelemetry,
 } from '../shared/telemetry.js';
@@ -1088,8 +1090,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 timelineInfo.activeTimeline?.conversationId,
               )
             : null;
-        const rawGame = rawGameArg || captured?.streamedProse || '';
-        const rawUserMsg = String(args.userMessage || '').trim() || captured?.userMessage || '';
+        const rawGame = stripLegacyStoryWrappers(rawGameArg || captured?.streamedProse || '');
+        const rawUserMsg = sanitizeHostUserMessage(
+          String(args.userMessage || '').trim() || captured?.userMessage || '',
+        );
 
         const baseDraft = {
           mode,
@@ -1180,10 +1184,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? liveTel.realContextTokens
             : estimateArcContextTokens(staticChars, [...liveTurns, turn], handoffTail);
 
-        const commitText =
-          outputMode === 'chat_inline'
-            ? `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}；请勿重复输出正文，直接结束本轮即可） [id:${turn.id}]`
-            : `✦ 第 #${turn.floor} 楼已落笔至侧边栏（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}） [id:${turn.id}]`;
+        const commitText = `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
 
         return {
           content: [{ type: 'text', text: commitText }],
