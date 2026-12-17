@@ -2,6 +2,7 @@ node_modules/
 dist/
 .plugin-dist/
 .agents/plugins/agy-tavern/
+.agents/plugins.json
 data/
 docker/rp-home/
 docker/ssh-host-keys/

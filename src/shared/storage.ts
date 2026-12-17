@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { sanitizeHostUserMessage, stripLegacyStoryWrappers } from './telemetry.js';
 import type {
   ActiveTurnContext,
@@ -32,10 +33,35 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   showLoreTriggerNotice: false,
 };
 
+function findInstalledRepoRoot(): string | null {
+  try {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 6; i++) {
+      const pkgPath = path.join(dir, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string };
+          if (pkg.name === 'agy-tavern') return dir;
+        } catch {
+          // ignore malformed package.json
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function resolveWorkspaceRoot(): string {
   const candidates = [
     process.env.AGY_TAVERN_WORKSPACE,
     '/workspace/AgyTavern',
+    findInstalledRepoRoot(),
+    process.env.PLUGIN_DATA,
     process.cwd(),
   ].filter((p): p is string => Boolean(p && p.trim()));
 
