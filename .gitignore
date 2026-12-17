@@ -3,6 +3,7 @@ dist/
 .plugin-dist/
 .agents/plugins/agy-tavern/
 .agents/plugins.json
+.agents/skills/compact/
 data/
 docker/rp-home/
 docker/ssh-host-keys/

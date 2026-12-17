@@ -17,6 +17,7 @@ import {
   matchesLoreKeyword,
   scanTriggeredLoreAdvanced,
 } from './lore-engine.js';
+import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -135,6 +136,7 @@ export function buildSessionStartSections(params: {
   tasteAnchors?: string;
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
+  includeOpeningGreeting?: boolean;
 }): {
   sections: string[];
   constantKeys: string[];
@@ -150,6 +152,7 @@ export function buildSessionStartSections(params: {
     campaignVars,
     tasteAnchors,
     branch,
+    includeOpeningGreeting = true,
   } = params;
   const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
   const effectiveCompactions = branch?.compactionCount ?? campaign.compactionCount;
@@ -262,9 +265,11 @@ export function buildSessionStartSections(params: {
 
   // Opening Scene (#0)
   const greeting =
-    card && campaign.greetingIndex > 0 && card.alternateGreetings[campaign.greetingIndex - 1]
-      ? card.alternateGreetings[campaign.greetingIndex - 1]
-      : card?.firstMessage || '';
+    includeOpeningGreeting && card
+      ? campaign.greetingIndex > 0 && card.alternateGreetings[campaign.greetingIndex - 1]
+        ? card.alternateGreetings[campaign.greetingIndex - 1]
+        : card.firstMessage || ''
+      : '';
   if (greeting.trim()) {
     sections.push(
       `## #0 开场白（已向 ${vars.user} 展示）\n${sub(greeting.trim())}`,
@@ -447,7 +452,7 @@ export function buildPreInvocationTail(params: {
   const warnThreshold = (campaign.warnTokenK || 110) * 1000;
   if (warnThreshold > 0 && estimatedArcTokens >= warnThreshold) {
     ruleLines.push(
-      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑运行 \`/rp-compact\`（或点底部「压缩」）进行上下文压缩归档（切勿使用宿主自带压缩）。`,
+      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑压缩上下文（如已启用原位压缩可直接发 \`/compact\`，或使用 \`/rp-compact\` 生成可审阅档案并开新对话）。`,
     );
   }
 
@@ -488,4 +493,181 @@ export function estimateArcContextTokens(
       100;
   }
   return Math.round(chars * 0.68);
+}
+
+/**
+ * Build RP-tailored compaction directives injected via PreInvocation immediately
+ * BEFORE Antigravity's native `context_summary` runs on `/compact`.
+ */
+export function buildNativeCompactionPreGuide(params: {
+  campaign: CampaignMeta;
+  card: CharacterCardData | null;
+  preset: PresetProfile | null;
+  arcTurns: StoryTurn[];
+  branch?: CampaignBranch | null;
+  userExtraInstructions?: string;
+}): string {
+  const { campaign, card, preset, arcTurns, branch, userExtraInstructions } = params;
+  const vars = {
+    user: campaign.userName || 'User',
+    char: card?.name || campaign.name || 'Character',
+  };
+  const sub = (s: string) => substituteBasicMacros(s, vars);
+  const keepTail = Math.max(1, campaign.keepTailTurns || 5);
+  const effectiveArc = branch?.arcNumber ?? campaign.arcNumber;
+
+  const templateBody = sub(
+    preset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
+  );
+
+  const lines: string[] = [
+    '[AgyTavern · 原生 /compact RP 压缩专项指令（请摘要模型务必遵循）]',
+    `本会话是长篇互动叙事与角色扮演剧目（剧目：${campaign.name} | 第 ${effectiveArc} 段 | 角色：${vars.char} | 玩家：${vars.user}），**并非软件工程或代码开发任务**。`,
+    '',
+    '### 压缩策略与省字原则',
+    `1. **不要浪费篇幅重复静态设定**：压缩完成后，AgyTavern 会在下一轮自动原样重注完整的角色卡、预设写作/输出规范、常驻世界书、当前持久化变量与最近 ${keepTail} 轮完整正文原文。因此请把几乎全部摘要预算留给**动态剧情硬事实、OOC 共识、最新状态快照、道具契约、角色信息差边界与未决伏笔**。`,
+    '2. **严禁抽象稀释**：把系统要求的摘要栏目直接用来承接下方 6 维导演档案内容（例如：世界观增量/OOC 共识/Taste 雷点写入 Commitments & Constraints；精确 `[#楼层]` 事件年表与道具契约写入 Progress；角色表里动机与信息差边界写入 Key Findings & Decisions；当前场景断点、穿戴/身体与生效机制快照写入 Active Context；未决伏笔与下一步衔接点写入 Next Steps）。',
+    '3. **保留精确楼层坐标**：关键事件尽量附带 `[#楼层号]` 坐标，方便后续随时用 `rp_recall_floors` 回查原句。',
+    '',
+    '### 必保内容清单（RP 压缩模板）',
+    templateBody,
+  ];
+
+  if (arcTurns.length > 0) {
+    const firstFloor = arcTurns[0].floor;
+    const lastTurn = arcTurns[arcTurns.length - 1];
+    const lastFloor = lastTurn.floor;
+    lines.push(
+      '',
+      `### 本分支实时楼层锚点（共 ${arcTurns.length} 楼：#${firstFloor} ~ #${lastFloor}）`,
+    );
+
+    const statusBits: string[] = [];
+    if (lastTurn.status?.timeOfDay) statusBits.push(`时间：${lastTurn.status.timeOfDay}`);
+    if (lastTurn.status?.location) statusBits.push(`地点：${lastTurn.status.location}`);
+    if (lastTurn.status?.mood) statusBits.push(`情绪：${lastTurn.status.mood}`);
+    if (lastTurn.status?.outfit) statusBits.push(`衣着：${lastTurn.status.outfit}`);
+    if (lastTurn.status?.summary) statusBits.push(`概要：${lastTurn.status.summary}`);
+    if (lastTurn.tags && Object.keys(lastTurn.tags).length > 0) {
+      statusBits.push(
+        `状态标签：${Object.entries(lastTurn.tags)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(' / ')}`,
+      );
+    }
+    if (statusBits.length > 0) {
+      lines.push(`- **最新楼层 #${lastFloor} 状态快照**：${statusBits.join(' · ')}`);
+    }
+
+    const starred = arcTurns.filter((t) => t.starred);
+    if (starred.length > 0) {
+      lines.push('- **⭐ 玩家手动收藏的高光楼层（务必在年表与关键发现中保留核心事实）**：');
+      for (const t of starred.slice(-30)) {
+        const snippet = (t.status?.summary || t.game || t.userMessage || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
+        const note = t.starNote ? `【批注：${t.starNote}】` : '';
+        lines.push(`  - [#${t.floor}] ${note}${snippet}`);
+      }
+    }
+
+    const oocTurns = arcTurns.filter((t) => t.mode === 'chat');
+    if (oocTurns.length > 0) {
+      lines.push('- **💬 本段已留档的 OOC 讨论楼层（请提炼其中的设定共识与雷点）**：');
+      for (const t of oocTurns.slice(-15)) {
+        const snippet = (t.userMessage || t.game || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
+        lines.push(`  - [#${t.floor}] ${snippet}`);
+      }
+    }
+  }
+
+  const trimmedExtra = (userExtraInstructions || '').trim();
+  if (trimmedExtra) {
+    lines.push(
+      '',
+      '### 模式 2 专项衔接说明',
+      '- **对摘要模型**：用户本次在 `/compact` 后附带了专项指令，请**最高优先级**严格执行用户的保留/丢弃要求，再结合上方 RP 必保清单完成摘要。',
+      '- **对压缩后紧接回复的工作模型**：若用户的附加文字仅是压缩要求（未要求推进新剧情），请严格按用户要求的确认语简短回复（若未指定则回复「已按要求完成压缩，请继续输入下一步行动。」），**不要推进剧情，也不要调用 `rp_commit_turn`**，以便下一轮自动原样重注完整角色卡与预设。',
+    );
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Build the static + recent-verbatim-tail rehydration sections injected ONCE right after
+ * a native Antigravity CHECKPOINT (manual `/compact` or automatic compaction).
+ * Restores full Character Card, Preset rules/modules, Constant Worldbook, live Campaign Vars,
+ * and last N verbatim full turns so RP style, persona, and continuity never degrade.
+ */
+export function buildPostCheckpointRehydrationSections(params: {
+  campaign: CampaignMeta;
+  card: CharacterCardData | null;
+  preset: PresetProfile | null;
+  worldbooks: WorldbookData[];
+  archiveMarkdown: string;
+  handoffTail: HandoffTailTurn[];
+  arcTurns: StoryTurn[];
+  campaignVars?: Record<string, unknown>;
+  tasteAnchors?: string;
+  outputMode?: OutputMode;
+  branch?: CampaignBranch | null;
+  checkpointStepIndex: number;
+}): {
+  sections: string[];
+  constantKeys: string[];
+  constantRecords: TriggeredLoreRecord[];
+  rehydratedTailCount: number;
+} {
+  const keepTail = Math.max(0, params.campaign.keepTailTurns ?? 5);
+
+  // Merge prior handoffTail + current branch arcTurns, keeping the latest N unique floors verbatim
+  const byFloor = new Map<number, HandoffTailTurn>();
+  for (const t of params.handoffTail) {
+    byFloor.set(t.floor, t);
+  }
+  for (const t of params.arcTurns) {
+    byFloor.set(t.floor, {
+      floor: t.floor,
+      arc: t.arc,
+      mode: t.mode,
+      userMessage: t.userMessage,
+      game: t.game,
+      comment: t.comment || undefined,
+    });
+  }
+  const mergedTail =
+    keepTail > 0
+      ? [...byFloor.values()].sort((a, b) => a.floor - b.floor).slice(-keepTail)
+      : [];
+
+  const built = buildSessionStartSections({
+    campaign: params.campaign,
+    card: params.card,
+    preset: params.preset,
+    worldbooks: params.worldbooks,
+    archiveMarkdown: params.archiveMarkdown,
+    handoffTail: mergedTail,
+    campaignVars: params.campaignVars,
+    tasteAnchors: params.tasteAnchors,
+    outputMode: params.outputMode,
+    branch: params.branch,
+    includeOpeningGreeting: mergedTail.length === 0,
+  });
+
+  const banner = [
+    CHECKPOINT_REHYDRATION_MARKER,
+    `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。为确保角色卡、预设文风与破限规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮正文语感不被压缩稀释，以下为自动一次性原样重注的完整静态设定与尾部原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的动态剧情摘要无缝衔接并继续推进故事。`,
+  ].join('\n');
+
+  return {
+    sections: [banner, ...built.sections],
+    constantKeys: built.constantKeys,
+    constantRecords: built.constantRecords,
+    rehydratedTailCount: mergedTail.length,
+  };
 }

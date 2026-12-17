@@ -70,7 +70,7 @@ export async function runStop(
       ? convState.lastTurnExpectCommit
       : campaign.mode === 'theater';
   const cleanUserInput = sanitizeHostUserMessage(captured.userMessage || '');
-  const isSlashUtility = /^\/(ooc|rp-compact|arc-compact|sessions|history)\b/i.test(cleanUserInput);
+  const isSlashUtility = /^\/(ooc|compact|rp-compact|arc-compact|sessions|history)\b/i.test(cleanUserInput);
   if (
     !captured.latestCommittedTurnId &&
     !payload.continuationActive &&

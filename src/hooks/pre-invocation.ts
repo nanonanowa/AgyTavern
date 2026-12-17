@@ -1,7 +1,10 @@
 import { TavernStore } from '../shared/storage.js';
 import {
+  buildNativeCompactionPreGuide,
+  buildPostCheckpointRehydrationSections,
   buildPreInvocationTail,
   estimateArcContextTokens,
+  splitIntoHookChunks,
 } from '../shared/prompt-engine.js';
 import { readTranscriptTelemetry, sanitizeHostUserMessage } from '../shared/telemetry.js';
 import {
@@ -10,7 +13,7 @@ import {
   getBranchAncestryTurns,
   resolveOrRegisterConversationBranch,
 } from '../shared/branch-engine.js';
-import { runPreTurnProcessor } from '../shared/processor.js';
+import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
 
 interface PreInvocationPayload {
   conversationId?: string;
@@ -244,6 +247,51 @@ export async function runPreInvocation(
     ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
   };
 
+  // Compute branch-isolated turns strictly for THIS branch (Fork / Revert aware across all arcs!)
+  const { currentArcTurns: arcTurns } = getBranchAncestryTurns({
+    store,
+    campaign,
+    branch,
+  });
+
+  // Native /compact pre-hook: runs BEFORE Antigravity's built-in `context_summary`!
+  // Automatically feed RP 6-dim compaction directives + starred floor anchors + OOC list
+  // into the compaction input instead of injecting the theater streaming anchor.
+  const nativeCompactMatch = input.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+  if (nativeCompactMatch) {
+    convState.campaignId = campaign.id;
+    convState.arcNumber = branch.arcNumber;
+    convState.lastInjectedAt = new Date().toISOString();
+    convState.lastTurnExpectCommit = false;
+    if (payload.transcriptPath) {
+      convState.transcriptPath = payload.transcriptPath;
+    }
+    state.conversations[convId] = convState;
+    store.saveHookState(state);
+
+    const guide = buildNativeCompactionPreGuide({
+      campaign,
+      card,
+      preset,
+      arcTurns,
+      branch,
+      userExtraInstructions: (nativeCompactMatch[1] || '').trim(),
+    });
+    const guideChunks = splitIntoHookChunks(guide);
+    const injectSteps: Array<{
+      systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
+    }> = guideChunks.map((chunk) => ({
+      systemMessage: { systemMessage: chunk },
+    }));
+    if (forkNoticeStep) {
+      injectSteps.push(forkNoticeStep);
+    }
+    return {
+      injectSteps,
+      terminationBehavior: '',
+    };
+  }
+
   const handoffTail = store.getHandoffTail(campaign.id, branch.id);
   const archive = store.getArchive(campaign.id, branch.id);
   const staticChars =
@@ -257,12 +305,6 @@ export async function runPreInvocation(
     payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
     payload.conversationId,
   );
-  // Compute branch-isolated turns strictly for THIS branch (Fork / Revert aware across all arcs!)
-  const { currentArcTurns: arcTurns } = getBranchAncestryTurns({
-    store,
-    campaign,
-    branch,
-  });
 
   // Automatic rollback on Revert / Fork:
   // 1) Restore THIS branch's vars.json to the surviving head turn's varsSnapshot
@@ -300,12 +342,67 @@ export async function runPreInvocation(
     }
   }
 
+  const outputMode = cfg.outputMode || 'chat_inline';
+
+  // Automatic post-CHECKPOINT rehydration (protects both manual `/compact` and native auto-compaction!):
+  // Because Antigravity serializes starting FROM a completed CHECKPOINT, earlier `SessionStart` static
+  // chunks (Character Card, Preset rules/jailbreak, Constant Worldbook, Persona, Vars) and recent AI prose
+  // are cut off. Re-inject them ONCE right after the checkpoint and reset dynamic lore dedup so subsequent
+  // turns stay 100% cache-friendly with zero quality degradation.
+  const rehydrationSteps: Array<{
+    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
+  }> = [];
+  let rehydratedTailCount = 0;
+  if (liveTelemetry?.needsCheckpointRehydration) {
+    const campaignVars = store.getCampaignVars(campaign.id, branch.id);
+    const tasteAnchors =
+      campaign.injectTasteAnchors === false
+        ? ''
+        : store.getEffectiveTasteAnchors(campaign.id);
+    const rehydration = buildPostCheckpointRehydrationSections({
+      campaign,
+      card,
+      preset,
+      worldbooks,
+      archiveMarkdown: archive,
+      handoffTail,
+      arcTurns,
+      campaignVars,
+      tasteAnchors,
+      outputMode,
+      branch,
+      checkpointStepIndex: liveTelemetry.latestCheckpointStepIndex,
+    });
+    const [rehydrationBanner, ...rehydrationBody] = rehydration.sections;
+    const processedRehydration = await runSessionStartProcessor({
+      store,
+      campaign,
+      card,
+      preset,
+      sections: rehydrationBody,
+      branchId: branch.id,
+    });
+    const rehydrationChunks = splitIntoHookChunks(
+      [rehydrationBanner, ...processedRehydration.sections].join('\n\n---\n\n'),
+    );
+    for (const chunk of rehydrationChunks) {
+      rehydrationSteps.push({ systemMessage: { systemMessage: chunk } });
+    }
+    rehydratedTailCount = rehydration.rehydratedTailCount;
+
+    // Reset dynamic lore dedup because pre-checkpoint dynamic entries were truncated by the checkpoint
+    const resetLoreUids: Record<string, number> = {};
+    for (const k of rehydration.constantKeys) resetLoreUids[k] = 0;
+    convState.injectedLoreUids = resetLoreUids;
+    convState.triggeredLoreLog = rehydration.constantRecords;
+  }
+
   const estimatedTokens =
     liveTelemetry && liveTelemetry.realContextTokens > 0
       ? liveTelemetry.realContextTokens
-      : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
-
-  const outputMode = cfg.outputMode || 'chat_inline';
+      : liveTelemetry?.needsCheckpointRehydration
+        ? Math.round(staticChars * 0.68)
+        : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
 
   // Parse single-turn /ooc <msg> and /theater <action> (pure mode toggles already handled locally above)
   let effectiveMode = campaign.mode;
@@ -392,14 +489,31 @@ export async function runPreInvocation(
     });
   }
 
-  if (!tail.text.trim()) return {};
+  if (!tail.text.trim() && rehydrationSteps.length === 0) return {};
   const injectSteps: Array<{
     systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
-  }> = [{ systemMessage: { systemMessage: tail.text } }];
+  }> = [...rehydrationSteps];
+  if (tail.text.trim()) {
+    injectSteps.push({ systemMessage: { systemMessage: tail.text } });
+  }
 
   // Notify user subtly when a brand-new Fork branch was auto-detected across arcs
   if (forkNoticeStep) {
     injectSteps.push(forkNoticeStep);
+  }
+
+  // Notify user subtly when native checkpoint rehydration restored static settings + tail verbatim
+  if (rehydrationSteps.length > 0) {
+    injectSteps.push({
+      systemMessage: {
+        systemMessage: '',
+        metadata: {
+          user_markdown: `> 🗜️ *检测到原生上下文压缩，已自动一次性重注完整角色卡、预设规则、常驻世界书、当前变量${
+            rehydratedTailCount > 0 ? `与最近 ${rehydratedTailCount} 轮原文` : ''
+          }，可无缝继续游玩*`,
+        },
+      },
+    });
   }
 
   // Optional user-only lore trigger echo (OFF by default: cfg.showLoreTriggerNotice === false)

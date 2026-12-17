@@ -15,6 +15,8 @@ export interface CommittedTurnRef {
   stepIndex: number;
 }
 
+export const CHECKPOINT_REHYDRATION_MARKER = '[AgyTavern · 原生压缩后自动重注]';
+
 export interface LiveTranscriptTelemetry {
   conversationId: string;
   transcriptPath: string;
@@ -30,6 +32,12 @@ export interface LiveTranscriptTelemetry {
   model: string;
   /** Ordered rp_commit_turn records surviving in this conversation's transcript (Fork/Revert aware!) */
   committedRefs: CommittedTurnRef[];
+  /** Total completed native CHECKPOINT steps on the active trajectory */
+  checkpointCount: number;
+  /** Highest step_index of a completed CHECKPOINT on the active trajectory (-1 if none) */
+  latestCheckpointStepIndex: number;
+  /** True when a completed CHECKPOINT exists with no subsequent AgyTavern rehydration step */
+  needsCheckpointRehydration: boolean;
 }
 
 export interface CampaignTimelineSummary {
@@ -98,53 +106,109 @@ export function readTranscriptTelemetry(
     const stat = fs.statSync(fp);
     const raw = fs.readFileSync(fp, 'utf8');
     const lines = raw.split('\n');
-    let totalUserTurns = 0;
-    let lastRecordType = '';
-    let lastInputTokens = 0;
-    let lastCacheReadTokens = 0;
-    let lastOutputTokens = 0;
-    let model = '';
-    let hasResponse = false;
-    const committedRefs: CommittedTurnRef[] = [];
 
+    // Reconstruct the active trajectory by rewinding overwritten step_index entries
+    // (Antigravity's transcript.jsonl is append-only even when a user retries/rolls back an earlier step).
+    const activeSteps: Array<Record<string, unknown>> = [];
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
         const obj = JSON.parse(trimmed) as Record<string, unknown>;
-        const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : 0;
-        if (typeof obj.type === 'string') {
-          lastRecordType = obj.type;
-        }
-        if (obj.type === 'USER_INPUT') {
-          totalUserTurns += 1;
-        } else if (obj.type === 'PLANNER_RESPONSE') {
-          const inp = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
-          const cache = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : 0;
-          const out = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
-          if (inp > 0 || cache > 0 || out > 0) {
-            hasResponse = true;
-            lastInputTokens = inp;
-            lastCacheReadTokens = cache;
-            lastOutputTokens = out;
-            if (typeof obj.model === 'string' && obj.model) {
-              model = obj.model;
-            }
+        if (typeof obj.step_index === 'number') {
+          while (
+            activeSteps.length > 0 &&
+            typeof activeSteps[activeSteps.length - 1].step_index === 'number' &&
+            (activeSteps[activeSteps.length - 1].step_index as number) >= obj.step_index
+          ) {
+            activeSteps.pop();
           }
-        } else if (obj.type === 'GENERIC' && typeof obj.content === 'string') {
-          const ref = parseCommittedRefFromText(obj.content, stepIdx);
-          if (ref) committedRefs.push(ref);
         }
+        activeSteps.push(obj);
       } catch {
         // skip malformed or partially flushed line
       }
     }
 
-    if (!hasResponse && totalUserTurns === 0 && committedRefs.length === 0) return null;
-    const promptTokens = lastInputTokens + lastCacheReadTokens;
-    const realContextTokens = promptTokens + lastOutputTokens;
+    let totalUserTurns = 0;
+    let lastRecordType = '';
+    let lastInputTokens = 0;
+    let lastCacheReadTokens = 0;
+    let lastOutputTokens = 0;
+    let lastPlannerStepIndex = -1;
+    let model = '';
+    let hasResponse = false;
+    let checkpointCount = 0;
+    let latestCheckpointStepIndex = -1;
+    let lastCheckpointOutputTokens = 0;
+    let lastRehydrationStepIndex = -1;
+    const committedRefs: CommittedTurnRef[] = [];
+
+    for (let i = 0; i < activeSteps.length; i++) {
+      const obj = activeSteps[i];
+      const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : i;
+      if (typeof obj.type === 'string') {
+        lastRecordType = obj.type;
+      }
+      if (obj.type === 'USER_INPUT') {
+        totalUserTurns += 1;
+      } else if (obj.type === 'CHECKPOINT') {
+        const status = typeof obj.status === 'string' ? obj.status : 'DONE';
+        if (status === 'DONE') {
+          checkpointCount += 1;
+          latestCheckpointStepIndex = stepIdx;
+          const out = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
+          if (out > 0) lastCheckpointOutputTokens = out;
+        }
+      } else if (
+        obj.type === 'SYSTEM_MESSAGE' &&
+        typeof obj.content === 'string' &&
+        obj.content.includes(CHECKPOINT_REHYDRATION_MARKER)
+      ) {
+        lastRehydrationStepIndex = stepIdx;
+      } else if (obj.type === 'PLANNER_RESPONSE') {
+        const inp = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
+        const cache = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : 0;
+        const out = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
+        if (inp > 0 || cache > 0 || out > 0) {
+          hasResponse = true;
+          lastInputTokens = inp;
+          lastCacheReadTokens = cache;
+          lastOutputTokens = out;
+          lastPlannerStepIndex = stepIdx;
+          if (typeof obj.model === 'string' && obj.model) {
+            model = obj.model;
+          }
+        }
+      } else if (obj.type === 'GENERIC' && typeof obj.content === 'string') {
+        const ref = parseCommittedRefFromText(obj.content, stepIdx);
+        if (ref) committedRefs.push(ref);
+      }
+    }
+
+    if (
+      !hasResponse &&
+      totalUserTurns === 0 &&
+      committedRefs.length === 0 &&
+      checkpointCount === 0
+    ) {
+      return null;
+    }
+
+    // If a native CHECKPOINT occurred after the latest PLANNER_RESPONSE, pre-checkpoint token counts
+    // are stale; fall back to the compact summary size until the next PLANNER_RESPONSE reports fresh stats.
+    const compactedSinceLastReply =
+      latestCheckpointStepIndex >= 0 && latestCheckpointStepIndex > lastPlannerStepIndex;
+    const effectiveInput = compactedSinceLastReply ? 0 : lastInputTokens;
+    const effectiveCache = compactedSinceLastReply ? 0 : lastCacheReadTokens;
+    const effectiveOutput = compactedSinceLastReply ? lastCheckpointOutputTokens : lastOutputTokens;
+
+    const promptTokens = effectiveInput + effectiveCache;
+    const realContextTokens = promptTokens + effectiveOutput;
     const cacheHitRatePct =
-      promptTokens > 0 ? Math.round((lastCacheReadTokens / promptTokens) * 100) : null;
+      promptTokens > 0 ? Math.round((effectiveCache / promptTokens) * 100) : null;
+    const needsCheckpointRehydration =
+      latestCheckpointStepIndex >= 0 && lastRehydrationStepIndex <= latestCheckpointStepIndex;
 
     const inferredConvId =
       conversationId ||
@@ -157,14 +221,17 @@ export function readTranscriptTelemetry(
       mtimeMs: stat.mtimeMs,
       realContextTokens,
       promptTokens,
-      lastInputTokens,
-      lastCacheReadTokens,
-      lastOutputTokens,
+      lastInputTokens: effectiveInput,
+      lastCacheReadTokens: effectiveCache,
+      lastOutputTokens: effectiveOutput,
       cacheHitRatePct,
       totalUserTurns,
       lastRecordType,
       model,
       committedRefs,
+      checkpointCount,
+      latestCheckpointStepIndex,
+      needsCheckpointRehydration,
     };
   } catch {
     return null;

@@ -9,6 +9,8 @@
     "build": "npm run build:server && npm run build:ui && node scripts/install-plugin.mjs",
     "install:plugin": "node scripts/install-plugin.mjs",
     "import:preset": "node scripts/import-preset.mjs",
+    "compact:enable": "node scripts/toggle-native-compact.mjs enable",
+    "compact:disable": "node scripts/toggle-native-compact.mjs disable",
     "test": "vitest run"
   },
   "dependencies": {
