@@ -31,7 +31,7 @@ async function readStdin(): Promise<string> {
 export async function runStop(
   payload: StopPayload,
   workspaceRoot?: string,
-): Promise<Record<string, never>> {
+): Promise<{ decision?: 'continue'; reason?: string }> {
   if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
     return {};
   }
@@ -58,7 +58,34 @@ export async function runStop(
     payload.transcriptPath || branch.transcriptPath || convState?.transcriptPath,
     payload.conversationId,
   );
-  if (!captured?.latestCommittedTurnId || !captured.streamedProse) {
+  if (!captured?.streamedProse) {
+    return {};
+  }
+
+  // Hard safety net: if the model streamed a Theater story turn but forgot to invoke rp_commit_turn,
+  // block stopping ONCE (host sets continuationActive=true on the follow-up to guarantee zero infinite loops)
+  // and instruct it to call rp_commit_turn immediately WITHOUT repeating prose.
+  const expectCommit =
+    convState?.lastTurnExpectCommit !== undefined
+      ? convState.lastTurnExpectCommit
+      : campaign.mode === 'theater';
+  const cleanUserInput = sanitizeHostUserMessage(captured.userMessage || '');
+  const isSlashUtility = /^\/(ooc|rp-compact|arc-compact|sessions|history)\b/i.test(cleanUserInput);
+  if (
+    !captured.latestCommittedTurnId &&
+    !payload.continuationActive &&
+    expectCommit &&
+    !isSlashUtility &&
+    captured.streamedProse.trim().length >= 80
+  ) {
+    return {
+      decision: 'continue',
+      reason:
+        '[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn` 提交本轮元数据（`options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`/`tags` 等，无需传 `game`），工具返回后直接结束本轮。',
+    };
+  }
+
+  if (!captured.latestCommittedTurnId) {
     return {};
   }
 

@@ -847,6 +847,69 @@ describe('AgyTavern Core & Hooks', () => {
       expect(backfilled.game).toBe('门铃轻响了一声，暖黄色的台灯光落在新擦过的红木柜台上。');
       expect(backfilled.panels?.[0]?.title).toBe('场记卡');
       expect(backfilled.panels?.[0]?.content).toBe('初入旧书馆');
+
+      // 6. Stop hook auto-recovery: if model streams a Theater turn but forgets rp_commit_turn,
+      //    Stop returns decision='continue' ONCE (zero infinite loops when continuationActive=true, silent on /ooc)
+      const missedDir = path.join(tmpRoot, 'conv-missed');
+      fs.mkdirSync(missedDir, { recursive: true });
+      const missedCompact = path.join(missedDir, 'transcript.jsonl');
+      const missedFull = path.join(missedDir, 'transcript_full.jsonl');
+      const longProse =
+        '雨点拍打在书馆的拱形玻璃窗上，老旧的铜钟在壁炉上方缓缓摆动，发出低沉而规律的滴答声。空气里弥漫着旧纸页与松木炭火交织的温热气味，她合上手中那本泛黄的线装笔记，抬起眼帘望向门廊处尚带着寒意的来客。';
+      fs.writeFileSync(missedCompact, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }) + '\n', 'utf8');
+      fs.writeFileSync(
+        missedFull,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n我走近柜台\n</USER_REQUEST>' }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: longProse }),
+        ].join('\n'),
+        'utf8',
+      );
+
+      // Theater turn -> Stop nudges once with decision='continue'
+      await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '我走近柜台' },
+        tmpRoot,
+      );
+      const stopNudge = await runStop(
+        {
+          conversationId: 'conv-stream',
+          transcriptPath: missedCompact,
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+        },
+        tmpRoot,
+      );
+      expect(stopNudge.decision).toBe('continue');
+      expect(stopNudge.reason).toContain('mcp_agy-tavern_agy-tavern_rp_commit_turn');
+
+      // When continuationActive is already true -> Stop must NOT loop
+      const stopNoLoop = await runStop(
+        {
+          conversationId: 'conv-stream',
+          transcriptPath: missedCompact,
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: true,
+        },
+        tmpRoot,
+      );
+      expect(stopNoLoop.decision).toBeUndefined();
+
+      // Single-turn /ooc -> Stop must NOT force rp_commit_turn
+      await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc 讨论一下走向' },
+        tmpRoot,
+      );
+      const stopOoc = await runStop(
+        {
+          conversationId: 'conv-stream',
+          transcriptPath: missedCompact,
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+        },
+        tmpRoot,
+      );
+      expect(stopOoc.decision).toBeUndefined();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

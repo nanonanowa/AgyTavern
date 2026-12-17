@@ -216,6 +216,10 @@ export async function runPreInvocation(
 
   // Do not inject story tail rules when the user is explicitly running /rp-compact
   if (/^\/(rp-compact|arc-compact)\b/i.test(input)) {
+    if (payload.conversationId && state.conversations[payload.conversationId]) {
+      state.conversations[payload.conversationId].lastTurnExpectCommit = false;
+      store.saveHookState(state);
+    }
     return {};
   }
 
@@ -358,6 +362,7 @@ export async function runPreInvocation(
   convState.arcNumber = branch.arcNumber;
   convState.turnCounter += 1;
   convState.lastInjectedAt = new Date().toISOString();
+  convState.lastTurnExpectCommit = effectiveMode === 'theater' && !isSingleTurnOoc;
   if (payload.transcriptPath) {
     convState.transcriptPath = payload.transcriptPath;
   }

@@ -180,15 +180,20 @@ export function buildSessionStartSections(params: {
           sysMods.map((m) => `### ${m.name}\n${sub(m.content)}`).join('\n\n'),
       );
     }
-    const contracts = [preset.outputContractTheater, preset.outputContractChat]
+    const cleanedTheaterContract = (preset.outputContractTheater || '')
+      .split(/\r?\n/)
+      .filter((line) => !/写入\s*`?rp_commit_turn`?\s*的\s*`?game`?\s*字段/.test(line))
+      .join('\n')
+      .trim();
+    const contracts = [cleanedTheaterContract, preset.outputContractChat]
       .filter(Boolean)
       .map(sub);
     contracts.push(
       [
-        '【当前输出通道：主对话框逐字流式（优先于旧酒馆 XML/JSON 格式要求）】',
+        '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
         '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-        '- 正文写完后，调用一次 `rp_commit_turn` 仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
-        '- `rp_commit_turn` 返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
+        '- 正文写完后，**务必**调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
+        '- 工具返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
         '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
       ].join('\n'),
     );
@@ -416,9 +421,6 @@ export function buildPreInvocationTail(params: {
     ruleLines.push(modeSwitchNotice);
   }
   if (effectiveMode === 'theater') {
-    ruleLines.push(
-      `[本轮锚点 · 正文流式模式] 请直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\` 等旧 XML 外壳标签**）；写完后调用一次 \`rp_commit_turn\` 提交 \`options\`/\`comment\`/\`status\`/\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`），工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
-    );
     if (tailMods.length > 0) {
       ruleLines.push(
         tailMods.map((m) => `- **${m.name}**：${sub(m.content)}`).join('\n'),
@@ -427,6 +429,11 @@ export function buildPreInvocationTail(params: {
     if (card?.postHistoryInstructions?.trim()) {
       ruleLines.push(`- **卡片尾注**：${sub(card.postHistoryInstructions.trim())}`);
     }
+    // Always place the streaming + tool-commit anchor LAST so it has highest recency weight
+    // and unambiguously overrides any legacy <options>/<game> tag reminders inside card/preset notes.
+    ruleLines.push(
+      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交 \`options\`（3 条选项）、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
+    );
   } else if (isSingleTurnOoc) {
     ruleLines.push(
       `[本轮锚点 · 单轮 OOC 讨论] 用户以 \`/ooc\` 发起临时场外交流（下一轮将自动恢复剧场模式）。请直接自然回复讨论，不要推进剧情正文，也无需调用 \`rp_commit_turn\`。`,

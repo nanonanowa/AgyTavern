@@ -311,6 +311,8 @@ export interface HookRuntimeState {
       turnCounter: number;
       lastInjectedAt: string;
       transcriptPath?: string;
+      /** True when the latest user turn is an active theater turn expected to finish with rp_commit_turn */
+      lastTurnExpectCommit?: boolean;
     }
   >;
 }
