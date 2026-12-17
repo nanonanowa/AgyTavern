@@ -6,11 +6,14 @@ import {
   type CallToolFn,
   type CopyTextFn,
   type FullCardAsset,
+  type FullPresetAsset,
+  type FullWorldbookAsset,
   type InspectorState,
   type LorebookEntry,
   type PresetModule,
   type RequestConfirmFn,
   type SelectiveLogic,
+  type SendToChatFn,
   type ShowToastFn,
   type StudioState,
   type TabKey,
@@ -40,6 +43,8 @@ export interface SetupTabProps {
   setAuthorsNoteDraft: (val: string) => void;
   keepTailDraft: number;
   warnKDraft: number;
+  canSendMessage: boolean;
+  sendToChat: SendToChatFn;
   callTool: CallToolFn;
   openInspector: (kind: 'card' | 'worldbook' | 'preset', id?: string) => Promise<void>;
   toggleLoreEntry: (
@@ -789,6 +794,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   setAuthorsNoteDraft,
   keepTailDraft,
   warnKDraft,
+  canSendMessage,
+  sendToChat,
   callTool,
   openInspector,
   toggleLoreEntry,
@@ -1856,44 +1863,81 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     <span className="tag">世界书 {camp.activeWorldbookIds.length} 本</span>
                     <span className="tag">玩家：{camp.userName || 'User'}</span>
                   </div>
-                  <div className="row" style={{ gap: 8, marginTop: 8, alignItems: 'center' }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>输出通道：</span>
-                    <div className="mode-pill">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        className={
-                          (state.config.outputMode || 'chat_inline') === 'chat_inline' ? 'active' : ''
-                        }
-                        onClick={() =>
-                          callTool('rp_app_update_campaign', {
-                            action: 'update_ui_config',
-                            outputMode: 'chat_inline',
-                          })
-                        }
-                      >
-                        主对话框流式（推荐）
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        className={state.config.outputMode === 'side_panel' ? 'active' : ''}
-                        onClick={() =>
-                          callTool('rp_app_update_campaign', {
-                            action: 'update_ui_config',
-                            outputMode: 'side_panel',
-                          })
-                        }
-                      >
-                        侧边栏阅读
-                      </button>
-                    </div>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      临时场外讨论请直接发 <code>/ooc 你的话</code>
+                  <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      主对话框逐字流式输出并自动同步右侧阅读器 · 临时 OOC 发 <code>/ooc 你的话</code> · 历史直跳发 <code>/sessions</code>
                     </span>
                   </div>
                 </div>
               </div>
+
+              {(state.campaignSessions?.length || 0) > 0 && (
+                <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-main)' }}>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>
+                      🗂 本剧目历史对话时间线（{state.campaignSessions!.length} 条）
+                    </strong>
+                    <button
+                      className="btn sm"
+                      disabled={busy}
+                      title="在主对话框输出带 conversation:// 链接的清单，点击即可直接跳转到对应历史对话"
+                      onClick={() =>
+                        canSendMessage
+                          ? sendToChat('/sessions')
+                          : copyText('/sessions', '已复制 /sessions，粘贴到左侧对话发送即可一键点击跳转')
+                      }
+                    >
+                      {canSendMessage ? '在对话中生成直跳链接' : '复制 /sessions 命令'}
+                    </button>
+                  </div>
+                  <div className="module-stack">
+                    {state.campaignSessions!.map((s) => {
+                      const floorSpan =
+                        s.firstFloor && s.lastFloor
+                          ? s.firstFloor === s.lastFloor
+                            ? `#${s.firstFloor}`
+                            : `#${s.firstFloor}–#${s.lastFloor}`
+                          : '0 楼';
+                      const isCurrentConv = state.activeTimelineId === s.conversationId;
+                      return (
+                        <div key={s.conversationId} className="session-map-row">
+                          <div style={{ flex: 1, minWidth: 140 }}>
+                            <div className="row" style={{ gap: 5 }}>
+                              <span className={`tag ${isCurrentConv ? 'gold' : ''}`}>
+                                第 {s.arcNumber} 段
+                              </span>
+                              <span className="tag">{floorSpan}</span>
+                              {s.totalUserTurns ? <span className="tag">{s.totalUserTurns} 轮</span> : null}
+                              {s.isFork && <span className="tag gold">🌿 Fork</span>}
+                              {isCurrentConv && <span className="tag gold">当前</span>}
+                              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                {formatShortTime(s.lastActiveAt)}
+                              </span>
+                            </div>
+                            {(s.lastSummary || s.firstUserMessage) && (
+                              <div className="snap-preview-snippet">
+                                {s.lastSummary || s.firstUserMessage}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            className="btn sm"
+                            title={`复制直跳链接：conversation://${s.conversationId}`}
+                            onClick={() =>
+                              copyText(
+                                `[${camp.name} · 第 ${s.arcNumber} 段 (${floorSpan})](conversation://${s.conversationId})`,
+                                '已复制直跳链接，粘贴到对话即可点击跳转',
+                              )
+                            }
+                          >
+                            复制链接
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

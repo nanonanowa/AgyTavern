@@ -54,6 +54,7 @@ function AgyTavernApp() {
   const [keepTailDraft, setKeepTailDraft] = useState(15);
   const [warnKDraft, setWarnKDraft] = useState(110);
   const [unfoldedFloors, setUnfoldedFloors] = useState<Record<number, boolean>>({});
+  const [collapsedPriorArcs, setCollapsedPriorArcs] = useState<Record<number, boolean>>({});
   const [activeNavKey, setActiveNavKey] = useState<string>('');
   const [flashNavKey, setFlashNavKey] = useState<string>('');
   const [hoveredDot, setHoveredDot] = useState<{
@@ -174,9 +175,11 @@ function AgyTavernApp() {
           (t) => `${t.conversationId}:${t.committedCount}:${t.lastFloor}`,
         ),
         storedArc: next.storedArcTurnCount || 0,
+        priorLen: next.priorArcTurns?.length || 0,
+        sessionsLen: next.campaignSessions?.length || 0,
         floors: next.totalFloorCount,
-        turnSig: turns
-          .map((t) => `${t.id}:${t.starred ? 1 : 0}:${t.folded ? 1 : 0}:${t.starNote?.length || 0}`)
+        turnSig: [...(next.priorArcTurns || []), ...turns]
+          .map((t) => `${t.id}:${t.starred ? 1 : 0}:${t.folded ? 1 : 0}:${t.starNote?.length || 0}:${t.game?.length || 0}`)
           .join(','),
         fontSize: next.config?.fontSizePx,
         lineHeight: next.config?.lineHeight,
@@ -341,6 +344,7 @@ function AgyTavernApp() {
       if (campId !== prev.campId) {
         setReaderSearch('');
         setReaderStarredOnly(false);
+        setCollapsedPriorArcs({});
       }
       prevFloorCtxRef.current = { campId, timelineId, count, lastId };
       return;
@@ -498,22 +502,28 @@ function AgyTavernApp() {
     ? substituteGreetingMacros(rawGreetingText, camp?.userName, state?.activeCard?.name)
     : '';
 
-  // Reader filtering (inline search + starred only)
+  // Reader continuity: keep ALL prior compacted arc turns + current arc turns in one seamless stream
+  const priorArcTurns = state?.priorArcTurns || [];
   const allCurrentTurns = state?.currentArcTurns || [];
+  const allReaderTurns = useMemo(
+    () => [...priorArcTurns, ...allCurrentTurns],
+    [priorArcTurns, allCurrentTurns],
+  );
   const starredInArcCount = useMemo(
-    () => allCurrentTurns.filter((t) => t.starred).length,
-    [allCurrentTurns],
+    () => allReaderTurns.filter((t) => t.starred).length,
+    [allReaderTurns],
   );
   const readerQuery = readerSearch.trim().toLowerCase();
   const isReaderFiltered = Boolean(readerQuery || readerStarredOnly);
 
   const filteredTurns = useMemo(() => {
-    if (!isReaderFiltered) return allCurrentTurns;
-    return allCurrentTurns.filter((t) => {
+    if (!isReaderFiltered) return allReaderTurns;
+    return allReaderTurns.filter((t) => {
       if (readerStarredOnly && !t.starred) return false;
       if (!readerQuery) return true;
       const hay = [
         `#${t.floor}`,
+        `第${t.arc}段`,
         t.userMessage,
         t.game,
         t.comment,
@@ -527,7 +537,7 @@ function AgyTavernApp() {
         .toLowerCase();
       return hay.includes(readerQuery);
     });
-  }, [allCurrentTurns, isReaderFiltered, readerStarredOnly, readerQuery]);
+  }, [allReaderTurns, isReaderFiltered, readerStarredOnly, readerQuery]);
 
   const showOpeningCard = Boolean(
     camp &&
@@ -538,7 +548,11 @@ function AgyTavernApp() {
   );
 
   const actualLastTurn =
-    allCurrentTurns.length > 0 ? allCurrentTurns[allCurrentTurns.length - 1] : null;
+    allCurrentTurns.length > 0
+      ? allCurrentTurns[allCurrentTurns.length - 1]
+      : priorArcTurns.length > 0
+        ? priorArcTurns[priorArcTurns.length - 1]
+        : null;
 
   // Triggered worldbook entries separated into constant vs dynamic
   const triggeredLore = state?.triggeredLore || [];
@@ -1074,44 +1088,6 @@ function AgyTavernApp() {
 
                             <div className="typo-divider" />
 
-                            <div className="typo-row">
-                              <span className="typo-label">输出通道</span>
-                              <div className="mode-pill">
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  className={
-                                    (state.config.outputMode || 'chat_inline') === 'chat_inline'
-                                      ? 'active'
-                                      : ''
-                                  }
-                                  title="主对话框逐字流式输出正文 + 底部轻量交互条（推荐）"
-                                  onClick={() =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'update_ui_config',
-                                      outputMode: 'chat_inline',
-                                    })
-                                  }
-                                >
-                                  主对话框流式
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  className={state.config.outputMode === 'side_panel' ? 'active' : ''}
-                                  title="经典模式：正文提交至右侧 AgyTavern 精装阅读器"
-                                  onClick={() =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'update_ui_config',
-                                      outputMode: 'side_panel',
-                                    })
-                                  }
-                                >
-                                  侧边栏阅读
-                                </button>
-                              </div>
-                            </div>
-
                             <label className="check-label typo-check">
                               <input
                                 type="checkbox"
@@ -1186,7 +1162,7 @@ function AgyTavernApp() {
                     </button>
                     {isReaderFiltered && (
                       <span className="tag gold" style={{ flexShrink: 0 }}>
-                        {filteredTurns.length}/{allCurrentTurns.length}
+                        {filteredTurns.length}/{allReaderTurns.length}
                       </span>
                     )}
                   </div>
@@ -1387,7 +1363,7 @@ function AgyTavernApp() {
                     </div>
                   )}
 
-                  {allCurrentTurns.length === 0 && (
+                  {allReaderTurns.length === 0 && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
                       <h3>▶ 准备就绪：如何开始这一局</h3>
                       <ol style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
@@ -1399,26 +1375,15 @@ function AgyTavernApp() {
                           在对话输入框左下角把 Agent 切换为 <strong><code>rp-director</code></strong>，选好模型，直接发送你的第一句行动或「开始吧」。
                         </li>
                         <li>
-                          点右侧 <strong><code>+ → Plugins → AgyTavern</code></strong> 展开本面板，即可边聊边看小说排版楼层并一键点选行动选项。
+                          正文将在主对话框逐字流式输出，并自动同步保留到本阅读器；临时场外交流直接发 <code>/ooc 你的话</code>，查历史对话发 <code>/sessions</code>。
                         </li>
                       </ol>
                     </div>
                   )}
 
-                  {state.handoffTail && state.handoffTail.length > 0 && (
-                    <div className="handoff-banner">
-                      <span>
-                        已自动衔接上次压缩保留的最近 <strong>{state.handoffTail.length}</strong> 轮原文
-                      </span>
-                      <button className="btn sm" onClick={() => setTab('logs')}>
-                        查看归档日志 →
-                      </button>
-                    </div>
-                  )}
-
-                  {isReaderFiltered && filteredTurns.length === 0 && allCurrentTurns.length > 0 && (
+                  {isReaderFiltered && filteredTurns.length === 0 && allReaderTurns.length > 0 && (
                     <div className="empty-state" style={{ padding: '22px 12px' }}>
-                      <p style={{ margin: '0 0 10px' }}>本段没有符合当前筛选条件的楼层。</p>
+                      <p style={{ margin: '0 0 10px' }}>没有符合当前筛选条件的楼层。</p>
                       <button
                         type="button"
                         className="btn sm"
@@ -1432,7 +1397,24 @@ function AgyTavernApp() {
                     </div>
                   )}
 
-                  {filteredTurns.map((turn) => {
+                  {(state.archivedTotalCount || 0) > priorArcTurns.length && (
+                    <div className="handoff-banner">
+                      <span>
+                        上方还有更早的 <strong>{(state.archivedTotalCount || 0) - priorArcTurns.length}</strong> 楼历史原文
+                      </span>
+                      <button className="btn sm" onClick={() => setTab('logs')}>
+                        去「归档日志」翻阅 →
+                      </button>
+                    </div>
+                  )}
+
+                  {filteredTurns.map((turn, idx) => {
+                    const prevTurn = idx > 0 ? filteredTurns[idx - 1] : null;
+                    const isPriorArc = turn.arc < camp.arcNumber;
+                    const isArcCollapsed = !isReaderFiltered && isPriorArc && Boolean(collapsedPriorArcs[turn.arc]);
+                    const startsNewArc = prevTurn ? prevTurn.arc !== turn.arc : isPriorArc;
+                    const arcTurnCount = allReaderTurns.filter((t) => t.arc === turn.arc).length;
+
                     const isLast = actualLastTurn?.id === turn.id;
                     const isTempUnfolded = Boolean(turn.folded && unfoldedFloors[turn.floor]);
                     const isFolded = Boolean(turn.folded && !unfoldedFloors[turn.floor]);
@@ -1441,15 +1423,44 @@ function AgyTavernApp() {
                       turn.commentLabel || state.activePreset?.commentLabel || '💬 导演备注';
 
                     return (
-                      <div
-                        key={turn.id}
-                        ref={(el) => {
-                          floorElsRef.current[`floor-${turn.floor}`] = el;
-                        }}
-                        className={`floor-card ${turn.mode === 'chat' ? 'ooc-floor' : ''} ${
-                          turn.starred ? 'starred-floor' : ''
-                        } ${flashNavKey === `floor-${turn.floor}` ? 'flash-target' : ''}`}
-                      >
+                      <React.Fragment key={turn.id}>
+                        {startsNewArc && (
+                          <div className="arc-divider">
+                            <span>
+                              ✦{' '}
+                              {isPriorArc
+                                ? `第 ${turn.arc} 段（已压缩归档 · ${arcTurnCount} 楼）`
+                                : `第 ${turn.arc} 段（当前活跃段${
+                                    state.handoffTail && state.handoffTail.length > 0
+                                      ? ` · 已衔接最近 ${state.handoffTail.length} 轮原文`
+                                      : ''
+                                  }）`}
+                            </span>
+                            {isPriorArc && !isReaderFiltered && (
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={() =>
+                                  setCollapsedPriorArcs((prev) => ({
+                                    ...prev,
+                                    [turn.arc]: !prev[turn.arc],
+                                  }))
+                                }
+                              >
+                                {isArcCollapsed ? `展开第 ${turn.arc} 段` : '收起本段'}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {!isArcCollapsed && (
+                          <div
+                            ref={(el) => {
+                              floorElsRef.current[`floor-${turn.floor}`] = el;
+                            }}
+                            className={`floor-card ${turn.mode === 'chat' ? 'ooc-floor' : ''} ${
+                              turn.starred ? 'starred-floor' : ''
+                            } ${flashNavKey === `floor-${turn.floor}` ? 'flash-target' : ''}`}
+                          >
                         <div className="floor-header">
                           <div className="floor-meta">
                             <span className="tag gold">#{turn.floor}</span>
@@ -1688,9 +1699,25 @@ function AgyTavernApp() {
                             )}
                           </>
                         )}
-                      </div>
+                          </div>
+                        )}
+                      </React.Fragment>
                     );
                   })}
+                  {priorArcTurns.length > 0 && allCurrentTurns.length === 0 && (
+                    <div className="arc-ready-banner">
+                      <div>
+                        <strong>✦ 第 {camp.arcNumber - 1} 段已压缩归档，现已进入第 {camp.arcNumber} 段</strong>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
+                          在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带新版 6 维档案
+                          {state.handoffTail && state.handoffTail.length > 0
+                            ? ` + 最近 ${state.handoffTail.length} 轮原文`
+                            : ''}
+                          ），新楼层将直接续接在下方。
+                        </div>
+                      </div>
+                    </div>
+                  )}
                   <div ref={readerEndRef} />
                 </>
               )}
@@ -1740,6 +1767,8 @@ function AgyTavernApp() {
               setAuthorsNoteDraft={setAuthorsNoteDraft}
               keepTailDraft={keepTailDraft}
               warnKDraft={warnKDraft}
+              canSendMessage={canSendMessage}
+              sendToChat={sendToChat}
               callTool={callTool}
               openInspector={openInspector}
               toggleLoreEntry={toggleLoreEntry}

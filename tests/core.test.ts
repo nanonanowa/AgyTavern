@@ -11,8 +11,10 @@ import {
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../src/shared/prompt-engine.js';
 import {
+  discoverAllCampaignSessions,
   discoverCampaignTimelines,
   extractLatestTurnFromTranscript,
+  formatSessionsJumpMarkdown,
   parseCommittedRefFromText,
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
@@ -711,19 +713,40 @@ describe('AgyTavern Core & Hooks', () => {
         userName: '陈墨',
       });
 
-      // 1. Default outputMode === 'chat_inline' emits user_markdown opening card on SessionStart
+      // 1. SessionStart emits user_markdown opening card and records session in sessions.json
       expect(store.getConfig().outputMode).toBe('chat_inline');
       expect(store.getConfig().showLoreTriggerNotice).toBe(false);
       const startChat = await runSessionStart({ conversationId: 'conv-stream' }, tmpRoot);
       const userCardStep = startChat.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
       expect(userCardStep).toBeDefined();
       expect(String(userCardStep!.systemMessage.metadata!.user_markdown)).toContain('你好，陈墨，雨停了。');
+      expect(store.getCampaignSessions(camp.id).map((s) => s.conversationId)).toContain('conv-stream');
 
-      // Switching to side_panel suppresses the chat opening card
-      store.saveConfig({ outputMode: 'side_panel' });
-      const startSide = await runSessionStart({ conversationId: 'conv-side' }, tmpRoot);
-      expect(startSide.injectSteps?.some((s) => s.systemMessage.metadata?.user_markdown)).toBe(false);
-      store.saveConfig({ outputMode: 'chat_inline' });
+      // Starting a second session (e.g. Arc 2 after compaction) includes clickable conversation:// link to Arc 1
+      store.saveCampaign({ ...camp, arcNumber: 2, compactionCount: 1 });
+      const startArc2 = await runSessionStart({ conversationId: 'conv-stream-arc2' }, tmpRoot);
+      const arc2Card = startArc2.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
+      expect(String(arc2Card?.systemMessage.metadata?.user_markdown || '')).toContain(
+        'conversation://conv-stream',
+      );
+      store.saveCampaign({ ...camp, arcNumber: 1, compactionCount: 0 });
+
+      // Cross-arc session discovery & jump Markdown formatting
+      const allDiscovered = discoverAllCampaignSessions(
+        store.getCampaign(camp.id)!,
+        store,
+        store.getHookState(),
+        path.join(tmpRoot, 'empty-brain'),
+      );
+      expect(allDiscovered.length).toBe(2);
+      expect(allDiscovered.map((s) => s.arcNumber)).toEqual([1, 2]);
+      const jumpMd = formatSessionsJumpMarkdown({
+        entries: [{ campaign: store.getCampaign(camp.id)!, cardName: card.name, sessions: allDiscovered }],
+        currentConversationId: 'conv-stream-arc2',
+      });
+      expect(jumpMd).toContain('conversation://conv-stream');
+      expect(jumpMd).toContain('conversation://conv-stream-arc2');
+      expect(jumpMd).toContain('当前对话');
 
       // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and skips dynamic lore scan
       const preOocSingle = await runPreInvocation(

@@ -25,8 +25,10 @@ import {
   SIX_DIM_ARCHIVE_TEMPLATE,
 } from '../shared/prompt-engine.js';
 import {
+  discoverAllCampaignSessions,
   discoverCampaignTimelines,
   extractLatestTurnFromTranscript,
+  formatSessionsJumpMarkdown,
   projectArcTurnsForTimeline,
   type CampaignTimelineSummary,
   type LiveTranscriptTelemetry,
@@ -419,6 +421,9 @@ function buildStatePayload(
     activeCard,
     activeWorldbooks,
   );
+  const campaignSessions = activeCampaign
+    ? discoverAllCampaignSessions(activeCampaign, store, hookState)
+    : [];
 
   const fallbackEstimatedTokens = activeCampaign
     ? estimateArcContextTokens(staticChars, currentArcTurns, handoffTail)
@@ -452,9 +457,11 @@ function buildStatePayload(
     presets,
     personas,
     arcNumbers,
+    priorArcTurns: archivedTurns.slice(-150),
     currentArcTurns,
     storedArcTurnCount,
     timelines: timelineInfo?.timelines || [],
+    campaignSessions,
     activeTimelineId,
     totalFloorCount: archivedTurns.length + currentArcTurns.length,
     archivedTotalCount: archivedTurns.length,
@@ -692,6 +699,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {},
+      },
+      _meta: { 'antigravity/alwaysLoad': true },
+    },
+    {
+      name: 'rp_list_sessions',
+      description:
+        'List all Antigravity conversations linked to the active campaign (or all campaigns) grouped by compaction arc and Fork branches, returning clickable conversation:// jump links.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: { type: 'string', description: 'Optional specific campaign ID (defaults to active campaign).' },
+          allCampaigns: { type: 'boolean', description: 'If true, list sessions across every saved campaign.' },
+        },
       },
       _meta: { 'antigravity/alwaysLoad': true },
     },
@@ -1071,10 +1091,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const rawGame = rawGameArg || captured?.streamedProse || '';
         const rawUserMsg = String(args.userMessage || '').trim() || captured?.userMessage || '';
 
-        if (!rawGame && outputMode === 'side_panel') {
-          throw new Error('`game` 正文不能为空（当前处于侧边栏精装阅读模式）');
-        }
-
         const baseDraft = {
           mode,
           userMessage: rawUserMsg,
@@ -1129,6 +1145,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         });
         if (timelineInfo.activeTimeline) {
           recordPendingCommit(timelineInfo.activeTimeline.conversationId, turn.id);
+          store.upsertCampaignSession(camp.id, {
+            conversationId: timelineInfo.activeTimeline.conversationId,
+            arcNumber: camp.arcNumber,
+            transcriptPath: timelineInfo.activeTimeline.transcriptPath,
+            lastFloor: turn.floor,
+            lastActiveAt: new Date().toISOString(),
+            ...(turn.status?.summary ? { lastSummary: turn.status.summary } : {}),
+          });
         }
         invalidateDataWarningsCache();
 
@@ -1296,6 +1320,56 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
         return {
           content: [{ type: 'text', text }],
+        };
+      }
+
+      case 'rp_list_sessions': {
+        const cfg = store.getConfig();
+        const hookState = store.getHookState();
+        const cardsById = new Map(store.listCards().map((c) => [c.id, c.name]));
+        const allCamps = store.listCampaigns();
+        const requestedId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+        const targetCamps =
+          args.allCampaigns === true
+            ? allCamps
+            : requestedId
+              ? allCamps.filter((c) => c.id === requestedId)
+              : cfg.activeCampaignId
+                ? allCamps.filter((c) => c.id === cfg.activeCampaignId)
+                : allCamps.slice(0, 1);
+
+        const entries = targetCamps.map((c) => {
+          const sessions = discoverAllCampaignSessions(c, store, hookState);
+          // Persist newly discovered sessions so history survives even if old brain logs rotate
+          if (sessions.length > 0) {
+            store.saveCampaignSessions(c.id, sessions);
+          }
+          return {
+            campaign: c,
+            cardName: cardsById.get(c.cardId) || c.cardId || '未知角色卡',
+            sessions,
+          };
+        });
+
+        const activeCamp = targetCamps[0];
+        const activeTimelineId = activeCamp
+          ? resolveCampaignTimeline(activeCamp).activeTimeline?.conversationId
+          : undefined;
+        const markdown = formatSessionsJumpMarkdown({
+          entries,
+          currentConversationId: activeTimelineId,
+        });
+        return {
+          content: [{ type: 'text', text: markdown }],
+          structuredContent: {
+            sessionsByCampaign: entries.map((e) => ({
+              campaignId: e.campaign.id,
+              campaignName: e.campaign.name,
+              cardName: e.cardName,
+              arcNumber: e.campaign.arcNumber,
+              sessions: e.sessions,
+            })),
+          },
         };
       }
 

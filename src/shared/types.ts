@@ -69,6 +69,21 @@ export interface ArchiveSnapshotInfo {
   preview: string;
 }
 
+export interface CampaignSessionRecord {
+  conversationId: string;
+  arcNumber: number;
+  transcriptPath?: string;
+  createdAt: string;
+  lastActiveAt: string;
+  firstFloor?: number | null;
+  lastFloor?: number | null;
+  committedCount?: number;
+  totalUserTurns?: number;
+  firstUserMessage?: string;
+  lastSummary?: string;
+  isFork?: boolean;
+}
+
 export interface TriggeredLoreRecord {
   key: string;
   comment: string;

@@ -138,6 +138,13 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
     return diffResult.lines.filter((l) => l.type !== 'same');
   }, [diffResult.lines, diffChangesOnly]);
 
+  const normalizedEditor = archiveEditor.trim();
+  const normalizedActive = (state.archive || '').trim();
+  const hasPendingDraft = Boolean(state.archiveDraft?.trim());
+  const hasArchiveChanges =
+    Boolean(normalizedEditor) &&
+    (hasPendingDraft || normalizedEditor !== normalizedActive);
+
   const snapshots = state.archiveSnapshots || [];
   const activeTasteDraft = tasteScope === 'campaign' ? campaignTasteDraft : globalTasteDraft;
   const setActiveTasteDraft = (val: string) => {
@@ -377,7 +384,8 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
         <div className="row" style={{ marginTop: 10, justifyContent: 'space-between' }}>
           <button
             className="btn"
-            disabled={busy || !camp || !archiveEditor.trim()}
+            disabled={busy || !camp || !hasArchiveChanges}
+            title={hasArchiveChanges ? '保存修改后的档案并继续留在当前对话' : '档案内容与当前生效版本一致，暂无变动'}
             onClick={() =>
               callTool('rp_app_commit_archive', {
                 archiveMarkdown: archiveEditor,
@@ -391,7 +399,8 @@ export const ArchiveTab: React.FC<ArchiveTabProps> = ({
           </button>
           <button
             className="btn primary"
-            disabled={busy || !camp || !archiveEditor.trim()}
+            disabled={busy || !camp || !hasArchiveChanges}
+            title={hasArchiveChanges ? '归档新版档案、截取尾部原文并推进至下一段' : '档案内容与当前生效版本一致，暂无变动'}
             onClick={() =>
               callTool('rp_app_commit_archive', {
                 archiveMarkdown: archiveEditor,

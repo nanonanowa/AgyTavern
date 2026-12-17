@@ -1882,6 +1882,43 @@ details.comment-details[open] summary.comment-label::before {
   margin: 0 2px;
 }
 
+.arc-divider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px dashed var(--border-main);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.arc-ready-banner {
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px dashed var(--accent);
+  font-size: 12.5px;
+  color: var(--text-main);
+}
+
+.session-map-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border-main);
+  font-size: 12px;
+}
+
 @media (max-width: 480px) {
   .main-scroll {
     padding: 10px;

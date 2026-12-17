@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CampaignMeta, HookRuntimeState, StoryTurn } from './types.js';
+import type {
+  CampaignMeta,
+  CampaignSessionRecord,
+  HookRuntimeState,
+  StoryTurn,
+} from './types.js';
+import type { TavernStore } from './storage.js';
 
 export interface CommittedTurnRef {
   turnId?: string;
@@ -165,20 +171,227 @@ export function readTranscriptTelemetry(
   }
 }
 
-function transcriptMatchesCampaignArc(transcriptFile: string, campaign: CampaignMeta): boolean {
+function parseCampaignArcFromTranscriptHead(
+  transcriptFile: string,
+  campaignName: string,
+): number | null {
   try {
-    // Only inspect the first 12KB of transcript.jsonl to find the SessionStart banner
     const fd = fs.openSync(transcriptFile, 'r');
     const buf = Buffer.alloc(12288);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
     const head = buf.subarray(0, bytesRead).toString('utf8');
-    // Match both current "第 N 段" and legacy "第 N 幕" headers
-    const prefix = `[AgyTavern · 当前剧目：${campaign.name} | 第 ${campaign.arcNumber} `;
-    return head.includes(prefix);
+    const marker = `[AgyTavern · 当前剧目：${campaignName} | 第 `;
+    const pos = head.indexOf(marker);
+    if (pos === -1) return null;
+    const tail = head.slice(pos + marker.length, pos + marker.length + 24);
+    const m = tail.match(/^(\d+)\s*[段幕]/);
+    return m ? Number(m[1]) : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function transcriptMatchesCampaignArc(transcriptFile: string, campaign: CampaignMeta): boolean {
+  return parseCampaignArcFromTranscriptHead(transcriptFile, campaign.name) === campaign.arcNumber;
+}
+
+function extractFirstUserSnippet(transcriptFile: string): string {
+  try {
+    const fd = fs.openSync(transcriptFile, 'r');
+    const buf = Buffer.alloc(16384);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const head = buf.subarray(0, bytesRead).toString('utf8');
+    for (const line of head.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
+          const clean = stripUserRequestTag(obj.content).replace(/\s+/g, ' ').trim();
+          if (clean) return clean.slice(0, 60);
+        }
+      } catch {
+        // partial last line in 16KB slice
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+/**
+ * Discover ALL Antigravity conversations belonging to a campaign across EVERY arc
+ * (before & after every compaction, plus all Fork branches), merging persisted
+ * `sessions.json`, `hook-state.json`, and ~/.gemini/antigravity/brain/* transcripts.
+ */
+export function discoverAllCampaignSessions(
+  campaign: CampaignMeta,
+  store: TavernStore,
+  hookState: HookRuntimeState,
+  brainRootOverride?: string,
+): CampaignSessionRecord[] {
+  const persisted = store.getCampaignSessions(campaign.id);
+  const byConv = new Map<
+    string,
+    { arcNumber: number; transcriptPath?: string; persisted?: CampaignSessionRecord }
+  >();
+
+  // 1. Seed from persisted sessions.json
+  for (const rec of persisted) {
+    if (!rec.conversationId) continue;
+    byConv.set(rec.conversationId, {
+      arcNumber: rec.arcNumber || 1,
+      transcriptPath: resolveTranscriptPath(rec.transcriptPath, rec.conversationId) || rec.transcriptPath,
+      persisted: rec,
+    });
+  }
+
+  // 2. Merge hook-state.json entries across ALL arcs of this campaign
+  for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
+    if (meta.campaignId !== campaign.id) continue;
+    const fp = resolveTranscriptPath(meta.transcriptPath, convId) || undefined;
+    const existing = byConv.get(convId);
+    byConv.set(convId, {
+      arcNumber: meta.arcNumber || existing?.arcNumber || 1,
+      transcriptPath: fp || existing?.transcriptPath,
+      persisted: existing?.persisted,
+    });
+  }
+
+  // 3. Scan brainRoot for any legacy or freshly Forked conversations matching this campaign
+  const brainDir =
+    brainRootOverride ?? path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  if (fs.existsSync(brainDir)) {
+    try {
+      const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const convId = entry.name;
+        const fp = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+        if (!fs.existsSync(fp)) continue;
+        const matchedArc = parseCampaignArcFromTranscriptHead(fp, campaign.name);
+        if (matchedArc === null) continue;
+        const existing = byConv.get(convId);
+        byConv.set(convId, {
+          arcNumber: existing?.arcNumber || matchedArc,
+          transcriptPath: fp,
+          persisted: existing?.persisted,
+        });
+      }
+    } catch {
+      // ignore unreadable brain dir
+    }
+  }
+
+  // Group stored turns by arc for floor range & summary enrichment
+  const turnsByArc = new Map<number, StoryTurn[]>();
+  for (const arc of store.listArcNumbers(campaign.id)) {
+    turnsByArc.set(arc, store.readArcTurns(campaign.id, arc));
+  }
+
+  const results: CampaignSessionRecord[] = [];
+  for (const [convId, info] of byConv.entries()) {
+    const tel = info.transcriptPath ? readTranscriptTelemetry(info.transcriptPath, convId) : null;
+    const arcTurns = turnsByArc.get(info.arcNumber) || [];
+    const projected = tel
+      ? projectArcTurnsForTimeline(arcTurns, tel.committedRefs)
+      : arcTurns.filter((t) => t.conversationId === convId);
+    const firstTurn = projected[0];
+    const lastTurn = projected[projected.length - 1];
+
+    let createdAt = info.persisted?.createdAt || '';
+    let lastActiveAt = info.persisted?.lastActiveAt || '';
+    if (info.transcriptPath && fs.existsSync(info.transcriptPath)) {
+      try {
+        const st = fs.statSync(info.transcriptPath);
+        if (!createdAt) createdAt = new Date(st.birthtimeMs || st.ctimeMs || st.mtimeMs).toISOString();
+        lastActiveAt = new Date(st.mtimeMs).toISOString();
+      } catch {
+        // ignore stat errors
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const firstUserMessage =
+      info.persisted?.firstUserMessage ||
+      (info.transcriptPath ? extractFirstUserSnippet(info.transcriptPath) : '') ||
+      firstTurn?.userMessage?.replace(/\s+/g, ' ').slice(0, 60) ||
+      '';
+    const lastSummary =
+      lastTurn?.status?.summary ||
+      lastTurn?.status?.location ||
+      info.persisted?.lastSummary ||
+      '';
+
+    results.push({
+      conversationId: convId,
+      arcNumber: info.arcNumber,
+      ...(info.transcriptPath ? { transcriptPath: info.transcriptPath } : {}),
+      createdAt: createdAt || nowIso,
+      lastActiveAt: lastActiveAt || createdAt || nowIso,
+      firstFloor: firstTurn ? firstTurn.floor : info.persisted?.firstFloor ?? null,
+      lastFloor: lastTurn ? lastTurn.floor : info.persisted?.lastFloor ?? null,
+      committedCount: projected.length || info.persisted?.committedCount || 0,
+      totalUserTurns: tel?.totalUserTurns ?? info.persisted?.totalUserTurns ?? 0,
+      ...(firstUserMessage ? { firstUserMessage } : {}),
+      ...(lastSummary ? { lastSummary } : {}),
+    });
+  }
+
+  // Sort by arcNumber ascending, then earliest createdAt ascending; mark subsequent sessions in same arc as Fork branches
+  results.sort(
+    (a, b) => a.arcNumber - b.arcNumber || a.createdAt.localeCompare(b.createdAt),
+  );
+  const seenArcCount = new Map<number, number>();
+  for (const r of results) {
+    const prev = seenArcCount.get(r.arcNumber) || 0;
+    if (prev > 0) r.isFork = true;
+    seenArcCount.set(r.arcNumber, prev + 1);
+  }
+  return results;
+}
+
+export function formatSessionsJumpMarkdown(params: {
+  entries: Array<{
+    campaign: CampaignMeta;
+    cardName: string;
+    sessions: CampaignSessionRecord[];
+  }>;
+  currentConversationId?: string;
+}): string {
+  const { entries, currentConversationId } = params;
+  const nonEmpty = entries.filter((e) => e.sessions.length > 0);
+  if (nonEmpty.length === 0) {
+    return '暂未记录到已关联的剧目历史对话（新开一条 `rp-director` 对话后会自动登记）。';
+  }
+
+  const lines: string[] = ['### 🗂 AgyTavern 剧目历史对话索引（点击直跳）', ''];
+  for (const { campaign, cardName, sessions } of nonEmpty) {
+    lines.push(`#### ${campaign.name}（角色卡：${cardName} · 当前第 ${campaign.arcNumber} 段）`);
+    for (const s of sessions) {
+      const floorSpan =
+        s.firstFloor && s.lastFloor
+          ? s.firstFloor === s.lastFloor
+            ? `#${s.firstFloor}`
+            : `#${s.firstFloor}–#${s.lastFloor}`
+          : '0 楼';
+      const branchLabel = s.isFork ? ' · 🌿 Fork 分支' : '';
+      const curLabel =
+        currentConversationId && s.conversationId === currentConversationId ? ' · **当前对话**' : '';
+      const timeLabel = s.lastActiveAt ? s.lastActiveAt.slice(0, 16).replace('T', ' ') : '';
+      const hint = s.lastSummary || s.firstUserMessage || '';
+      const linkText = `第 ${s.arcNumber} 段（${floorSpan} · ${s.totalUserTurns || 0} 轮）`;
+      lines.push(
+        `- [${linkText}](conversation://${s.conversationId})${branchLabel}${curLabel}${
+          timeLabel ? ` — ${timeLabel}` : ''
+        }${hint ? ` · ${hint}` : ''}`,
+      );
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim();
 }
 
 /**

@@ -25,6 +25,7 @@ tools:
 ## 常用 Studio MCP 工具（直接调用）
 
 - `rp_inspect_campaign_index`：剧目全景雷达，快速查看剧目分段范围、⭐ 收藏楼层及 `starNote`、OOC 讨论楼层分布与档案状态（调优与 `/extract-taste` 优先调用）。
+- `rp_list_sessions`：列出当前或全部剧目各压缩段及 Fork 分支对应的 `conversationId` 与 `[...](conversation://<id>)` 直跳链接；需要批量整理左侧栏对话时，可配合内置 `conversations` 技能调用 `ConversationService/UpdateConversation` 为每个压缩段自动重命名标题（如 `【剧目名】第 1 段 (#1–#32)`）或归档已压缩旧段。
 - `rp_recall_floors`：精准回溯原楼层；支持**多段楼层坐标**（如 `[[17, 19], 42]`）、**中英文 BM25 关键词检索**，以及按 `starredOnly` / `mode` / `arc` 过滤。
 - `rp_search_lore`：检索当前角色卡内嵌与挂载世界书词条。
 - `rp_read_reference`：读取 `data/references/` 下的参考小说、设定集与章节大纲（自动解码 UTF-8 / GBK / UTF-16，支持章节目录定位与分页阅读）。

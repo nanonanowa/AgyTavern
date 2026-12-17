@@ -39,8 +39,8 @@ export async function runPreInvocation(
   }
 
   const input = String(payload.lastUserInput || '').trim();
-  // Do not inject story tail rules when the user is explicitly running /rp-compact (or legacy /arc-compact)
-  if (/^\/(rp-compact|arc-compact)\b/i.test(input)) {
+  // Do not inject story tail rules when the user is explicitly running /rp-compact or /sessions
+  if (/^\/(rp-compact|arc-compact|sessions|history)\b/i.test(input)) {
     return {};
   }
 
@@ -232,6 +232,14 @@ export async function runPreInvocation(
   convState.triggeredLoreLog = existingLog;
   state.conversations[convId] = convState;
   store.saveHookState(state);
+  if (payload.conversationId) {
+    store.upsertCampaignSession(campaign.id, {
+      conversationId: payload.conversationId,
+      arcNumber: convState.arcNumber || campaign.arcNumber,
+      transcriptPath: payload.transcriptPath || convState.transcriptPath,
+      lastActiveAt: new Date().toISOString(),
+    });
+  }
 
   if (!tail.text.trim()) return {};
   const injectSteps: Array<{

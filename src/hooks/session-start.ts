@@ -5,6 +5,7 @@ import {
   substituteBasicMacros,
 } from '../shared/prompt-engine.js';
 import { runSessionStartProcessor } from '../shared/processor.js';
+import { discoverAllCampaignSessions } from '../shared/telemetry.js';
 
 interface SessionStartPayload {
   conversationId?: string;
@@ -89,6 +90,11 @@ export async function runSessionStart(
       ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
     };
     store.saveHookState(state);
+    store.upsertCampaignSession(campaign.id, {
+      conversationId: payload.conversationId,
+      arcNumber: campaign.arcNumber,
+      transcriptPath: payload.transcriptPath,
+    });
   }
 
   if (chunks.length === 0) return {};
@@ -98,41 +104,58 @@ export async function runSessionStart(
     systemMessage: { systemMessage: chunk },
   }));
 
-  // In chat-first streaming mode, show a zero-token user-visible opening card (#0 greeting + campaign status)
-  if (outputMode === 'chat_inline') {
-    const vars = {
-      user: campaign.userName || 'User',
-      char: card?.name || campaign.name || 'Character',
-    };
-    const rawGreeting =
-      card && campaign.greetingIndex > 0 && card.alternateGreetings[campaign.greetingIndex - 1]
-        ? card.alternateGreetings[campaign.greetingIndex - 1]
-        : card?.firstMessage || '';
-    const greeting = rawGreeting.trim() ? substituteBasicMacros(rawGreeting.trim(), vars) : '';
-    const metaBadges = [
-      `剧目：**${campaign.name}**（第 ${campaign.arcNumber} 段）`,
-      preset ? `预设：${preset.name}` : '',
-      worldbooks.length > 0 ? `世界书：${worldbooks.length} 本` : '',
-      archiveMarkdown.trim()
-        ? `已衔接压缩档案 + 最近 ${handoffTail.length} 轮原文`
-        : '',
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    const cardLines = [
-      `✦ **AgyTavern 已就绪** — ${metaBadges}`,
-      `> 提示：默认剧场流式输出；临时场外聊天直接发 \`/ooc 你的话\`（单轮自动切回），\`/ooc on\` / \`/ooc off\` 持久切换；上下文变长时发 \`/rp-compact\`。`,
-    ];
-    if (greeting && handoffTail.length === 0) {
-      cardLines.push('', '---', '', `**#0 开场白 · ${vars.char}**`, '', greeting);
-    }
-    injectSteps.push({
-      systemMessage: {
-        systemMessage: '',
-        metadata: { user_markdown: cardLines.join('\n') },
-      },
-    });
+  // Zero-token user-visible opening card (#0 greeting + clickable prior-arc conversation links)
+  const vars = {
+    user: campaign.userName || 'User',
+    char: card?.name || campaign.name || 'Character',
+  };
+  const rawGreeting =
+    card && campaign.greetingIndex > 0 && card.alternateGreetings[campaign.greetingIndex - 1]
+      ? card.alternateGreetings[campaign.greetingIndex - 1]
+      : card?.firstMessage || '';
+  const greeting = rawGreeting.trim() ? substituteBasicMacros(rawGreeting.trim(), vars) : '';
+  const metaBadges = [
+    `剧目：**${campaign.name}**（第 ${campaign.arcNumber} 段）`,
+    preset ? `预设：${preset.name}` : '',
+    worldbooks.length > 0 ? `世界书：${worldbooks.length} 本` : '',
+    archiveMarkdown.trim()
+      ? `已衔接压缩档案 + 最近 ${handoffTail.length} 轮原文`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const allSessions = discoverAllCampaignSessions(campaign, store, store.getHookState());
+  const otherSessions = allSessions.filter((s) => s.conversationId !== payload.conversationId);
+  const historyLinks = otherSessions
+    .map((s) => {
+      const span =
+        s.firstFloor && s.lastFloor
+          ? s.firstFloor === s.lastFloor
+            ? `#${s.firstFloor}`
+            : `#${s.firstFloor}–#${s.lastFloor}`
+          : '0 楼';
+      const forkTag = s.isFork ? '·Fork' : '';
+      return `[第 ${s.arcNumber} 段${forkTag} (${span})](conversation://${s.conversationId})`;
+    })
+    .join(' · ');
+
+  const cardLines = [
+    `✦ **AgyTavern 已就绪** — ${metaBadges}`,
+    `> 提示：正文在主对话框流式输出并自动同步至右侧阅读器；临时场外交流发 \`/ooc 你的话\`；查看/跳转历史对话发 \`/sessions\`；上下文变长时发 \`/rp-compact\`。`,
+  ];
+  if (historyLinks) {
+    cardLines.push(`> 🗂 **本剧目历史对话（点击直跳）**：${historyLinks}`);
   }
+  if (greeting && handoffTail.length === 0) {
+    cardLines.push('', '---', '', `**#0 开场白 · ${vars.char}**`, '', greeting);
+  }
+  injectSteps.push({
+    systemMessage: {
+      systemMessage: '',
+      metadata: { user_markdown: cardLines.join('\n') },
+    },
+  });
 
   return { injectSteps };
 }

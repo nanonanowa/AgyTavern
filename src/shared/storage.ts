@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import type {
   ArchiveSnapshotInfo,
   CampaignMeta,
+  CampaignSessionRecord,
   CharacterCardData,
   GlobalConfig,
   HandoffTailTurn,
@@ -900,6 +901,58 @@ export class TavernStore {
       return `### 全局写作 Taste 锚点\n${globalText}\n\n### 本局专属 Taste 锚点\n${campaignText}`;
     }
     return globalText || campaignText;
+  }
+
+  // ---- Campaign Session Timeline Registry ----
+  getCampaignSessions(campaignId: string): CampaignSessionRecord[] {
+    if (!campaignId) return [];
+    const list = this.readJsonSafe<CampaignSessionRecord[]>(
+      path.join(this.campaignDir(campaignId), 'sessions.json'),
+      [],
+    );
+    return Array.isArray(list) ? list : [];
+  }
+
+  saveCampaignSessions(
+    campaignId: string,
+    sessions: CampaignSessionRecord[],
+  ): CampaignSessionRecord[] {
+    const clean = Array.isArray(sessions) ? sessions : [];
+    this.writeJsonAtomic(path.join(this.campaignDir(campaignId), 'sessions.json'), clean);
+    return clean;
+  }
+
+  upsertCampaignSession(
+    campaignId: string,
+    patch: Partial<CampaignSessionRecord> & { conversationId: string; arcNumber: number },
+  ): CampaignSessionRecord {
+    const now = new Date().toISOString();
+    const sessions = this.getCampaignSessions(campaignId);
+    const idx = sessions.findIndex((s) => s.conversationId === patch.conversationId);
+    const existing = idx !== -1 ? sessions[idx] : null;
+    const merged: CampaignSessionRecord = {
+      conversationId: patch.conversationId,
+      arcNumber: patch.arcNumber ?? existing?.arcNumber ?? 1,
+      transcriptPath: patch.transcriptPath || existing?.transcriptPath,
+      createdAt: existing?.createdAt || patch.createdAt || now,
+      lastActiveAt: patch.lastActiveAt || now,
+      firstFloor: patch.firstFloor !== undefined ? patch.firstFloor : existing?.firstFloor,
+      lastFloor: patch.lastFloor !== undefined ? patch.lastFloor : existing?.lastFloor,
+      committedCount:
+        patch.committedCount !== undefined ? patch.committedCount : existing?.committedCount,
+      totalUserTurns:
+        patch.totalUserTurns !== undefined ? patch.totalUserTurns : existing?.totalUserTurns,
+      firstUserMessage: patch.firstUserMessage || existing?.firstUserMessage,
+      lastSummary: patch.lastSummary || existing?.lastSummary,
+      isFork: patch.isFork !== undefined ? patch.isFork : existing?.isFork,
+    };
+    if (idx !== -1) {
+      sessions[idx] = merged;
+    } else {
+      sessions.push(merged);
+    }
+    this.saveCampaignSessions(campaignId, sessions);
+    return merged;
   }
 
   // ---- Hook Runtime State ----

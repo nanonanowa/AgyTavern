@@ -163,6 +163,21 @@ export interface DataWarningItem {
   message: string;
 }
 
+export interface CampaignSessionItem {
+  conversationId: string;
+  arcNumber: number;
+  transcriptPath?: string;
+  createdAt: string;
+  lastActiveAt: string;
+  firstFloor?: number | null;
+  lastFloor?: number | null;
+  committedCount?: number;
+  totalUserTurns?: number;
+  firstUserMessage?: string;
+  lastSummary?: string;
+  isFork?: boolean;
+}
+
 export interface StudioState {
   config: {
     activeCampaignId: string;
@@ -248,9 +263,11 @@ export interface StudioState {
   dataWarnings?: DataWarningItem[];
   archivedTotalCount?: number;
   arcNumbers: number[];
+  priorArcTurns?: TurnItem[];
   currentArcTurns: TurnItem[];
   storedArcTurnCount?: number;
   timelines?: TimelineSummary[];
+  campaignSessions?: CampaignSessionItem[];
   activeTimelineId?: string | null;
   totalFloorCount: number;
   archivedTurnsPreview: TurnItem[];
