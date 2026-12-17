@@ -258,6 +258,26 @@ export interface StudioState {
   } | null;
   activeBranch?: ActiveBranchInfo | null;
   branches?: BranchSummary[];
+  liveTurnEvent?: {
+    campaignId: string;
+    branchId: string;
+    conversationId?: string;
+    updatedAt: string;
+  } | null;
+  freshForkEvent?: {
+    campaignId: string;
+    branchId: string;
+    label?: string;
+    updatedAt: string;
+  } | null;
+  turnBeaconEvent?: {
+    campaignId: string;
+    branchId: string;
+    turnId?: string;
+    floor?: number;
+    updatedAt: string;
+    inCurrentArc?: boolean;
+  } | null;
   activeCard: {
     id: string;
     name: string;

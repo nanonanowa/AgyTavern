@@ -725,3 +725,71 @@ export function formatBranchTreeJumpMarkdown(params: {
   }
   return lines.join('\n').trim();
 }
+
+/**
+ * Resolve which campaign & branch a mounted inline turn-bar card belongs to.
+ * Supports both new turns carrying explicit `branchId`/`campaignId` and legacy turns
+ * matched via `turnId` lookup + `conversationId` / `arcNumber`.
+ */
+export function resolveBranchFromTurnBeacon(params: {
+  store: TavernStore;
+  turnId: string;
+  floor?: number;
+  arc?: number;
+  campaignId?: string;
+  branchId?: string;
+  conversationId?: string;
+  brainRootOverride?: string;
+}): { campaign: CampaignMeta; branch: CampaignBranch; floor: number } | null {
+  const { store, turnId, campaignId, branchId, conversationId, brainRootOverride } = params;
+  if (!turnId) return null;
+
+  const hookState = store.getHookState();
+  const candidates = campaignId
+    ? [store.getCampaign(campaignId)].filter((c): c is CampaignMeta => Boolean(c))
+    : store.listCampaigns();
+
+  for (const camp of candidates) {
+    if (branchId) {
+      const explicit = store.getBranch(camp.id, branchId);
+      if (explicit && explicit.id === branchId) {
+        return { campaign: camp, branch: explicit, floor: params.floor ?? 0 };
+      }
+    }
+
+    const allTurns = store.readAllTurns(camp.id);
+    const matchedTurn = allTurns.find((t) => t.id === turnId);
+    if (!matchedTurn && !conversationId) continue;
+
+    const branches = syncDiscoveredBranchesFromBrain(store, camp, hookState, brainRootOverride);
+    if (matchedTurn?.branchId) {
+      const byTurnBranch = branches.find((b) => b.id === matchedTurn.branchId);
+      if (byTurnBranch) {
+        return { campaign: camp, branch: byTurnBranch, floor: matchedTurn.floor };
+      }
+    }
+
+    const convKey = matchedTurn?.conversationId || conversationId;
+    if (convKey) {
+      const byConv = branches.find((b) => b.conversationId === convKey);
+      if (byConv) {
+        return {
+          campaign: camp,
+          branch: byConv,
+          floor: matchedTurn?.floor ?? params.floor ?? 0,
+        };
+      }
+    }
+
+    if (matchedTurn) {
+      const byArc =
+        branches.find((b) => b.id === `main_arc${matchedTurn.arc}`) ||
+        branches.find((b) => b.arcNumber === matchedTurn.arc) ||
+        branches[branches.length - 1];
+      if (byArc) {
+        return { campaign: camp, branch: byArc, floor: matchedTurn.floor };
+      }
+    }
+  }
+  return null;
+}

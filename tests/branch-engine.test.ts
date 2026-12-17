@@ -8,6 +8,7 @@ import {
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
   parseTranscriptHeaderMeta,
+  resolveBranchFromTurnBeacon,
   resolveOrRegisterConversationBranch,
 } from '../src/shared/branch-engine.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
@@ -562,5 +563,154 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     );
     expect(resTheaterAct.terminationBehavior).toBe('');
     expect(store.getCampaign(camp.id)!.mode).toBe('theater');
+  });
+
+  it('resolves turn-bar beacons for new/legacy turns and distinguishes scroll-up vs cross-arc switching', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-beacon-'));
+    const brainRoot = path.join(tmpRoot, 'mock-brain');
+    const store = new TavernStore(tmpRoot);
+    const card = store.saveCard({
+      id: 'card_beacon',
+      name: '信标测试卡',
+      description: 'desc',
+      personality: '',
+      scenario: '',
+      firstMessage: '开场白',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    const camp = store.createCampaign({ name: '信标测试局', cardId: card.id });
+
+    // Arc 1: t1, t2 (legacy style without branchId, only conversationId)
+    await runSessionStart({ conversationId: 'conv-b1' }, tmpRoot);
+    const t1 = store.appendTurn(
+      camp.id,
+      { mode: 'theater', userMessage: 'u1', game: 'g1', options: [], comment: '', conversationId: 'conv-b1' },
+      1,
+      1,
+    );
+    const t2 = store.appendTurn(
+      camp.id,
+      { mode: 'theater', userMessage: 'u2', game: 'g2', options: [], comment: '', conversationId: 'conv-b1' },
+      2,
+      1,
+    );
+    const arc1Header = `[AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id} | 分支:main_arc1]`;
+    const convB1Path = writeTranscript(brainRoot, 'conv-b1', arc1Header, [
+      { floor: 1, arc: 1, id: t1.id },
+      { floor: 2, arc: 1, id: t2.id },
+    ]);
+    store.saveBranch(camp.id, {
+      ...store.getBranch(camp.id, 'main_arc1')!,
+      conversationId: 'conv-b1',
+      transcriptPath: convB1Path,
+    });
+
+    // Compact to Arc 2 and add t3
+    store.commitArchiveAndAdvanceArc(camp.id, '# Arc 2 Archive', {
+      advanceArc: true,
+      branchId: 'main_arc1',
+      turnsOverride: [t1, t2],
+    });
+    await runSessionStart({ conversationId: 'conv-b2' }, tmpRoot);
+    const t3 = store.appendTurn(
+      camp.id,
+      {
+        mode: 'theater',
+        userMessage: 'u3',
+        game: 'g3',
+        options: [],
+        comment: '',
+        branchId: 'main_arc2',
+        conversationId: 'conv-b2',
+      },
+      3,
+      2,
+    );
+    const arc2Header = `[AgyTavern · 当前剧目：${camp.name} | 第 2 段 | id:${camp.id} | 分支:main_arc2]`;
+    const convB2Path = writeTranscript(brainRoot, 'conv-b2', arc2Header, [
+      { floor: 3, arc: 2, id: t3.id },
+    ]);
+    store.saveBranch(camp.id, {
+      ...store.getBranch(camp.id, 'main_arc2')!,
+      conversationId: 'conv-b2',
+      transcriptPath: convB2Path,
+    });
+
+    // Fork Arc 1 at t1 and add t2Fork
+    const convForkPath = writeTranscript(brainRoot, 'conv-bfork', arc1Header, [{ floor: 1, arc: 1, id: t1.id }], 2);
+    const forkReg = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: 'conv-bfork',
+      transcriptPath: convForkPath,
+      fallbackCampaignId: camp.id,
+      hookState: store.getHookState(),
+      brainRootOverride: brainRoot,
+    })!;
+    const t2Fork = store.appendTurn(
+      camp.id,
+      {
+        mode: 'theater',
+        userMessage: 'u2f',
+        game: 'g2f',
+        options: [],
+        comment: '',
+        branchId: forkReg.branch.id,
+        conversationId: 'conv-bfork',
+      },
+      2,
+      1,
+    );
+    writeTranscript(brainRoot, 'conv-bfork', arc1Header, [
+      { floor: 1, arc: 1, id: t1.id },
+      { floor: 2, arc: 1, id: t2Fork.id },
+    ]);
+
+    // 1. Legacy beacon without campaignId/branchId resolves via turnId + conversationId -> main_arc1
+    const r1 = resolveBranchFromTurnBeacon({
+      store,
+      turnId: t2.id,
+      brainRootOverride: brainRoot,
+    });
+    expect(r1?.branch.id).toBe('main_arc1');
+    expect(r1?.floor).toBe(2);
+
+    // 2. Beacon from Arc 2 turn resolves to main_arc2
+    const r2 = resolveBranchFromTurnBeacon({
+      store,
+      turnId: t3.id,
+      campaignId: camp.id,
+      branchId: 'main_arc2',
+      brainRootOverride: brainRoot,
+    });
+    expect(r2?.branch.id).toBe('main_arc2');
+
+    // 3. Beacon from Fork turn resolves to fork branch
+    const rFork = resolveBranchFromTurnBeacon({
+      store,
+      turnId: t2Fork.id,
+      brainRootOverride: brainRoot,
+    });
+    expect(rFork?.branch.id).toBe(forkReg.branch.id);
+
+    // 4. Scroll-up guard vs cross-arc switch invariant
+    const forkAnc = getBranchAncestryTurns({
+      store,
+      campaign: store.getCampaign(camp.id)!,
+      branch: forkReg.branch,
+    });
+    expect(forkAnc.currentArcTurns.some((t) => t.id === t1.id)).toBe(true);
+    const arc2Anc = getBranchAncestryTurns({
+      store,
+      campaign: store.getCampaign(camp.id)!,
+      branch: store.getBranch(camp.id, 'main_arc2')!,
+    });
+    expect(arc2Anc.currentArcTurns.some((t) => t.id === t2.id)).toBe(false);
+    expect(arc2Anc.priorArcTurns.some((t) => t.id === t2.id)).toBe(true);
   });
 });

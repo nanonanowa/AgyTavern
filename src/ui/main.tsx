@@ -81,6 +81,18 @@ function AgyTavernApp() {
   const prevDraftLenRef = useRef(0);
   const prevBranchIdRef = useRef('');
   const hasStateRef = useRef(false);
+  // Per-iframe isolated view context (prevents cross-tab branch clobbering across Antigravity's LRU aux_pane frames)
+  const viewCtxRef = useRef<{ campaignId: string; branchId: string }>({
+    campaignId: '',
+    branchId: '',
+  });
+  const mountedAtRef = useRef<number>(Date.now());
+  const becameVisibleAtRef = useRef<number>(Date.now());
+  const userPinnedBranchRef = useRef<boolean>(false);
+  const lastSeenTurnAtRef = useRef<string>('');
+  const lastSeenForkAtRef = useRef<string>('');
+  const lastSeenBeaconAtRef = useRef<string>('');
+  const snappingRef = useRef<boolean>(false);
 
   const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -157,9 +169,123 @@ function AgyTavernApp() {
       if (!isStudioState(next)) return;
       hasStateRef.current = true;
       setLoadPhase('ready');
+
+      const nextCampId = next.activeCampaign?.id || '';
+      const nextBranchId = next.activeBranch?.id || '';
+
+      // Helper to snap ONLY this currently visible iframe to a newly focused branch
+      const snapThisIframeTo = (
+        targetCampId: string,
+        targetBranchId: string,
+        toastMsg?: string,
+      ) => {
+        const app = appRef.current;
+        if (!app || snappingRef.current) return;
+        snappingRef.current = true;
+        viewCtxRef.current = { campaignId: targetCampId, branchId: targetBranchId };
+        app
+          .callServerTool({
+            name: 'rp_app_get_state',
+            arguments: {
+              ...(targetCampId ? { campaignId: targetCampId } : {}),
+              ...(targetBranchId ? { branchId: targetBranchId } : {}),
+            },
+          })
+          .then((res) => {
+            const sc = (res as McpToolResult)?.structuredContent;
+            if (isStudioState(sc)) {
+              applyIncomingState(sc, false);
+              if (toastMsg) showToast(toastMsg, 'info');
+            }
+          })
+          .catch(() => {
+            // ignore transient snap errors
+          })
+          .finally(() => {
+            snappingRef.current = false;
+          });
+      };
+
+      if (!isPoll) {
+        viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
+        if (next.liveTurnEvent?.updatedAt && !lastSeenTurnAtRef.current) {
+          lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
+        }
+        if (next.freshForkEvent?.updatedAt && !lastSeenForkAtRef.current) {
+          lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
+        }
+        if (next.turnBeaconEvent?.updatedAt && !lastSeenBeaconAtRef.current) {
+          lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
+        }
+      } else if (document.visibilityState === 'visible') {
+        const curView = viewCtxRef.current;
+        const becameVisAt = becameVisibleAtRef.current;
+
+        // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
+        if (
+          next.liveTurnEvent?.updatedAt &&
+          next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
+        ) {
+          lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
+          const evMs = Date.parse(next.liveTurnEvent.updatedAt);
+          if (
+            Number.isFinite(evMs) &&
+            evMs >= becameVisAt - 500 &&
+            (next.liveTurnEvent.branchId !== curView.branchId ||
+              next.liveTurnEvent.campaignId !== curView.campaignId)
+          ) {
+            snapThisIframeTo(next.liveTurnEvent.campaignId, next.liveTurnEvent.branchId);
+            return;
+          }
+        }
+
+        // Layer 3b: Brand-new Fork discovered right after clicking Fork
+        if (
+          next.freshForkEvent?.updatedAt &&
+          next.freshForkEvent.updatedAt !== lastSeenForkAtRef.current
+        ) {
+          lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
+          const evMs = Date.parse(next.freshForkEvent.updatedAt);
+          const isFreshFrame =
+            Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
+          const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 500;
+          if (
+            (isFreshFrame || happenedWhileVisible) &&
+            next.freshForkEvent.branchId !== curView.branchId
+          ) {
+            const lbl = next.freshForkEvent.label ? `「${next.freshForkEvent.label}」` : '';
+            snapThisIframeTo(
+              next.freshForkEvent.campaignId,
+              next.freshForkEvent.branchId,
+              `🌿 已自动切至新分支${lbl}`,
+            );
+            return;
+          }
+        }
+
+        // Layer 2: Trajectory turn-bar mount beacon (works across restarts & >5 conversations, ignores scroll-up ancestors!)
+        if (
+          next.turnBeaconEvent?.updatedAt &&
+          next.turnBeaconEvent.updatedAt !== lastSeenBeaconAtRef.current
+        ) {
+          lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
+          const evMs = Date.parse(next.turnBeaconEvent.updatedAt);
+          if (
+            Number.isFinite(evMs) &&
+            evMs >= becameVisAt - 3000 &&
+            !next.turnBeaconEvent.inCurrentArc &&
+            (next.turnBeaconEvent.branchId !== curView.branchId ||
+              next.turnBeaconEvent.campaignId !== curView.campaignId)
+          ) {
+            snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
+            return;
+          }
+        }
+      }
+
       const turns = next.currentArcTurns || [];
       const sig = JSON.stringify({
-        camp: next.activeCampaign?.id,
+        camp: nextCampId,
         arc: next.activeCampaign?.arcNumber,
         mode: next.activeCampaign?.mode,
         greeting: next.activeCampaign?.greetingIndex,
@@ -172,8 +298,9 @@ function AgyTavernApp() {
         warnTokenK: next.activeCampaign?.warnTokenK,
         pinnedTl: next.activeCampaign?.pinnedTimelineId || '',
         activeTl: next.activeTimelineId || '',
-        activeBr: next.activeBranch?.id || '',
+        activeBr: nextBranchId,
         activeBrLabel: next.activeBranch?.label || '',
+        liveTurnBr: next.liveTurnEvent?.branchId || '',
         branchesSig: (next.branches || [])
           .map(
             (b) =>
@@ -218,7 +345,6 @@ function AgyTavernApp() {
       if (isPoll && sig === syncSigRef.current) return;
       const prevDraftLen = prevDraftLenRef.current;
       const prevBranchId = prevBranchIdRef.current;
-      const nextBranchId = next.activeBranch?.id || '';
       prevDraftLenRef.current = next.archiveDraft?.length || 0;
       prevBranchIdRef.current = nextBranchId;
       syncSigRef.current = sig;
@@ -247,9 +373,43 @@ function AgyTavernApp() {
     async (name: string, args: Record<string, unknown> = {}): Promise<McpToolResult | null> => {
       const app = appRef.current;
       if (!app) return null;
+      const action = typeof args.action === 'string' ? args.action : '';
+      const isCampaignChange =
+        name === 'rp_app_update_campaign' &&
+        (action === 'switch' ||
+          action === 'create' ||
+          action === 'new_run' ||
+          action === 'delete_campaign');
+      if (name === 'rp_app_update_campaign' && action === 'switch_branch') {
+        userPinnedBranchRef.current = true;
+      } else if (isCampaignChange) {
+        userPinnedBranchRef.current = false;
+      }
+
+      // Automatically inject THIS iframe's isolated campaignId/branchId into rp_app_* calls
+      const scopedArgs: Record<string, unknown> = { ...args };
+      const curView = viewCtxRef.current;
+      const scopedTools = new Set([
+        'rp_app_get_state',
+        'rp_app_update_campaign',
+        'rp_app_toggle_floor_meta',
+        'rp_app_commit_archive',
+        'rp_app_archive_ops',
+        'rp_app_search_floors',
+        'rp_app_export_asset',
+      ]);
+      if (scopedTools.has(name) && !isCampaignChange) {
+        if (!('campaignId' in scopedArgs) && curView.campaignId) {
+          scopedArgs.campaignId = curView.campaignId;
+        }
+        if (!('branchId' in scopedArgs) && curView.branchId) {
+          scopedArgs.branchId = curView.branchId;
+        }
+      }
+
       setBusy(true);
       try {
-        const res = (await app.callServerTool({ name, arguments: args })) as McpToolResult;
+        const res = (await app.callServerTool({ name, arguments: scopedArgs })) as McpToolResult;
         if (res?.isError) {
           const msg = res.content?.[0]?.text || '服务器返回错误';
           showToast(msg.replace(/^Error:\s*/i, ''), 'error');
@@ -324,22 +484,52 @@ function AgyTavernApp() {
 
   useEffect(() => {
     if (!connected) return;
-    const timer = window.setInterval(async () => {
+    let visTimer: number | undefined;
+    const pollOnce = async () => {
       if (document.visibilityState === 'hidden') return;
       const app = appRef.current;
       if (!app) return;
       try {
+        const curView = viewCtxRef.current;
         const res = (await app.callServerTool({
           name: 'rp_app_get_state',
-          arguments: {},
+          arguments: {
+            ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
+            ...(curView.branchId ? { branchId: curView.branchId } : {}),
+          },
         })) as McpToolResult;
         const sc = res?.structuredContent;
         if (isStudioState(sc)) applyIncomingState(sc, true);
       } catch {
         // ignore transient poll errors
       }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        becameVisibleAtRef.current = Date.now();
+        if (visTimer !== undefined) window.clearTimeout(visTimer);
+        // Short 260ms delay so any sibling inline turn-bar mount beacon lands first
+        visTimer = window.setTimeout(() => {
+          void pollOnce();
+        }, 260);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    // Quick post-mount check so a sibling turn-bar beacon that lands right after cold open snaps in <1s
+    const mountTimer = window.setTimeout(() => {
+      void pollOnce();
+    }, 650);
+    const timer = window.setInterval(() => {
+      void pollOnce();
     }, 2500);
-    return () => window.clearInterval(timer);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (visTimer !== undefined) window.clearTimeout(visTimer);
+      window.clearTimeout(mountTimer);
+      window.clearInterval(timer);
+    };
   }, [connected, applyIncomingState]);
 
   useEffect(() => {

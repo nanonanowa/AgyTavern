@@ -1914,7 +1914,12 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                               {b.totalUserTurns > 0 && (
                                 <span className="tag">{b.totalUserTurns} 轮</span>
                               )}
-                              {b.isActive && <span className="tag gold">当前</span>}
+                              {b.isActive && <span className="tag gold">当前视图</span>}
+                              {state.liveTurnEvent?.branchId === b.id && (
+                                <span className="tag" style={{ color: 'var(--ok, #4ade80)' }}>
+                                  ● 最近发言
+                                </span>
+                              )}
                               {b.isPendingNext && !b.conversationId && (
                                 <span className="tag gold">待新对话续接</span>
                               )}

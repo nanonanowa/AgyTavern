@@ -31,12 +31,16 @@ interface TurnBarTurn {
   panels?: StoryPanel[];
   starred?: boolean;
   starNote?: string;
+  branchId?: string;
+  conversationId?: string;
 }
 
 interface TurnBarPayload {
   turn: TurnBarTurn;
+  campaignId?: string;
   campaignName: string;
   arcNumber: number;
+  branchId?: string;
   branchLabel?: string;
   outputMode: 'chat_inline' | 'side_panel';
   estimatedArcTokens: number;
@@ -52,7 +56,9 @@ const root = document.getElementById('root')!;
 const app = new App({ name: 'AgyTavern-TurnBar', version: '0.2.0' }, {});
 
 let payload: TurnBarPayload | null = null;
+let connected = false;
 let canSendMessage = false;
+let lastBeaconAt = 0;
 let busy = false;
 let sendingOptIdx: number | null = null;
 let editingNote = false;
@@ -128,6 +134,10 @@ async function toggleMeta(patch: { starred?: boolean; starNote?: string }) {
     const res = await app.callServerTool({
       name: 'rp_app_toggle_floor_meta',
       arguments: {
+        ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
+        ...(payload.branchId || payload.turn.branchId
+          ? { branchId: payload.branchId || payload.turn.branchId }
+          : {}),
         floor: payload.turn.floor,
         turnId: payload.turn.id,
         ...patch,
@@ -355,12 +365,44 @@ function render() {
   root.appendChild(wrap);
 }
 
+function emitTurnBeacon(reason: 'mount' | 'visible') {
+  if (!connected || !payload?.turn?.id) return;
+  if (document.visibilityState !== 'visible') return;
+  const now = Date.now();
+  if (now - lastBeaconAt < 1200) return;
+  lastBeaconAt = now;
+  const branchId = payload.branchId || payload.turn.branchId;
+  void app
+    .callServerTool({
+      name: 'rp_app_focus_from_turn',
+      arguments: {
+        turnId: payload.turn.id,
+        floor: payload.turn.floor,
+        arc: payload.turn.arc,
+        ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
+        ...(branchId ? { branchId } : {}),
+        ...(payload.turn.conversationId ? { conversationId: payload.turn.conversationId } : {}),
+        reason,
+      },
+    })
+    .catch(() => {
+      // ignore beacon errors silently
+    });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    emitTurnBeacon('visible');
+  }
+});
+
 // Register handlers BEFORE connect()
 app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: { turnBar?: TurnBarPayload } })?.structuredContent;
   if (sc?.turnBar) {
     payload = sc.turnBar;
     render();
+    emitTurnBeacon('mount');
   }
 };
 
@@ -372,12 +414,14 @@ app.onhostcontextchanged = (ctx) => {
 app
   .connect()
   .then(() => {
+    connected = true;
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
     canSendMessage = Boolean(caps?.message);
     render();
+    emitTurnBeacon('mount');
   })
   .catch((err) => {
     setToast(`初始化失败：${err instanceof Error ? err.message : String(err)}`, true);

@@ -35,6 +35,7 @@ import {
   buildBranchTreeSummaries,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
+  resolveBranchFromTurnBeacon,
   syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
@@ -92,6 +93,23 @@ const DATA_WARNINGS_TTL_MS = 5_000;
 // Short-lived in-memory guard so a turn committed milliseconds ago shows before transcript.jsonl flushes
 const PENDING_COMMIT_TTL_MS = 8_000;
 const pendingCommitsByConv = new Map<string, Array<{ turnId: string; at: number }>>();
+
+interface BranchFocusEvent {
+  campaignId: string;
+  branchId: string;
+  label?: string;
+  turnId?: string;
+  floor?: number;
+  conversationId?: string;
+  updatedAt: string;
+  atMs: number;
+}
+
+const FRESH_FORK_EVENT_TTL_MS = 120_000;
+const TURN_BEACON_EVENT_TTL_MS = 60_000;
+const TURN_BEACON_BURST_MS = 600;
+let latestFreshForkEvent: BranchFocusEvent | null = null;
+let latestTurnBeaconEvent: BranchFocusEvent | null = null;
 
 const DEFAULT_PERSONA_ROLE_PROMPT = [
   '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
@@ -316,14 +334,70 @@ function readTurnBarHtmlCached(): string {
   return html;
 }
 
+function resolveCampaignAndBranchForApp(args: Record<string, unknown>): {
+  campaign: CampaignMeta | null;
+  branch: CampaignBranch | null;
+} {
+  const cfg = store.getConfig();
+  const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+  const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
+  const campaign =
+    (reqCampId ? store.getCampaign(reqCampId) : null) ||
+    (cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null) ||
+    store.listCampaigns()[0] ||
+    null;
+  if (!campaign) return { campaign: null, branch: null };
+  const branch =
+    (reqBranchId ? store.getBranch(campaign.id, reqBranchId) : null) ||
+    store.getActiveBranch(campaign.id);
+  return { campaign, branch };
+}
+
+function resolveCampaignOrThrowForApp(args: Record<string, unknown>): {
+  campaign: CampaignMeta;
+  branch: CampaignBranch | null;
+} {
+  const { campaign, branch } = resolveCampaignAndBranchForApp(args);
+  if (!campaign) {
+    throw new Error('尚无激活的剧目（Campaign），请先在 AgyTavern 侧边栏导入角色卡并创建剧目。');
+  }
+  return { campaign, branch };
+}
+
 function buildStatePayload(
-  opts: { forceCatalogRefresh?: boolean; extraPendingTurnId?: string } = {},
+  opts: {
+    forceCatalogRefresh?: boolean;
+    extraPendingTurnId?: string;
+    campaignId?: string;
+    branchId?: string;
+  } = {},
 ) {
   const config = store.getConfig();
   const campaigns = store.listCampaigns();
-  let activeCampaign = config.activeCampaignId
-    ? store.getCampaign(config.activeCampaignId)
-    : campaigns[0] || null;
+  const reqCampId = opts.campaignId?.trim() || '';
+  const reqBranchId = opts.branchId?.trim() || '';
+  const nowMs = Date.now();
+
+  // Expire stale in-memory focus events
+  if (latestFreshForkEvent && nowMs - latestFreshForkEvent.atMs > FRESH_FORK_EVENT_TTL_MS) {
+    latestFreshForkEvent = null;
+  }
+  if (latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs > TURN_BEACON_EVENT_TTL_MS) {
+    latestTurnBeaconEvent = null;
+  }
+
+  let activeCampaign =
+    (reqCampId ? store.getCampaign(reqCampId) : null) ||
+    (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
+    campaigns[0] ||
+    null;
+
+  // Cold-mounted iframe (no explicit campaignId/branchId) can inherit a very recent turn beacon
+  if (!reqCampId && !reqBranchId && latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000) {
+    const beaconCamp = store.getCampaign(latestTurnBeaconEvent.campaignId);
+    if (beaconCamp) activeCampaign = beaconCamp;
+  }
+
   const cards = store.listCards();
   const worldbooks = store.listWorldbooks();
   const presets = store.listPresets();
@@ -339,11 +413,69 @@ function buildStatePayload(
 
   // Ensure branch DAG exists & sync any freshly Forked conversations from brain/
   if (activeCampaign) {
-    syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
+    const beforeIds = new Set(store.ensureBranches(activeCampaign.id).map((b) => b.id));
+    const afterBranches = syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
+    const newlyDiscoveredForks = afterBranches.filter(
+      (b) => !beforeIds.has(b.id) && b.kind === 'fork',
+    );
     activeCampaign = store.getCampaign(activeCampaign.id) || activeCampaign;
+    if (newlyDiscoveredForks.length > 0) {
+      const newestFork = newlyDiscoveredForks[newlyDiscoveredForks.length - 1];
+      const nowIso = new Date().toISOString();
+      latestFreshForkEvent = {
+        campaignId: activeCampaign.id,
+        branchId: newestFork.id,
+        label: newestFork.label,
+        conversationId: newestFork.conversationId,
+        updatedAt: nowIso,
+        atMs: Date.now(),
+      };
+      // Set default activeBranchId for brand-new iframes without disturbing existing mounted iframes
+      activeCampaign = store.saveCampaign({
+        ...activeCampaign,
+        activeBranchId: newestFork.id,
+      });
+    }
   }
 
-  const activeBranch = activeCampaign ? store.getActiveBranch(activeCampaign.id) : null;
+  // Respect per-iframe requested branchId first; for cold-mounted iframes, prefer very fresh beacon/fork
+  let activeBranch: CampaignBranch | null = null;
+  if (activeCampaign) {
+    if (reqBranchId) {
+      const requested = store.getBranch(activeCampaign.id, reqBranchId);
+      if (requested && requested.id === reqBranchId) {
+        activeBranch = requested;
+      }
+    }
+    if (
+      !activeBranch &&
+      !reqBranchId &&
+      latestFreshForkEvent &&
+      latestFreshForkEvent.campaignId === activeCampaign.id &&
+      nowMs - latestFreshForkEvent.atMs < 30_000
+    ) {
+      const fresh = store.getBranch(activeCampaign.id, latestFreshForkEvent.branchId);
+      if (fresh && fresh.id === latestFreshForkEvent.branchId) {
+        activeBranch = fresh;
+      }
+    }
+    if (
+      !activeBranch &&
+      !reqBranchId &&
+      latestTurnBeaconEvent &&
+      latestTurnBeaconEvent.campaignId === activeCampaign.id &&
+      nowMs - latestTurnBeaconEvent.atMs < 15_000
+    ) {
+      const fromBeacon = store.getBranch(activeCampaign.id, latestTurnBeaconEvent.branchId);
+      if (fromBeacon && fromBeacon.id === latestTurnBeaconEvent.branchId) {
+        activeBranch = fromBeacon;
+      }
+    }
+    if (!activeBranch) {
+      activeBranch = store.getActiveBranch(activeCampaign.id);
+    }
+  }
+
   const branches = activeCampaign
     ? buildBranchTreeSummaries({
         store,
@@ -440,6 +572,12 @@ function buildStatePayload(
       ? liveTelemetry.realContextTokens
       : fallbackEstimatedTokens;
 
+  const activeTurnCtx = store.getActiveTurnContext();
+  const beaconInCurrentArc = Boolean(
+    latestTurnBeaconEvent?.turnId &&
+      currentArcTurns.some((t) => t.id === latestTurnBeaconEvent!.turnId),
+  );
+
   return {
     config,
     campaigns,
@@ -457,6 +595,32 @@ function buildStatePayload(
         }
       : null,
     branches,
+    liveTurnEvent: activeTurnCtx
+      ? {
+          campaignId: activeTurnCtx.campaignId,
+          branchId: activeTurnCtx.branchId,
+          conversationId: activeTurnCtx.conversationId,
+          updatedAt: activeTurnCtx.updatedAt,
+        }
+      : null,
+    freshForkEvent: latestFreshForkEvent
+      ? {
+          campaignId: latestFreshForkEvent.campaignId,
+          branchId: latestFreshForkEvent.branchId,
+          label: latestFreshForkEvent.label,
+          updatedAt: latestFreshForkEvent.updatedAt,
+        }
+      : null,
+    turnBeaconEvent: latestTurnBeaconEvent
+      ? {
+          campaignId: latestTurnBeaconEvent.campaignId,
+          branchId: latestTurnBeaconEvent.branchId,
+          turnId: latestTurnBeaconEvent.turnId,
+          floor: latestTurnBeaconEvent.floor,
+          updatedAt: latestTurnBeaconEvent.updatedAt,
+          inCurrentArc: beaconInCurrentArc,
+        }
+      : null,
     activeCard: activeCard
       ? { ...activeCard, avatarDataUrl: store.getCardAvatarDataUrl(activeCard) }
       : null,
@@ -837,8 +1001,33 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     // ---- App-only tools (invisible to the model) ----
     {
       name: 'rp_app_get_state',
-      description: 'Return full AgyTavern state for the MCP App UI.',
-      inputSchema: { type: 'object', properties: {} },
+      description: 'Return full AgyTavern state for the MCP App UI (supports per-view campaignId & branchId isolation).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
+          forceRefresh: { type: 'boolean' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'rp_app_focus_from_turn',
+      description: 'Lightweight mount beacon fired by inline turn-bar cards so the side panel automatically follows the opened conversation even after restart.',
+      inputSchema: {
+        type: 'object',
+        required: ['turnId'],
+        properties: {
+          turnId: { type: 'string' },
+          floor: { type: 'number' },
+          arc: { type: 'number' },
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
+          conversationId: { type: 'string' },
+          reason: { type: 'string' },
+        },
+      },
       _meta: { ui: { visibility: ['app'] } },
     },
     {
@@ -929,6 +1118,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         required: ['floor'],
         properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
           floor: { type: 'number' },
           turnId: { type: 'string' },
           starred: { type: 'boolean' },
@@ -945,6 +1136,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         required: ['archiveMarkdown'],
         properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
           archiveMarkdown: { type: 'string' },
           advanceArc: { type: 'boolean' },
           keepTailTurns: { type: 'number' },
@@ -973,6 +1166,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         required: ['action'],
         properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
           action: {
             type: 'string',
             enum: ['discard_draft', 'read_snapshot', 'restore_snapshot', 'save_taste'],
@@ -990,6 +1185,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
           query: { type: 'string' },
           arc: { type: 'number' },
           starredOnly: { type: 'boolean' },
@@ -1042,6 +1239,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         required: ['kind'],
         properties: {
+          campaignId: { type: 'string' },
+          branchId: { type: 'string' },
           kind: { type: 'string', enum: ['campaign_markdown', 'card_png'] },
           cardId: { type: 'string' },
           includeComments: { type: 'boolean' },
@@ -1256,8 +1455,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           structuredContent: {
             turnBar: {
               turn,
+              campaignId: camp.id,
               campaignName: camp.name,
               arcNumber: branch.arcNumber,
+              branchId: branch.id,
               branchLabel: branch.label,
               outputMode,
               estimatedArcTokens,
@@ -1548,10 +1749,62 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       // ---- App-only handlers ----
       case 'rp_app_get_state': {
-        const state = buildStatePayload({ forceCatalogRefresh: Boolean(args.forceRefresh) });
+        const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
+        const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
+        const state = buildStatePayload({
+          forceCatalogRefresh: Boolean(args.forceRefresh),
+          campaignId: reqCampId || undefined,
+          branchId: reqBranchId || undefined,
+        });
         return {
           content: [{ type: 'text', text: 'ok' }],
           structuredContent: state,
+        };
+      }
+
+      case 'rp_app_focus_from_turn': {
+        const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : '';
+        if (!turnId) {
+          return { content: [{ type: 'text', text: 'ignored' }] };
+        }
+        const resolved = resolveBranchFromTurnBeacon({
+          store,
+          turnId,
+          floor: toFiniteNumber(args.floor),
+          arc: toFiniteNumber(args.arc),
+          campaignId: typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined,
+          branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
+          conversationId:
+            typeof args.conversationId === 'string' ? args.conversationId.trim() : undefined,
+        });
+        if (!resolved) {
+          return { content: [{ type: 'text', text: 'unresolved' }] };
+        }
+        const nowMs = Date.now();
+        const floor = resolved.floor || toFiniteNumber(args.floor) || 0;
+        // Within a 600ms mount burst (multiple turn-bars mounting when opening a thread),
+        // let the highest floor (bottom-most tip of the conversation) win!
+        const inBurst =
+          latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < TURN_BEACON_BURST_MS;
+        if (!inBurst || floor >= (latestTurnBeaconEvent!.floor ?? 0)) {
+          latestTurnBeaconEvent = {
+            campaignId: resolved.campaign.id,
+            branchId: resolved.branch.id,
+            label: resolved.branch.label,
+            turnId,
+            floor,
+            conversationId: resolved.branch.conversationId,
+            updatedAt: new Date(nowMs).toISOString(),
+            atMs: nowMs,
+          };
+        }
+        return {
+          content: [{ type: 'text', text: `focused:${resolved.branch.id}` }],
+          structuredContent: {
+            campaignId: resolved.campaign.id,
+            branchId: resolved.branch.id,
+            floor,
+          },
         };
       }
 
@@ -1654,7 +1907,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             pinnedTimelineId: timelineId || undefined,
           });
         } else if (action === 'switch_branch') {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
           const target = branchId ? store.getBranch(camp.id, branchId) : null;
           if (!target || target.id !== branchId) {
@@ -1666,7 +1919,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             pinnedTimelineId: undefined,
           });
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: camp.id, branchId: target.id });
           return {
             content: [{ type: 'text', text: `switched_branch:${target.id}` }],
             structuredContent: {
@@ -1675,7 +1928,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             },
           };
         } else if (action === 'rename_branch') {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
           const nextLabel = typeof args.label === 'string' ? args.label.trim() : '';
           const target = branchId ? store.getBranch(camp.id, branchId) : null;
@@ -1685,7 +1938,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (!nextLabel) throw new Error('分支名称不能为空');
           store.saveBranch(camp.id, { ...target, label: nextLabel });
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: camp.id, branchId: target.id });
           return {
             content: [{ type: 'text', text: `renamed_branch:${target.id}` }],
             structuredContent: {
@@ -1698,8 +1951,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const preset = presetId ? store.getPreset(presetId) : null;
           if (!preset) throw new Error(`未找到预设：${presetId}`);
           store.saveConfig({ activePresetId: preset.id });
-          const cfg = store.getConfig();
-          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          const { campaign: camp } = resolveCampaignAndBranchForApp(args);
           if (camp) {
             store.saveCampaign({ ...camp, presetId: preset.id });
           }
@@ -1708,8 +1960,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (!presetId) throw new Error('presetId 不能为空');
           store.deletePreset(presetId);
         } else if (action === 'update_vars') {
-          const camp = getActiveCampaignOrThrow();
-          const activeBranch = store.getActiveBranch(camp.id);
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
           const nextVars =
             args.vars && typeof args.vars === 'object' && !Array.isArray(args.vars)
               ? (args.vars as Record<string, unknown>)
@@ -1794,7 +2045,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             },
           };
         } else {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const scanDepth = toFiniteNumber(args.loreScanDepth);
           const maxRecursion = toFiniteNumber(args.loreMaxRecursion);
           store.saveCampaign({
@@ -1827,7 +2078,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           });
         }
         invalidateDataWarningsCache();
-        const state = buildStatePayload();
+        const preserveView =
+          action !== 'switch' &&
+          action !== 'create' &&
+          action !== 'new_run' &&
+          action !== 'delete_campaign';
+        const state = buildStatePayload(
+          preserveView
+            ? {
+                campaignId: typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined,
+                branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
+              }
+            : {},
+        );
         return { content: [{ type: 'text', text: 'updated' }], structuredContent: state };
       }
 
@@ -1878,7 +2141,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_app_toggle_floor_meta': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
         const floor = Number(args.floor);
         const turnId = typeof args.turnId === 'string' ? args.turnId : undefined;
         store.updateTurnMeta(
@@ -1892,18 +2155,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           turnId,
         );
         invalidateDataWarningsCache();
-        const state = buildStatePayload();
+        const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
         return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
       }
 
       case 'rp_app_commit_archive': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
         const markdown = String(args.archiveMarkdown || '').trim();
         if (!markdown) throw new Error('档案内容不能为空');
         if (typeof args.warnTokenK === 'number' && Number.isFinite(args.warnTokenK)) {
           store.saveCampaign({ ...camp, warnTokenK: args.warnTokenK });
         }
-        const activeBranch = store.getActiveBranch(camp.id);
         const ancestry = activeBranch
           ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
           : null;
@@ -1914,7 +2176,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           branchId: activeBranch?.id,
         });
         invalidateDataWarningsCache();
-        const state = buildStatePayload();
+        const state = buildStatePayload({ campaignId: camp.id, branchId: res.branch.id });
         return {
           content: [
             {
@@ -1978,19 +2240,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_archive_ops': {
         const action = String(args.action || '');
         if (action === 'discard_draft') {
-          const camp = getActiveCampaignOrThrow();
-          const activeBranch = store.getActiveBranch(camp.id);
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
           store.clearArchiveDraft(camp.id, activeBranch?.id);
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
           return {
             content: [{ type: 'text', text: 'discarded' }],
             structuredContent: { ...state, toast: '已放弃待审阅的压缩草案' },
           };
         }
         if (action === 'read_snapshot') {
-          const camp = getActiveCampaignOrThrow();
-          const activeBranch = store.getActiveBranch(camp.id);
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
           const filename = String(args.filename || '').trim();
           if (!filename) throw new Error('filename 不能为空');
           const snapshotContent = store.readArchiveSnapshot(camp.id, filename, activeBranch?.id);
@@ -2003,13 +2263,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
         if (action === 'restore_snapshot') {
-          const camp = getActiveCampaignOrThrow();
-          const activeBranch = store.getActiveBranch(camp.id);
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
           const filename = String(args.filename || '').trim();
           if (!filename) throw new Error('filename 不能为空');
           store.restoreArchiveSnapshot(camp.id, filename, activeBranch?.id);
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
           return {
             content: [{ type: 'text', text: `restored:${filename}` }],
             structuredContent: {
@@ -2021,14 +2280,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (action === 'save_taste') {
           const scope = args.scope === 'global' ? 'global' : 'campaign';
           const markdown = String(args.markdown ?? '');
+          const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
           if (scope === 'global') {
             store.saveGlobalTasteAnchors(markdown);
           } else {
-            const camp = getActiveCampaignOrThrow();
+            if (!camp) throw new Error('尚无激活剧目');
             store.saveCampaignTasteAnchors(camp.id, markdown);
           }
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: camp?.id, branchId: activeBranch?.id });
           const toast =
             scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
           return {
@@ -2040,10 +2300,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_app_search_floors': {
-        const cfg = store.getConfig();
-        const camp = cfg.activeCampaignId
-          ? store.getCampaign(cfg.activeCampaignId)
-          : store.listCampaigns()[0] || null;
+        const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
         if (!camp) {
           return {
             content: [{ type: 'text', text: 'ok' }],
@@ -2051,7 +2308,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
 
-        const activeBranch = store.getActiveBranch(camp.id);
         const ancestry = activeBranch
           ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
           : null;
@@ -2587,15 +2843,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_app_export_asset': {
         const kind = String(args.kind || '');
-        const cfg = store.getConfig();
-        const camp = cfg.activeCampaignId
-          ? store.getCampaign(cfg.activeCampaignId)
-          : store.listCampaigns()[0] || null;
+        const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
 
         if (kind === 'campaign_markdown') {
           if (!camp) throw new Error('尚无激活的剧目可导出');
           const card = camp.cardId ? store.getCard(camp.cardId) : null;
-          const activeBranch = store.getActiveBranch(camp.id);
           const ancestry = activeBranch
             ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
             : null;
