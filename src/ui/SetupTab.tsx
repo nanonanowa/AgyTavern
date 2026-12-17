@@ -42,7 +42,9 @@ export interface SetupTabProps {
   authorsNoteDraft: string;
   setAuthorsNoteDraft: (val: string) => void;
   keepTailDraft: number;
+  setKeepTailDraft: (val: number) => void;
   warnKDraft: number;
+  setWarnKDraft: (val: number) => void;
   canSendMessage: boolean;
   sendToChat: SendToChatFn;
   callTool: CallToolFn;
@@ -793,7 +795,9 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   authorsNoteDraft,
   setAuthorsNoteDraft,
   keepTailDraft,
+  setKeepTailDraft,
   warnKDraft,
+  setWarnKDraft,
   canSendMessage,
   sendToChat,
   callTool,
@@ -837,12 +841,89 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   const [moduleSearch, setModuleSearch] = useState('');
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
 
-  // Persona create/edit state
+  // Persona create/edit + Taste Anchors state
   const [personaForm, setPersonaForm] = useState<{
     id?: string;
     name: string;
     description: string;
   } | null>(null);
+  const [tasteScope, setTasteScope] = useState<'campaign' | 'global'>('campaign');
+  const [campaignTasteDraft, setCampaignTasteDraft] = useState(state.tasteAnchors?.campaign || '');
+  const [globalTasteDraft, setGlobalTasteDraft] = useState(state.tasteAnchors?.global || '');
+
+  // Compact list fold & expand states (branches + character cards + per-card runs)
+  const [branchesFolded, setBranchesFolded] = useState(false);
+  const [showAllBranches, setShowAllBranches] = useState(false);
+  const [cardExpandOverrides, setCardExpandOverrides] = useState<Record<string, boolean>>({});
+  const [expandedRunsByCard, setExpandedRunsByCard] = useState<Record<string, boolean>>({});
+
+  // Context rehydration tail & warning threshold inputs (used by native /compact + meter)
+  const [keepTailInput, setKeepTailInput] = useState(String(keepTailDraft));
+  const [warnKInput, setWarnKInput] = useState(String(warnKDraft));
+
+  useEffect(() => {
+    setKeepTailInput(String(keepTailDraft));
+  }, [keepTailDraft]);
+
+  useEffect(() => {
+    setWarnKInput(String(warnKDraft));
+  }, [warnKDraft]);
+
+  useEffect(() => {
+    setCampaignTasteDraft(state.tasteAnchors?.campaign || '');
+  }, [camp?.id, state.tasteAnchors?.campaign]);
+
+  useEffect(() => {
+    setGlobalTasteDraft(state.tasteAnchors?.global || '');
+  }, [state.tasteAnchors?.global]);
+
+  // Reset per-campaign branch expand state when switching campaigns
+  useEffect(() => {
+    setShowAllBranches(false);
+    setCardExpandOverrides({});
+  }, [camp?.id]);
+
+  const parsedKeepTail = (() => {
+    const n = Number(keepTailInput);
+    return Number.isFinite(n) ? Math.max(0, Math.min(50, Math.round(n))) : keepTailDraft;
+  })();
+  const parsedWarnK = (() => {
+    const n = Number(warnKInput);
+    return Number.isFinite(n) ? Math.max(10, Math.min(2000, Math.round(n))) : warnKDraft;
+  })();
+  const contextParamsDirty = Boolean(
+    camp &&
+      (parsedKeepTail !== (camp.keepTailTurns ?? 15) ||
+        parsedWarnK !== (camp.warnTokenK ?? 110)),
+  );
+
+  const commitContextParams = async (nextKeepTail = parsedKeepTail, nextWarnK = parsedWarnK) => {
+    setKeepTailDraft(nextKeepTail);
+    setWarnKDraft(nextWarnK);
+    setKeepTailInput(String(nextKeepTail));
+    setWarnKInput(String(nextWarnK));
+    if (!camp) return;
+    if (
+      nextKeepTail === (camp.keepTailTurns ?? 15) &&
+      nextWarnK === (camp.warnTokenK ?? 110)
+    ) {
+      return;
+    }
+    const res = await callTool('rp_app_update_campaign', {
+      action: 'update',
+      keepTailTurns: nextKeepTail,
+      warnTokenK: nextWarnK,
+    });
+    if (res && !res.isError) {
+      showToast(`已保存参数：压缩后重注最近 ${nextKeepTail} 轮 · 提醒阈值 ${nextWarnK}k`, 'ok');
+    }
+  };
+
+  const activeTasteDraft = tasteScope === 'campaign' ? campaignTasteDraft : globalTasteDraft;
+  const setActiveTasteDraft = (val: string) => {
+    if (tasteScope === 'campaign') setCampaignTasteDraft(val);
+    else setGlobalTasteDraft(val);
+  };
 
   // Upload & Export state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -876,6 +957,38 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     setEditingModule(null);
   }, [inspector?.kind, inspector?.data.id]);
 
+  const branchSortOrder = state.config.branchSortOrder || 'recent';
+  const cardSortOrder = state.config.cardSortOrder || 'recent';
+
+  const sortedBranches = useMemo(() => {
+    const raw = [...(state.branches || [])];
+    if (branchSortOrder === 'tree') return raw;
+    if (branchSortOrder === 'floors') {
+      return raw.sort(
+        (a, b) =>
+          (b.lastFloor ?? 0) - (a.lastFloor ?? 0) ||
+          b.turnCount - a.turnCount ||
+          (b.lastActiveAt || '').localeCompare(a.lastActiveAt || ''),
+      );
+    }
+    // Default: 'recent' — most recently played branches float to the top!
+    return raw.sort(
+      (a, b) =>
+        (b.lastActiveAt || '').localeCompare(a.lastActiveAt || '') ||
+        (b.lastFloor ?? 0) - (a.lastFloor ?? 0),
+    );
+  }, [state.branches, branchSortOrder]);
+
+  const displayedBranches = useMemo(() => {
+    if (showAllBranches || sortedBranches.length <= 3) return sortedBranches;
+    const top = sortedBranches.slice(0, 3);
+    if (!top.some((b) => b.isActive)) {
+      const active = sortedBranches.find((b) => b.isActive);
+      if (active) return [...top, active];
+    }
+    return top;
+  }, [sortedBranches, showAllBranches]);
+
   const campaignsByCard = useMemo(() => {
     const cardMap = new Map<
       string,
@@ -885,6 +998,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         avatarDataUrl?: string | null;
         greetingsCount?: number;
         embeddedLoreCount?: number;
+        importedAt: string;
+        lastActiveAt: string;
         runs: StudioState['campaigns'];
       }
     >();
@@ -895,6 +1010,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         avatarDataUrl: c.avatarDataUrl,
         greetingsCount: c.greetingsCount,
         embeddedLoreCount: c.embeddedLoreCount,
+        importedAt: c.importedAt || '',
+        lastActiveAt: '',
         runs: [],
       });
     }
@@ -904,13 +1021,35 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         cardMap.set(cid, {
           cardId: cid,
           cardName: run.name || '未归类角色卡',
+          importedAt: '',
+          lastActiveAt: '',
           runs: [],
         });
       }
-      cardMap.get(cid)!.runs.push(run);
+      const group = cardMap.get(cid)!;
+      group.runs.push(run);
+      const ts = run.lastActiveAt || run.updatedAt || '';
+      if (ts > group.lastActiveAt) group.lastActiveAt = ts;
     }
-    return Array.from(cardMap.values());
-  }, [state.cards, state.campaigns]);
+    const groups = Array.from(cardMap.values());
+    for (const g of groups) {
+      g.runs.sort((a, b) =>
+        (b.lastActiveAt || b.updatedAt || '').localeCompare(a.lastActiveAt || a.updatedAt || ''),
+      );
+    }
+    groups.sort((a, b) => {
+      if (cardSortOrder === 'name') {
+        return a.cardName.localeCompare(b.cardName, 'zh-CN');
+      }
+      if (cardSortOrder === 'imported') {
+        return (b.importedAt || '').localeCompare(a.importedAt || '');
+      }
+      const aTs = a.lastActiveAt || a.importedAt || '';
+      const bTs = b.lastActiveAt || b.importedAt || '';
+      return bTs.localeCompare(aTs) || a.cardName.localeCompare(b.cardName, 'zh-CN');
+    });
+    return groups;
+  }, [state.cards, state.campaigns, cardSortOrder]);
 
   // Group activePreset modules by category while preserving encounter order
   const groupedPresetModules = useMemo(() => {
@@ -1805,7 +1944,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         {(
           [
             ['campaigns', '剧目与卡'],
-            ['persona', '玩家 Persona'],
+            ['persona', '玩家与口味'],
             ['worldbooks', '世界书'],
             ['presets', '预设模块'],
             ['io', '导入与导出'],
@@ -1871,118 +2010,192 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 </div>
               </div>
 
-              {(state.branches?.length || 0) > 0 && (
+              {sortedBranches.length > 0 && (
                 <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-main)' }}>
-                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-                    <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>
-                      🌳 剧目分支树与对话直跳（{state.branches!.length} 条分支）
-                    </strong>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6, gap: 6 }}>
                     <button
-                      className="btn sm"
-                      disabled={busy}
-                      title="本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支树清单"
-                      onClick={() =>
-                        canSendMessage
-                          ? sendToChat('/sessions')
-                          : copyText('/sessions', '已复制 /sessions，粘贴到左侧对话发送即可一键点击跳转')
-                      }
+                      type="button"
+                      className="module-card-toggle"
+                      style={{ flex: '0 1 auto' }}
+                      onClick={() => setBranchesFolded((v) => !v)}
                     >
-                      {canSendMessage ? '在对话中生成直跳链接' : '复制 /sessions 命令'}
+                      <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>
+                        {branchesFolded ? '▸' : '▾'} 🌳 分支列表（{sortedBranches.length} 条）
+                      </strong>
                     </button>
+                    <div className="row" style={{ gap: 5 }}>
+                      <div className="mode-pill" title="分支排序方式">
+                        {(
+                          [
+                            ['recent', '最近游玩'],
+                            ['tree', '树形'],
+                            ['floors', '楼层'],
+                          ] as const
+                        ).map(([order, lbl]) => (
+                          <button
+                            key={order}
+                            type="button"
+                            disabled={busy}
+                            className={branchSortOrder === order ? 'active' : ''}
+                            onClick={() =>
+                              callTool('rp_app_update_campaign', {
+                                action: 'update_ui_config',
+                                branchSortOrder: order,
+                              })
+                            }
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        className="btn sm"
+                        disabled={busy}
+                        title="本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支清单"
+                        onClick={() =>
+                          canSendMessage
+                            ? sendToChat('/sessions')
+                            : copyText('/sessions', '已复制 /sessions，粘贴到左侧对话发送即可一键点击跳转')
+                        }
+                      >
+                        {canSendMessage ? '直跳清单' : '/sessions'}
+                      </button>
+                    </div>
                   </div>
-                  <div className="module-stack">
-                    {state.branches!.map((b) => {
-                      const floorSpan =
-                        b.firstFloor && b.lastFloor
-                          ? b.firstFloor === b.lastFloor
-                            ? `#${b.firstFloor}`
-                            : `#${b.firstFloor}–#${b.lastFloor}`
-                          : '0 楼';
-                      return (
-                        <div
-                          key={b.id}
-                          className={`branch-tree-row ${b.isActive ? 'active' : ''}`}
-                          style={{ marginLeft: Math.min(4, b.depth) * 14 }}
-                        >
-                          <div style={{ flex: 1, minWidth: 150 }}>
-                            <div className="row" style={{ gap: 5 }}>
-                              {b.depth > 0 && (
-                                <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>└</span>
-                              )}
-                              <strong style={{ fontSize: 12 }}>{b.label}</strong>
-                              <span className="tag">{floorSpan}</span>
-                              {b.totalUserTurns > 0 && (
-                                <span className="tag">{b.totalUserTurns} 轮</span>
-                              )}
-                              {b.isActive && <span className="tag gold">当前视图</span>}
-                              {state.liveTurnEvent?.branchId === b.id && (
-                                <span className="tag" style={{ color: 'var(--ok, #4ade80)' }}>
-                                  ● 最近发言
-                                </span>
-                              )}
-                              {b.isPendingNext && !b.conversationId && (
-                                <span className="tag gold">待新对话续接</span>
-                              )}
-                              {b.hasDraft && <span className="tag gold">📝 有草案</span>}
-                              {b.hasArchive && <span className="tag">📦 已归档</span>}
-                              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                                {formatShortTime(b.lastActiveAt)}
-                              </span>
+                  {!branchesFolded && (
+                    <>
+                      <div className="module-stack">
+                        {displayedBranches.map((b) => {
+                          const floorSpan =
+                            b.firstFloor && b.lastFloor
+                              ? b.firstFloor === b.lastFloor
+                                ? `#${b.firstFloor}`
+                                : `#${b.firstFloor}–#${b.lastFloor}`
+                              : '0 楼';
+                          const indentPx =
+                            branchSortOrder === 'tree' ? Math.min(4, b.depth) * 14 : 0;
+                          return (
+                            <div
+                              key={b.id}
+                              className={`branch-tree-row ${b.isActive ? 'active' : ''}`}
+                              style={{ marginLeft: indentPx }}
+                            >
+                              <div style={{ flex: 1, minWidth: 140 }}>
+                                <div className="row" style={{ gap: 5 }}>
+                                  {branchSortOrder === 'tree' && b.depth > 0 && (
+                                    <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>└</span>
+                                  )}
+                                  <strong style={{ fontSize: 12 }}>{b.label}</strong>
+                                  <span className="tag">{floorSpan}</span>
+                                  {b.totalUserTurns > 0 && (
+                                    <span className="tag">{b.totalUserTurns} 轮</span>
+                                  )}
+                                  {b.isActive && <span className="tag gold">当前视图</span>}
+                                  {state.liveTurnEvent?.branchId === b.id && (
+                                    <span className="tag" style={{ color: 'var(--ok, #4ade80)' }}>
+                                      ● 最近发言
+                                    </span>
+                                  )}
+                                  {branchSortOrder !== 'tree' && b.forkedFromFloor ? (
+                                    <span className="tag">自 #{b.forkedFromFloor} 分叉</span>
+                                  ) : null}
+                                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                    {formatShortTime(b.lastActiveAt)}
+                                  </span>
+                                </div>
+                                {b.lastSummary && (
+                                  <div className="snap-preview-snippet">{b.lastSummary}</div>
+                                )}
+                              </div>
+                              <div className="row" style={{ gap: 4 }}>
+                                {!b.isActive && (
+                                  <button
+                                    className="btn sm"
+                                    disabled={busy}
+                                    title="在侧边栏切换查看此分支的剧情"
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'switch_branch',
+                                        branchId: b.id,
+                                      })
+                                    }
+                                  >
+                                    切换查看
+                                  </button>
+                                )}
+                                {b.conversationId && (
+                                  <button
+                                    className="btn sm"
+                                    title={`复制直跳链接：conversation://${b.conversationId}`}
+                                    onClick={() =>
+                                      copyText(
+                                        `[${camp.name} · ${b.label} (${floorSpan})](conversation://${b.conversationId})`,
+                                        '已复制直跳链接，粘贴到对话即可点击跳转',
+                                      )
+                                    }
+                                  >
+                                    复制链接
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            {b.lastSummary && (
-                              <div className="snap-preview-snippet">{b.lastSummary}</div>
-                            )}
-                          </div>
-                          <div className="row" style={{ gap: 4 }}>
-                            {!b.isActive && (
-                              <button
-                                className="btn sm"
-                                disabled={busy}
-                                title="在侧边栏切换查看此分支的剧情与压缩档案"
-                                onClick={() =>
-                                  callTool('rp_app_update_campaign', {
-                                    action: 'switch_branch',
-                                    branchId: b.id,
-                                  })
-                                }
-                              >
-                                切换查看
-                              </button>
-                            )}
-                            {b.conversationId && (
-                              <button
-                                className="btn sm"
-                                title={`复制直跳链接：conversation://${b.conversationId}`}
-                                onClick={() =>
-                                  copyText(
-                                    `[${camp.name} · ${b.label} (${floorSpan})](conversation://${b.conversationId})`,
-                                    '已复制直跳链接，粘贴到对话即可点击跳转',
-                                  )
-                                }
-                              >
-                                复制链接
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                          );
+                        })}
+                      </div>
+                      {sortedBranches.length > 3 && (
+                        <button
+                          type="button"
+                          className="list-expand-btn"
+                          onClick={() => setShowAllBranches((v) => !v)}
+                        >
+                          {showAllBranches
+                            ? '收起分支列表（仅看前 3 条）▴'
+                            : `展开全部 ${sortedBranches.length} 条分支（还有 ${sortedBranches.length - displayedBranches.length} 条）▾`}
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
             </div>
           )}
 
           <div className="panel-section">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>角色卡与存档剧目（按角色卡分类）</h3>
-              <button
-                className="btn sm primary"
-                disabled={busy}
-                onClick={() => setCreatingCard(creatingCard ? null : makeEmptyCardDraft())}
-              >
-                {creatingCard ? '收起表单' : '+ 新建角色卡'}
-              </button>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, gap: 6 }}>
+              <h3 style={{ margin: 0 }}>角色卡与存档剧目（{campaignsByCard.length} 张卡）</h3>
+              <div className="row" style={{ gap: 6 }}>
+                <div className="mode-pill" title="角色卡排序方式">
+                  {(
+                    [
+                      ['recent', '最近游玩'],
+                      ['name', '名称'],
+                      ['imported', '最新导入'],
+                    ] as const
+                  ).map(([order, lbl]) => (
+                    <button
+                      key={order}
+                      type="button"
+                      disabled={busy}
+                      className={cardSortOrder === order ? 'active' : ''}
+                      onClick={() =>
+                        callTool('rp_app_update_campaign', {
+                          action: 'update_ui_config',
+                          cardSortOrder: order,
+                        })
+                      }
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className="btn sm primary"
+                  disabled={busy}
+                  onClick={() => setCreatingCard(creatingCard ? null : makeEmptyCardDraft())}
+                >
+                  {creatingCard ? '收起表单' : '+ 新建角色卡'}
+                </button>
+              </div>
             </div>
 
             {creatingCard && (
@@ -1997,122 +2210,190 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             )}
 
             {campaignsByCard.length > 0 ? (
-              campaignsByCard.map((group) => (
-                <div key={group.cardId} className="card-group-box">
-                  <div className="card-group-head">
-                    <div className="row" style={{ minWidth: 0, flex: 1 }}>
-                      <AvatarThumb src={group.avatarDataUrl} name={group.cardName} size="sm" />
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{group.cardName}</strong>{' '}
-                        {typeof group.greetingsCount === 'number' && (
-                          <span className="tag">{group.greetingsCount} 开场白</span>
-                        )}{' '}
-                        {typeof group.embeddedLoreCount === 'number' && group.embeddedLoreCount > 0 && (
-                          <span className="tag">内嵌世界书 {group.embeddedLoreCount}</span>
+              campaignsByCard.map((group) => {
+                const isActiveCard = camp?.cardId === group.cardId;
+                const isExpanded =
+                  group.cardId in cardExpandOverrides
+                    ? cardExpandOverrides[group.cardId]
+                    : isActiveCard;
+                const showAllRuns = Boolean(expandedRunsByCard[group.cardId]);
+                const visibleRuns =
+                  showAllRuns || group.runs.length <= 3
+                    ? group.runs
+                    : (() => {
+                        const top = group.runs.slice(0, 3);
+                        if (camp && !top.some((r) => r.id === camp.id)) {
+                          const cur = group.runs.find((r) => r.id === camp.id);
+                          if (cur) return [...top, cur];
+                        }
+                        return top;
+                      })();
+
+                return (
+                  <div
+                    key={group.cardId}
+                    className={`card-group-box ${isExpanded ? '' : 'collapsed'} ${isActiveCard ? 'active-card' : ''}`}
+                  >
+                    <div className="card-group-head">
+                      <button
+                        type="button"
+                        className="card-group-toggle"
+                        onClick={() =>
+                          setCardExpandOverrides((prev) => ({
+                            ...prev,
+                            [group.cardId]: !isExpanded,
+                          }))
+                        }
+                        title={isExpanded ? '收起该角色卡的剧目列表' : '展开该角色卡的剧目列表'}
+                      >
+                        <span className="card-caret">{isExpanded ? '▾' : '▸'}</span>
+                        <AvatarThumb src={group.avatarDataUrl} name={group.cardName} size="sm" />
+                        <div className="card-group-meta">
+                          <div className="row" style={{ gap: 5 }}>
+                            <strong className="card-group-name">{group.cardName}</strong>
+                            {isActiveCard && <span className="tag gold">当前卡</span>}
+                            <span className="tag">{group.runs.length} 局</span>
+                            {typeof group.greetingsCount === 'number' && group.greetingsCount > 1 && (
+                              <span className="tag">{group.greetingsCount} 开场白</span>
+                            )}
+                            {typeof group.embeddedLoreCount === 'number' && group.embeddedLoreCount > 0 && (
+                              <span className="tag">内嵌词条 {group.embeddedLoreCount}</span>
+                            )}
+                            {group.lastActiveAt && (
+                              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                {formatShortTime(group.lastActiveAt)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                      <div className="row" style={{ gap: 4 }}>
+                        {group.cardId !== '__unknown__' && (
+                          <button
+                            className="btn sm"
+                            disabled={inspectorLoading}
+                            onClick={() => openInspector('card', group.cardId)}
+                          >
+                            查看卡
+                          </button>
+                        )}
+                        {group.cardId !== '__unknown__' && (
+                          <button
+                            className="btn sm primary"
+                            disabled={busy}
+                            onClick={() => {
+                              if (camp && camp.cardId === group.cardId) {
+                                callTool('rp_app_update_campaign', { action: 'new_run' });
+                              } else {
+                                callTool('rp_app_update_campaign', {
+                                  action: 'create',
+                                  cardId: group.cardId,
+                                  name: `${group.cardName} #${group.runs.length + 1}`,
+                                });
+                              }
+                            }}
+                          >
+                            + 新开一局
+                          </button>
                         )}
                       </div>
                     </div>
-                    <div className="row">
-                      {group.cardId !== '__unknown__' && (
-                        <button
-                          className="btn sm"
-                          disabled={inspectorLoading}
-                          onClick={() => openInspector('card', group.cardId)}
-                        >
-                          查看卡
-                        </button>
-                      )}
-                      {group.cardId !== '__unknown__' && (
-                        <button
-                          className="btn sm primary"
-                          disabled={busy}
-                          onClick={() => {
-                            if (camp && camp.cardId === group.cardId) {
-                              callTool('rp_app_update_campaign', { action: 'new_run' });
-                            } else {
-                              callTool('rp_app_update_campaign', {
-                                action: 'create',
-                                cardId: group.cardId,
-                                name: `${group.cardName} #${group.runs.length + 1}`,
-                              });
-                            }
-                          }}
-                        >
-                          + 新开一局
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="card-run-list">
-                    {group.runs.length > 0 ? (
-                      group.runs.map((run) => {
-                        const isCurrent = camp?.id === run.id;
-                        return (
-                          <div
-                            key={run.id}
-                            className={`card-run-row ${isCurrent ? 'active' : ''}`}
-                          >
-                            <div className="row" style={{ minWidth: 0, flex: 1 }}>
-                              <span
-                                style={{
-                                  fontWeight: isCurrent ? 600 : 400,
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
+                    {isExpanded && (
+                      <div className="card-run-list">
+                        {visibleRuns.length > 0 ? (
+                          <>
+                            {visibleRuns.map((run) => {
+                              const isCurrent = camp?.id === run.id;
+                              return (
+                                <div
+                                  key={run.id}
+                                  className={`card-run-row ${isCurrent ? 'active' : ''}`}
+                                >
+                                  <div className="row" style={{ minWidth: 0, flex: 1, gap: 6 }}>
+                                    <span
+                                      style={{
+                                        fontWeight: isCurrent ? 600 : 400,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                    >
+                                      {run.name}
+                                    </span>
+                                    <span className="tag">
+                                      {(run.compactionCount || 0) > 0
+                                        ? `已归档 ${run.compactionCount} 次`
+                                        : `第 ${run.arcNumber} 段`}
+                                    </span>
+                                    {isCurrent && <span className="tag gold">当前</span>}
+                                    {(run.lastActiveAt || run.updatedAt) && (
+                                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                        {formatShortTime(run.lastActiveAt || run.updatedAt)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="row">
+                                    {!isCurrent && (
+                                      <button
+                                        className="btn sm"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          callTool('rp_app_update_campaign', {
+                                            action: 'switch',
+                                            campaignId: run.id,
+                                          })
+                                        }
+                                      >
+                                        切换
+                                      </button>
+                                    )}
+                                    {state.campaigns.length > 1 && (
+                                      <button
+                                        className={`btn sm ${confirmKey === `camp:${run.id}` ? 'danger' : ''}`}
+                                        disabled={busy}
+                                        onClick={() =>
+                                          requestConfirm(`camp:${run.id}`, () =>
+                                            callTool('rp_app_update_campaign', {
+                                              action: 'delete_campaign',
+                                              campaignId: run.id,
+                                            }),
+                                          )
+                                        }
+                                      >
+                                        {confirmKey === `camp:${run.id}` ? '确认删除？' : '删除'}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {group.runs.length > 3 && (
+                              <button
+                                type="button"
+                                className="list-expand-btn"
+                                onClick={() =>
+                                  setExpandedRunsByCard((prev) => ({
+                                    ...prev,
+                                    [group.cardId]: !showAllRuns,
+                                  }))
+                                }
                               >
-                                {run.name}
-                              </span>
-                              <span className="tag">
-                                {(run.compactionCount || 0) > 0
-                                  ? `已压缩 ${run.compactionCount} 次`
-                                  : `第 ${run.arcNumber} 段`}
-                              </span>
-                              {isCurrent && <span className="tag gold">当前</span>}
-                            </div>
-                            <div className="row">
-                              {!isCurrent && (
-                                <button
-                                  className="btn sm"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'switch',
-                                      campaignId: run.id,
-                                    })
-                                  }
-                                >
-                                  切换
-                                </button>
-                              )}
-                              {state.campaigns.length > 1 && (
-                                <button
-                                  className={`btn sm ${confirmKey === `camp:${run.id}` ? 'danger' : ''}`}
-                                  disabled={busy}
-                                  onClick={() =>
-                                    requestConfirm(`camp:${run.id}`, () =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'delete_campaign',
-                                        campaignId: run.id,
-                                      }),
-                                    )
-                                  }
-                                >
-                                  {confirmKey === `camp:${run.id}` ? '确认删除？' : '删除'}
-                                </button>
-                              )}
-                            </div>
+                                {showAllRuns
+                                  ? '收起其余局数 ▴'
+                                  : `展开全部 ${group.runs.length} 局（还有 ${group.runs.length - visibleRuns.length} 局）▾`}
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '4px 6px' }}>
+                            暂无存档，点右上角「+ 新开一局」创建。
                           </div>
-                        );
-                      })
-                    ) : (
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '4px 6px' }}>
-                        暂无存档，点右上角「+ 新开一局」创建。
+                        )}
                       </div>
                     )}
                   </div>
-                </div>
-              ))
+                );
+              })
             ) : (
               <div className="empty-state" style={{ padding: '16px 0' }}>
                 暂无角色卡，可点右上角「+ 新建角色卡」或前往「导入与导出」上传/导入。
@@ -2122,7 +2403,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>导演注释（Author&apos;s Note）</h3>
+              <h3 style={{ margin: 0 }}>上下文压缩参数 & 导演注释</h3>
               <button
                 className="btn sm primary"
                 disabled={busy || !camp}
@@ -2130,19 +2411,76 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   callTool('rp_app_update_campaign', {
                     action: 'update',
                     authorsNote: authorsNoteDraft,
-                    keepTailTurns: keepTailDraft,
-                    warnTokenK: warnKDraft,
+                    keepTailTurns: parsedKeepTail,
+                    warnTokenK: parsedWarnK,
                   })
                 }
               >
-                保存注释
+                保存注释与参数
               </button>
             </div>
+            <div className="row" style={{ marginBottom: 10, gap: 10 }}>
+              <label style={{ fontSize: 12 }}>
+                压缩后重注最近轮数：
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={keepTailInput}
+                  onChange={(e) => {
+                    setKeepTailInput(e.target.value);
+                    const n = Number(e.target.value);
+                    if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                      setKeepTailDraft(Math.max(0, Math.min(50, Math.round(n))));
+                    }
+                  }}
+                  onBlur={() => void commitContextParams()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  style={{ width: 62, marginLeft: 4 }}
+                />
+              </label>
+              <label style={{ fontSize: 12 }}>
+                提醒阈值(k)：
+                <input
+                  type="number"
+                  min={10}
+                  max={2000}
+                  value={warnKInput}
+                  onChange={(e) => {
+                    setWarnKInput(e.target.value);
+                    const n = Number(e.target.value);
+                    if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                      setWarnKDraft(Math.max(10, Math.min(2000, Math.round(n))));
+                    }
+                  }}
+                  onBlur={() => void commitContextParams()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  style={{ width: 72, marginLeft: 4 }}
+                />
+              </label>
+              {camp && (
+                <button
+                  type="button"
+                  className={`btn sm ${contextParamsDirty ? 'primary' : ''}`}
+                  disabled={busy || !contextParamsDirty}
+                  onClick={() => void commitContextParams()}
+                >
+                  {contextParamsDirty ? '保存参数' : '已生效'}
+                </button>
+              )}
+            </div>
+            <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+              原生 <code>/compact</code> 压缩后会自动无损重注完整角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文（<code>/rp-compact</code> 技能仍保留作备用）。
+            </p>
             <textarea
               rows={3}
               value={authorsNoteDraft}
               onChange={(e) => setAuthorsNoteDraft(e.target.value)}
-              placeholder="挂在每轮动态尾注中，用于临时微调气氛、推进方向或禁忌，不会破坏静态前缀缓存…"
+              placeholder="导演注释（Author's Note）：挂在每轮动态尾注中，用于临时微调气氛、推进方向或禁忌，不会破坏静态前缀缓存…"
             />
           </div>
         </>
@@ -2348,6 +2686,93 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               onChange={(e) => setUserPersonaDraft(e.target.value)}
               placeholder="玩家人设描述（写入 SessionStart 静态段）"
             />
+          </div>
+
+          {/* Player Taste Anchors (moved here from retired manual ArchiveTab) */}
+          <div className="panel-section">
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>🎯 玩家口味锚点（taste-anchors.md）</h3>
+              <div className="mode-pill" role="tablist" aria-label="口味锚点作用域">
+                <button
+                  type="button"
+                  className={tasteScope === 'campaign' ? 'active' : ''}
+                  onClick={() => setTasteScope('campaign')}
+                >
+                  本剧目专属
+                </button>
+                <button
+                  type="button"
+                  className={tasteScope === 'global' ? 'active' : ''}
+                  onClick={() => setTasteScope('global')}
+                >
+                  全局共用
+                </button>
+              </div>
+            </div>
+
+            <label
+              className="row"
+              style={{ fontSize: 12.5, marginBottom: 10, cursor: camp ? 'pointer' : 'default' }}
+            >
+              <input
+                type="checkbox"
+                disabled={busy || !camp}
+                checked={camp ? camp.injectTasteAnchors !== false : true}
+                onChange={(e) =>
+                  callTool('rp_app_update_campaign', {
+                    action: 'update',
+                    injectTasteAnchors: e.target.checked,
+                  })
+                }
+              />
+              <span>开局及压缩重注时自动注入（静态前缀缓存）</span>
+            </label>
+
+            <textarea
+              rows={6}
+              value={activeTasteDraft}
+              onChange={(e) => setActiveTasteDraft(e.target.value)}
+              placeholder={
+                tasteScope === 'campaign'
+                  ? '记录本剧目的专属文风偏好、节奏要求、人物性格锚点与避雷项…'
+                  : '记录跨所有剧目通用的写作风格偏好、视角要求与全局禁忌…'
+              }
+            />
+
+            <div className="row" style={{ marginTop: 8, justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                提示：也可切到 <code>rp-studio-editor</code> 基于标星楼层提炼偏好。
+              </span>
+              <div className="row">
+                {canSendMessage && camp && (
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    title="让当前或编辑助手根据标星楼层提炼口味锚点"
+                    onClick={() =>
+                      sendToChat(
+                        '/extract-taste 请结合当前剧目里已标星（★）的楼层与我的近期反馈，提炼玩家口味锚点草案（文风偏好、互动节奏、人物红线），方便我审阅后保存到 taste-anchors.md。',
+                      )
+                    }
+                  >
+                    ✦ 提炼口味锚点
+                  </button>
+                )}
+                <button
+                  className="btn primary sm"
+                  disabled={busy || (tasteScope === 'campaign' && !camp)}
+                  onClick={() =>
+                    callTool('rp_app_archive_ops', {
+                      action: 'save_taste',
+                      scope: tasteScope,
+                      markdown: activeTasteDraft,
+                    })
+                  }
+                >
+                  保存锚点
+                </button>
+              </div>
+            </div>
           </div>
         </>
       )}

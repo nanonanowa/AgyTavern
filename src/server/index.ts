@@ -386,16 +386,33 @@ function buildStatePayload(
     latestTurnBeaconEvent = null;
   }
 
+  const activeTurnCtx = store.getActiveTurnContext();
+
   let activeCampaign =
     (reqCampId ? store.getCampaign(reqCampId) : null) ||
     (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
     campaigns[0] ||
     null;
 
-  // Cold-mounted iframe (no explicit campaignId/branchId) can inherit a very recent turn beacon
-  if (!reqCampId && !reqBranchId && latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000) {
-    const beaconCamp = store.getCampaign(latestTurnBeaconEvent.campaignId);
-    if (beaconCamp) activeCampaign = beaconCamp;
+  // Cold-mounted iframe (no explicit campaignId/branchId) inherits the newest recent signal
+  // between an inline turn-bar beacon (<=15s) and PreInvocation liveTurnEvent (<=60s), so switching
+  // to BOTH existing-turn AND 0-turn conversations of different character cards aligns immediately!
+  if (!reqCampId && !reqBranchId) {
+    const beaconMs =
+      latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000
+        ? latestTurnBeaconEvent.atMs
+        : -1;
+    const liveTurnMsRaw = activeTurnCtx?.updatedAt ? Date.parse(activeTurnCtx.updatedAt) : NaN;
+    const liveTurnMs =
+      Number.isFinite(liveTurnMsRaw) && nowMs - liveTurnMsRaw < 60_000 ? liveTurnMsRaw : -1;
+
+    if (beaconMs >= liveTurnMs && beaconMs > 0 && latestTurnBeaconEvent) {
+      const beaconCamp = store.getCampaign(latestTurnBeaconEvent.campaignId);
+      if (beaconCamp) activeCampaign = beaconCamp;
+    } else if (liveTurnMs > beaconMs && liveTurnMs > 0 && activeTurnCtx) {
+      const liveCamp = store.getCampaign(activeTurnCtx.campaignId);
+      if (liveCamp) activeCampaign = liveCamp;
+    }
   }
 
   const cards = store.listCards();
@@ -469,6 +486,19 @@ function buildStatePayload(
       const fromBeacon = store.getBranch(activeCampaign.id, latestTurnBeaconEvent.branchId);
       if (fromBeacon && fromBeacon.id === latestTurnBeaconEvent.branchId) {
         activeBranch = fromBeacon;
+      }
+    }
+    if (
+      !activeBranch &&
+      !reqBranchId &&
+      activeTurnCtx &&
+      activeTurnCtx.campaignId === activeCampaign.id &&
+      Number.isFinite(Date.parse(activeTurnCtx.updatedAt)) &&
+      nowMs - Date.parse(activeTurnCtx.updatedAt) < 60_000
+    ) {
+      const fromLiveTurn = store.getBranch(activeCampaign.id, activeTurnCtx.branchId);
+      if (fromLiveTurn && fromLiveTurn.id === activeTurnCtx.branchId) {
+        activeBranch = fromLiveTurn;
       }
     }
     if (!activeBranch) {
@@ -572,15 +602,44 @@ function buildStatePayload(
       ? liveTelemetry.realContextTokens
       : fallbackEstimatedTokens;
 
-  const activeTurnCtx = store.getActiveTurnContext();
   const beaconInCurrentArc = Boolean(
     latestTurnBeaconEvent?.turnId &&
+      activeCampaign &&
+      latestTurnBeaconEvent.campaignId === activeCampaign.id &&
       currentArcTurns.some((t) => t.id === latestTurnBeaconEvent!.turnId),
   );
 
+  // Enrich each campaign with true latest activity timestamp (max of meta.updatedAt, branch updatedAt, hookState lastInjectedAt)
+  const latestHookActivityByCamp = new Map<string, string>();
+  for (const convMeta of Object.values(hookState.conversations || {})) {
+    if (!convMeta?.campaignId || !convMeta.lastInjectedAt) continue;
+    const prev = latestHookActivityByCamp.get(convMeta.campaignId) || '';
+    if (convMeta.lastInjectedAt > prev) {
+      latestHookActivityByCamp.set(convMeta.campaignId, convMeta.lastInjectedAt);
+    }
+  }
+  const enrichedCampaigns = campaigns.map((c) => {
+    let latest = c.updatedAt || c.createdAt || '';
+    const hookTs = latestHookActivityByCamp.get(c.id);
+    if (hookTs && hookTs > latest) latest = hookTs;
+    for (const br of store.listBranches(c.id)) {
+      const brTs = br.updatedAt || br.createdAt || '';
+      if (brTs && brTs > latest) latest = brTs;
+    }
+    if (activeCampaign && c.id === activeCampaign.id) {
+      for (const b of branches) {
+        if (b.lastActiveAt && b.lastActiveAt > latest) latest = b.lastActiveAt;
+      }
+    }
+    return {
+      ...c,
+      lastActiveAt: latest || c.updatedAt,
+    };
+  });
+
   return {
     config,
-    campaigns,
+    campaigns: enrichedCampaigns,
     activeCampaign,
     activeBranch: activeBranch
       ? {
@@ -632,6 +691,7 @@ function buildStatePayload(
       embeddedLoreCount: c.embeddedLorebook?.length || 0,
       greetingsCount: 1 + (c.alternateGreetings?.length || 0),
       avatarDataUrl: store.getCardAvatarDataUrl(c),
+      importedAt: c.importedAt,
     })),
     worldbooks: worldbooks.map((w) => ({
       id: w.id,
@@ -1093,6 +1153,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           showStatusBadge: { type: 'boolean' },
           outputMode: { type: 'string', enum: ['chat_inline', 'side_panel'] },
           showLoreTriggerNotice: { type: 'boolean' },
+          branchSortOrder: { type: 'string', enum: ['recent', 'tree', 'floors'] },
+          cardSortOrder: { type: 'string', enum: ['recent', 'name', 'imported'] },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -1782,11 +1844,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
         const nowMs = Date.now();
         const floor = resolved.floor || toFiniteNumber(args.floor) || 0;
-        // Within a 600ms mount burst (multiple turn-bars mounting when opening a thread),
-        // let the highest floor (bottom-most tip of the conversation) win!
-        const inBurst =
-          latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < TURN_BEACON_BURST_MS;
-        if (!inBurst || floor >= (latestTurnBeaconEvent!.floor ?? 0)) {
+        // Within a 600ms mount burst of the SAME campaign (multiple turn-bars mounting when opening one thread),
+        // let the highest floor (bottom-most tip) win; across DIFFERENT campaigns/cards, the newer beacon ALWAYS wins!
+        const sameCampBurst =
+          latestTurnBeaconEvent &&
+          latestTurnBeaconEvent.campaignId === resolved.campaign.id &&
+          nowMs - latestTurnBeaconEvent.atMs < TURN_BEACON_BURST_MS;
+        if (!sameCampBurst || floor >= (latestTurnBeaconEvent!.floor ?? 0)) {
           latestTurnBeaconEvent = {
             campaignId: resolved.campaign.id,
             branchId: resolved.branch.id,
@@ -1834,27 +1898,73 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(typeof args.showLoreTriggerNotice === 'boolean'
               ? { showLoreTriggerNotice: args.showLoreTriggerNotice }
               : {}),
+            ...(args.branchSortOrder === 'recent' ||
+            args.branchSortOrder === 'tree' ||
+            args.branchSortOrder === 'floors'
+              ? { branchSortOrder: args.branchSortOrder }
+              : {}),
+            ...(args.cardSortOrder === 'recent' ||
+            args.cardSortOrder === 'name' ||
+            args.cardSortOrder === 'imported'
+              ? { cardSortOrder: args.cardSortOrder }
+              : {}),
           });
         } else if (action === 'switch' && typeof args.campaignId === 'string') {
           const target = store.getCampaign(args.campaignId);
           if (!target) throw new Error(`Campaign not found: ${args.campaignId}`);
           store.saveConfig({ activeCampaignId: target.id });
+          // Clear any prior conversation's turn-bar beacon so buildStatePayload never bounces back!
+          latestTurnBeaconEvent = null;
+          invalidateDataWarningsCache();
+          const state = buildStatePayload({ campaignId: target.id });
+          return { content: [{ type: 'text', text: `switched:${target.id}` }], structuredContent: state };
         } else if (action === 'create') {
           const cardId = String(args.cardId || '');
           const card = store.getCard(cardId);
           if (!card) throw new Error('请先选择有效的角色卡');
-          store.createCampaign({
+          const prevCamp = store.getConfig().activeCampaignId
+            ? store.getCampaign(store.getConfig().activeCampaignId)
+            : null;
+          const created = store.createCampaign({
             name: String(args.name || card.name),
             cardId: card.id,
-            presetId: typeof args.presetId === 'string' ? args.presetId : undefined,
-            userName: typeof args.userName === 'string' ? args.userName : 'User',
-            userPersona: typeof args.userPersona === 'string' ? args.userPersona : '',
+            presetId:
+              typeof args.presetId === 'string'
+                ? args.presetId
+                : prevCamp?.presetId || undefined,
+            userName:
+              typeof args.userName === 'string'
+                ? args.userName
+                : prevCamp?.userName || 'User',
+            userPersona:
+              typeof args.userPersona === 'string'
+                ? args.userPersona
+                : prevCamp?.userPersona || '',
             activeWorldbookIds: Array.isArray(args.activeWorldbookIds)
               ? args.activeWorldbookIds.map(String)
               : [],
           });
+          if (prevCamp) {
+            store.saveCampaign({
+              ...created,
+              keepTailTurns: prevCamp.keepTailTurns,
+              warnTokenK: prevCamp.warnTokenK,
+              ...(prevCamp.personaId ? { personaId: prevCamp.personaId } : {}),
+            });
+          }
+          latestTurnBeaconEvent = null;
+          invalidateDataWarningsCache();
+          const state = buildStatePayload({ campaignId: created.id });
+          return {
+            content: [{ type: 'text', text: `created:${created.id}` }],
+            structuredContent: {
+              ...state,
+              focusTab: 'reader',
+              toast: `已为角色卡「${card.name}」新开剧目「${created.name}」，左侧新建对话选 rp-director 即可开玩！`,
+            },
+          };
         } else if (action === 'new_run') {
-          const prev = getActiveCampaignOrThrow();
+          const { campaign: prev } = resolveCampaignOrThrowForApp(args);
           const card = store.getCard(prev.cardId);
           const baseName = card?.name || prev.name.replace(/\s+#\d+$/, '');
           const sameCardCount = store.listCampaigns().filter((c) => c.cardId === prev.cardId).length;
@@ -1881,8 +1991,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? { injectTasteAnchors: prev.injectTasteAnchors }
               : {}),
           });
+          latestTurnBeaconEvent = null;
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({ campaignId: created.id });
           return {
             content: [{ type: 'text', text: `created:${created.id}` }],
             structuredContent: {
@@ -1895,6 +2006,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const targetId = String(args.campaignId || '').trim();
           if (!targetId) throw new Error('campaignId 不能为空');
           store.deleteCampaign(targetId);
+          latestTurnBeaconEvent = null;
         } else if (action === 'switch_timeline') {
           const camp = getActiveCampaignOrThrow();
           const timelineId = typeof args.timelineId === 'string' ? args.timelineId.trim() : '';
@@ -2107,6 +2219,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           importedMessage = `已导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
+            latestTurnBeaconEvent = null;
             importedMessage += `，并创建激活剧目「${camp.name}」`;
           }
         } else if (kind === 'worldbook') {
@@ -2809,6 +2922,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           toast = `已上传导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
+            latestTurnBeaconEvent = null;
             toast += `，并创建激活剧目「${camp.name}」`;
           }
         } else if (parsed.kind === 'worldbook') {

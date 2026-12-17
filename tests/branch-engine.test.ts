@@ -713,4 +713,109 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     expect(arc2Anc.currentArcTurns.some((t) => t.id === t2.id)).toBe(false);
     expect(arc2Anc.priorArcTurns.some((t) => t.id === t2.id)).toBe(true);
   });
+
+  it('resolves turn-bar beacons accurately across multiple character cards & persists UI sort preferences', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-multicard-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const brainRoot = path.join(tmpRoot, 'brain-multi-card');
+      fs.mkdirSync(brainRoot, { recursive: true });
+
+    const cardA = store.saveCard({
+      id: 'card_alpha',
+      name: 'Alpha',
+      description: 'Card A',
+      personality: '',
+      scenario: '',
+      firstMessage: 'Hi A',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: '2026-12-01T00:00:00.000Z',
+    });
+    const cardB = store.saveCard({
+      id: 'card_beta',
+      name: 'Beta',
+      description: 'Card B',
+      personality: '',
+      scenario: '',
+      firstMessage: 'Hi B',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: '2026-12-02T00:00:00.000Z',
+    });
+
+    const campA = store.createCampaign({ name: 'Alpha #1', cardId: cardA.id });
+    const campB = store.createCampaign({ name: 'Beta #1', cardId: cardB.id });
+    const brA = store.ensureBranches(campA.id)[0];
+    const brB = store.ensureBranches(campB.id)[0];
+    store.saveBranch(campA.id, { ...brA, conversationId: 'conv-card-a' });
+    store.saveBranch(campB.id, { ...brB, conversationId: 'conv-card-b' });
+
+    const turnA = store.appendTurn(
+      campA.id,
+      {
+        mode: 'theater',
+        userMessage: 'hello A',
+        game: 'prose A',
+        options: ['opt A'],
+        comment: '',
+        branchId: brA.id,
+        conversationId: 'conv-card-a',
+      },
+      1,
+      1,
+    );
+    const turnB = store.appendTurn(
+      campB.id,
+      {
+        mode: 'theater',
+        userMessage: 'hello B',
+        game: 'prose B',
+        options: ['opt B'],
+        comment: '',
+        branchId: brB.id,
+        conversationId: 'conv-card-b',
+      },
+      1,
+      1,
+    );
+
+    const resA = resolveBranchFromTurnBeacon({
+      store,
+      turnId: turnA.id,
+      brainRootOverride: brainRoot,
+    });
+    expect(resA?.campaign.id).toBe(campA.id);
+    expect(resA?.campaign.cardId).toBe(cardA.id);
+    expect(resA?.branch.id).toBe(brA.id);
+
+    const resB = resolveBranchFromTurnBeacon({
+      store,
+      turnId: turnB.id,
+      campaignId: campB.id,
+      branchId: brB.id,
+      brainRootOverride: brainRoot,
+    });
+    expect(resB?.campaign.id).toBe(campB.id);
+    expect(resB?.campaign.cardId).toBe(cardB.id);
+    expect(resB?.branch.id).toBe(brB.id);
+
+    // Sort preferences default to 'recent' and persist cleanly
+    expect(store.getConfig().branchSortOrder).toBe('recent');
+    expect(store.getConfig().cardSortOrder).toBe('recent');
+    store.saveConfig({ branchSortOrder: 'floors', cardSortOrder: 'name' });
+    expect(store.getConfig().branchSortOrder).toBe('floors');
+    expect(store.getConfig().cardSortOrder).toBe('name');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

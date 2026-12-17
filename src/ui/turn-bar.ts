@@ -225,17 +225,6 @@ function render() {
     payload.cacheHitRatePct !== null ? ` · 缓存 ${payload.cacheHitRatePct}%` : '';
   actions.appendChild(el('span', ctxCls, `${estK}k / ${warnK}k${cachePart}`));
 
-  if (canSendMessage) {
-    const compactBtn = el('button', pct >= 85 ? 'tb-btn primary' : 'tb-btn', '压缩');
-    compactBtn.type = 'button';
-    compactBtn.disabled = busy || sendingOptIdx !== null;
-    compactBtn.title = '立即执行 /rp-compact 压缩当前上下文';
-    compactBtn.addEventListener('click', () => {
-      void sendText('/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。');
-    });
-    actions.appendChild(compactBtn);
-  }
-
   const starBtn = el(
     'button',
     turn.starred ? 'tb-btn on' : 'tb-btn',
@@ -338,14 +327,17 @@ function render() {
     }
   }
 
-  // 5. Direct-send Action Option buttons
+  // 5. Direct-send Action Option buttons (+ 1-click Copy for Forked turn-bars)
   if (turn.options && turn.options.length > 0) {
     const list = el('div', 'tb-options');
     turn.options.forEach((opt, idx) => {
+      const row = el('div', 'tb-opt-row');
       const btn = el('button', 'tb-opt');
       btn.type = 'button';
       btn.disabled = sendingOptIdx !== null;
-      btn.title = canSendMessage ? '点击直接发送此选项' : '点击复制此选项';
+      btn.title = canSendMessage
+        ? '点击直接发送到所属对话（若刚 Fork 完首轮，建议点右侧「复制」粘贴到新分支输入框）'
+        : '点击复制此选项';
       btn.append(
         el('span', '', opt),
         el('span', 'tb-opt-arrow', sendingOptIdx === idx ? '发送中…' : canSendMessage ? '→' : '复制'),
@@ -353,7 +345,18 @@ function render() {
       btn.addEventListener('click', () => {
         void sendText(opt, idx);
       });
-      list.appendChild(btn);
+      row.appendChild(btn);
+
+      if (canSendMessage) {
+        const copyBtn = el('button', 'tb-opt-copy', '复制');
+        copyBtn.type = 'button';
+        copyBtn.title = '复制此选项到剪贴板（Fork 后首轮可直接粘贴到新分支发送）';
+        copyBtn.addEventListener('click', () => {
+          void copyFallback(opt, '已复制选项文本');
+        });
+        row.appendChild(copyBtn);
+      }
+      list.appendChild(row);
     });
     wrap.appendChild(list);
   }
@@ -365,9 +368,11 @@ function render() {
   root.appendChild(wrap);
 }
 
-function emitTurnBeacon(reason: 'mount' | 'visible') {
+function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal') {
   if (!connected || !payload?.turn?.id) return;
   if (document.visibilityState !== 'visible') return;
+  const rect = root.getBoundingClientRect();
+  if (rect.width <= 0 && rect.height <= 0) return;
   const now = Date.now();
   if (now - lastBeaconAt < 1200) return;
   lastBeaconAt = now;
@@ -395,6 +400,32 @@ document.addEventListener('visibilitychange', () => {
     emitTurnBeacon('visible');
   }
 });
+
+// Detect cached-conversation tab switches inside the same Desktop window (CSS display:none -> visible
+// does not fire document.visibilitychange, so track layout/viewport transitions via ResizeObserver & IntersectionObserver)
+let wasLaidOut = root.getBoundingClientRect().width > 0;
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver((entries) => {
+    const w = entries[0]?.contentRect?.width ?? 0;
+    const isNowLaidOut = w > 0;
+    if (isNowLaidOut && !wasLaidOut) {
+      emitTurnBeacon('reveal');
+    }
+    wasLaidOut = isNowLaidOut;
+  });
+  ro.observe(root);
+}
+if (typeof IntersectionObserver !== 'undefined') {
+  let wasIntersecting = false;
+  const io = new IntersectionObserver((entries) => {
+    const nowInt = Boolean(entries[0]?.isIntersecting);
+    if (nowInt && !wasIntersecting) {
+      emitTurnBeacon('reveal');
+    }
+    wasIntersecting = nowInt;
+  });
+  io.observe(root);
+}
 
 // Register handlers BEFORE connect()
 app.ontoolresult = (result) => {

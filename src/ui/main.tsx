@@ -7,7 +7,6 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
 import { RpMarkdown } from './markdown';
-import { ArchiveTab } from './ArchiveTab';
 import { SetupTab } from './SetupTab';
 import { LogsTab } from './LogsTab';
 import {
@@ -47,7 +46,6 @@ function AgyTavernApp() {
   const [unreadFloorNum, setUnreadFloorNum] = useState<number | null>(null);
   const [editingNoteTurnId, setEditingNoteTurnId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
-  const [archiveEditor, setArchiveEditor] = useState('');
   const [userNameDraft, setUserNameDraft] = useState('User');
   const [userPersonaDraft, setUserPersonaDraft] = useState('');
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState('');
@@ -78,8 +76,6 @@ function AgyTavernApp() {
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
 
   const syncSigRef = useRef('');
-  const prevDraftLenRef = useRef(0);
-  const prevBranchIdRef = useRef('');
   const hasStateRef = useRef(false);
   // Per-iframe isolated view context (prevents cross-tab branch clobbering across Antigravity's LRU aux_pane frames)
   const viewCtxRef = useRef<{ campaignId: string; branchId: string }>({
@@ -222,6 +218,7 @@ function AgyTavernApp() {
         const becameVisAt = becameVisibleAtRef.current;
 
         // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
+        // (15s window covers switching to a 0-turn conversation of another card right before opening side pane)
         if (
           next.liveTurnEvent?.updatedAt &&
           next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
@@ -230,7 +227,7 @@ function AgyTavernApp() {
           const evMs = Date.parse(next.liveTurnEvent.updatedAt);
           if (
             Number.isFinite(evMs) &&
-            evMs >= becameVisAt - 500 &&
+            evMs >= becameVisAt - 15_000 &&
             (next.liveTurnEvent.branchId !== curView.branchId ||
               next.liveTurnEvent.campaignId !== curView.campaignId)
           ) {
@@ -251,7 +248,8 @@ function AgyTavernApp() {
           const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 500;
           if (
             (isFreshFrame || happenedWhileVisible) &&
-            next.freshForkEvent.branchId !== curView.branchId
+            (next.freshForkEvent.branchId !== curView.branchId ||
+              next.freshForkEvent.campaignId !== curView.campaignId)
           ) {
             const lbl = next.freshForkEvent.label ? `「${next.freshForkEvent.label}」` : '';
             snapThisIframeTo(
@@ -263,19 +261,23 @@ function AgyTavernApp() {
           }
         }
 
-        // Layer 2: Trajectory turn-bar mount beacon (works across restarts & >5 conversations, ignores scroll-up ancestors!)
+        // Layer 2: Trajectory turn-bar mount/reveal beacon (works across restarts, cached tabs & >5 conversations)
+        // Cross-campaign beacons ALWAYS switch card/campaign; same-campaign inCurrentArc guards against scroll-up snaps.
         if (
           next.turnBeaconEvent?.updatedAt &&
           next.turnBeaconEvent.updatedAt !== lastSeenBeaconAtRef.current
         ) {
           lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
           const evMs = Date.parse(next.turnBeaconEvent.updatedAt);
+          const isDifferentCampaign = next.turnBeaconEvent.campaignId !== curView.campaignId;
+          const isDifferentBranch = next.turnBeaconEvent.branchId !== curView.branchId;
+          const blockedBySameArcScrollUp =
+            !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
           if (
             Number.isFinite(evMs) &&
-            evMs >= becameVisAt - 3000 &&
-            !next.turnBeaconEvent.inCurrentArc &&
-            (next.turnBeaconEvent.branchId !== curView.branchId ||
-              next.turnBeaconEvent.campaignId !== curView.campaignId)
+            evMs >= becameVisAt - 15_000 &&
+            !blockedBySameArcScrollUp &&
+            (isDifferentCampaign || isDifferentBranch)
           ) {
             snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
             return;
@@ -286,6 +288,8 @@ function AgyTavernApp() {
       const turns = next.currentArcTurns || [];
       const sig = JSON.stringify({
         camp: nextCampId,
+        cardId: next.activeCampaign?.cardId || '',
+        activeCardId: next.activeCard?.id || '',
         arc: next.activeCampaign?.arcNumber,
         mode: next.activeCampaign?.mode,
         greeting: next.activeCampaign?.greetingIndex,
@@ -301,10 +305,15 @@ function AgyTavernApp() {
         activeBr: nextBranchId,
         activeBrLabel: next.activeBranch?.label || '',
         liveTurnBr: next.liveTurnEvent?.branchId || '',
+        branchSort: next.config?.branchSortOrder || 'recent',
+        cardSort: next.config?.cardSortOrder || 'recent',
+        campsSig: (next.campaigns || [])
+          .map((c) => `${c.id}:${c.lastActiveAt || c.updatedAt || ''}`)
+          .join(','),
         branchesSig: (next.branches || [])
           .map(
             (b) =>
-              `${b.id}:${b.label}:${b.turnCount}:${b.lastFloor}:${b.hasDraft ? 1 : 0}:${b.isActive ? 1 : 0}:${b.isPendingNext ? 1 : 0}`,
+              `${b.id}:${b.label}:${b.turnCount}:${b.lastFloor}:${b.lastActiveAt}:${b.hasDraft ? 1 : 0}:${b.isActive ? 1 : 0}:${b.isPendingNext ? 1 : 0}`,
           )
           .join(','),
         timelines: (next.timelines || []).map(
@@ -343,16 +352,14 @@ function AgyTavernApp() {
         dataWarnings: next.dataWarnings?.length || 0,
       });
       if (isPoll && sig === syncSigRef.current) return;
-      const prevDraftLen = prevDraftLenRef.current;
-      const prevBranchId = prevBranchIdRef.current;
-      prevDraftLenRef.current = next.archiveDraft?.length || 0;
-      prevBranchIdRef.current = nextBranchId;
       syncSigRef.current = sig;
       setState(next);
       if (!isPoll) {
-        if (next.focusTab) setTab(next.focusTab);
+        if (next.focusTab) {
+          const ft = next.focusTab as string;
+          setTab(ft === 'reader' || ft === 'setup' || ft === 'logs' ? ft : 'setup');
+        }
         if (next.toast) showToast(next.toast, 'ok');
-        setArchiveEditor(next.archiveDraft || next.archive || '');
         if (next.activeCampaign) {
           setUserNameDraft(next.activeCampaign.userName || 'User');
           setUserPersonaDraft(next.activeCampaign.userPersona || '');
@@ -360,10 +367,6 @@ function AgyTavernApp() {
           setKeepTailDraft(next.activeCampaign.keepTailTurns ?? 15);
           setWarnKDraft(next.activeCampaign.warnTokenK ?? 110);
         }
-      } else if (nextBranchId !== prevBranchId) {
-        setArchiveEditor(next.archiveDraft || next.archive || '');
-      } else if (next.archiveDraft && next.archiveDraft.length !== prevDraftLen) {
-        setArchiveEditor(next.archiveDraft);
       }
     },
     [showToast],
@@ -970,21 +973,56 @@ function AgyTavernApp() {
       {
         cardId: string;
         cardName: string;
+        importedAt: string;
+        lastActiveAt: string;
         runs: StudioState['campaigns'];
       }
     >();
     for (const c of state?.cards || []) {
-      cardMap.set(c.id, { cardId: c.id, cardName: c.name, runs: [] });
+      cardMap.set(c.id, {
+        cardId: c.id,
+        cardName: c.name,
+        importedAt: c.importedAt || '',
+        lastActiveAt: '',
+        runs: [],
+      });
     }
     for (const run of state?.campaigns || []) {
       const cid = run.cardId || '__unknown__';
       if (!cardMap.has(cid)) {
-        cardMap.set(cid, { cardId: cid, cardName: run.name || '未归类角色卡', runs: [] });
+        cardMap.set(cid, {
+          cardId: cid,
+          cardName: run.name || '未归类角色卡',
+          importedAt: '',
+          lastActiveAt: '',
+          runs: [],
+        });
       }
-      cardMap.get(cid)!.runs.push(run);
+      const group = cardMap.get(cid)!;
+      group.runs.push(run);
+      const ts = run.lastActiveAt || run.updatedAt || '';
+      if (ts > group.lastActiveAt) group.lastActiveAt = ts;
     }
-    return Array.from(cardMap.values());
-  }, [state?.cards, state?.campaigns]);
+    const groups = Array.from(cardMap.values());
+    for (const g of groups) {
+      g.runs.sort((a, b) =>
+        (b.lastActiveAt || b.updatedAt || '').localeCompare(a.lastActiveAt || a.updatedAt || ''),
+      );
+    }
+    const sortOrder = state?.config?.cardSortOrder || 'recent';
+    groups.sort((a, b) => {
+      if (sortOrder === 'name') {
+        return a.cardName.localeCompare(b.cardName, 'zh-CN');
+      }
+      if (sortOrder === 'imported') {
+        return (b.importedAt || '').localeCompare(a.importedAt || '');
+      }
+      const aTs = a.lastActiveAt || a.importedAt || '';
+      const bTs = b.lastActiveAt || b.importedAt || '';
+      return bTs.localeCompare(aTs) || a.cardName.localeCompare(b.cardName, 'zh-CN');
+    });
+    return groups;
+  }, [state?.cards, state?.campaigns, state?.config?.cardSortOrder]);
 
   return (
     <div className="app-shell">
@@ -1065,10 +1103,6 @@ function AgyTavernApp() {
       <div className="tabs">
         <button className={`tab-btn ${tab === 'reader' ? 'active' : ''}`} onClick={() => setTab('reader')}>
           阅读
-        </button>
-        <button className={`tab-btn ${tab === 'archive' ? 'active' : ''}`} onClick={() => setTab('archive')}>
-          档案 & 压缩
-          {state?.archiveDraft ? <span className="tab-dot" title="有待审阅的 6 维草案" /> : null}
         </button>
         <button className={`tab-btn ${tab === 'setup' ? 'active' : ''}`} onClick={() => setTab('setup')}>
           设定 & 导入
@@ -1891,23 +1925,34 @@ function AgyTavernApp() {
                             {isLast && turn.options.length > 0 && (
                               <div className="options-list">
                                 {turn.options.map((opt, oi) => (
-                                  <button
-                                    key={oi}
-                                    className="option-btn"
-                                    disabled={busy || sendingChat}
-                                    onClick={() => sendToChat(opt)}
-                                    title={
-                                      canSendMessage
-                                        ? `点击直接发送此选项${oi < 4 ? `（快捷键 ${oi + 1}）` : ''}`
-                                        : '点击复制此选项'
-                                    }
-                                  >
-                                    <span className="option-btn-text">
-                                      {oi < 4 && <kbd className="opt-kbd">{oi + 1}</kbd>}
-                                      <span>{opt}</span>
-                                    </span>
-                                    <span className="option-arrow">{canSendMessage ? '→' : '复制'}</span>
-                                  </button>
+                                  <div key={oi} className="option-row">
+                                    <button
+                                      className="option-btn"
+                                      disabled={busy || sendingChat}
+                                      onClick={() => sendToChat(opt)}
+                                      title={
+                                        canSendMessage
+                                          ? `点击直接发送到所属对话${oi < 4 ? `（快捷键 ${oi + 1}）` : ''}；刚 Fork 完首轮建议点右侧「复制」`
+                                          : '点击复制此选项'
+                                      }
+                                    >
+                                      <span className="option-btn-text">
+                                        {oi < 4 && <kbd className="opt-kbd">{oi + 1}</kbd>}
+                                        <span>{opt}</span>
+                                      </span>
+                                      <span className="option-arrow">{canSendMessage ? '→' : '复制'}</span>
+                                    </button>
+                                    {canSendMessage && (
+                                      <button
+                                        type="button"
+                                        className="option-copy-btn"
+                                        title="复制此选项到剪贴板（Fork 后首轮可直接粘贴到新分支发送）"
+                                        onClick={() => void copyText(opt, '已复制选项文本')}
+                                      >
+                                        复制
+                                      </button>
+                                    )}
+                                  </div>
                                 ))}
                               </div>
                             )}
@@ -1940,27 +1985,6 @@ function AgyTavernApp() {
             </div>
           )}
 
-          {state && tab === 'archive' && (
-            <ArchiveTab
-              state={state}
-              busy={busy}
-              canSendMessage={canSendMessage}
-              confirmKey={confirmKey}
-              archiveEditor={archiveEditor}
-              setArchiveEditor={setArchiveEditor}
-              keepTailDraft={keepTailDraft}
-              setKeepTailDraft={setKeepTailDraft}
-              warnKDraft={warnKDraft}
-              setWarnKDraft={setWarnKDraft}
-              callTool={callTool}
-              requestConfirm={requestConfirm}
-              copyText={copyText}
-              sendToChat={sendToChat}
-              showToast={showToast}
-              readerWidthPx={readerWidthPx}
-            />
-          )}
-
           {state && tab === 'setup' && (
             <SetupTab
               state={state}
@@ -1982,7 +2006,9 @@ function AgyTavernApp() {
               authorsNoteDraft={authorsNoteDraft}
               setAuthorsNoteDraft={setAuthorsNoteDraft}
               keepTailDraft={keepTailDraft}
+              setKeepTailDraft={setKeepTailDraft}
               warnKDraft={warnKDraft}
+              setWarnKDraft={setWarnKDraft}
               canSendMessage={canSendMessage}
               sendToChat={sendToChat}
               callTool={callTool}

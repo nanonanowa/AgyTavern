@@ -31,6 +31,8 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   showStatusBadge: true,
   outputMode: 'chat_inline',
   showLoreTriggerNotice: false,
+  branchSortOrder: 'recent',
+  cardSortOrder: 'recent',
 };
 
 function findInstalledRepoRoot(): string | null {

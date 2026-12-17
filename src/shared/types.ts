@@ -285,6 +285,8 @@ export interface CampaignMeta {
 }
 
 export type OutputMode = 'chat_inline' | 'side_panel';
+export type BranchSortOrder = 'recent' | 'tree' | 'floors';
+export type CardSortOrder = 'recent' | 'name' | 'imported';
 
 export interface GlobalConfig {
   activeCampaignId: string;
@@ -298,6 +300,10 @@ export interface GlobalConfig {
   outputMode: OutputMode;
   /** Whether to show an inline user-only notice in chat when dynamic worldbook entries trigger (default: false) */
   showLoreTriggerNotice: boolean;
+  /** Preferred ordering for the campaign branch list in UI (default: 'recent') */
+  branchSortOrder?: BranchSortOrder;
+  /** Preferred ordering for character cards in UI (default: 'recent') */
+  cardSortOrder?: CardSortOrder;
 }
 
 export interface HookRuntimeState {

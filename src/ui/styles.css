@@ -1925,6 +1925,110 @@ details.comment-details[open] summary.comment-label::before {
   background: var(--accent-soft);
 }
 
+/* ---- Option Copy Button, Collapsible Card Accordion & Expandable Lists ---- */
+.option-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.option-row .option-btn {
+  flex: 1;
+  min-width: 0;
+}
+
+.option-copy-btn {
+  flex-shrink: 0;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-main);
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.option-copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.card-group-box.collapsed {
+  margin-bottom: 7px;
+}
+
+.card-group-box.collapsed .card-group-head {
+  border-bottom: none;
+  background: var(--bg-soft);
+}
+
+.card-group-box.active-card {
+  border-color: var(--accent);
+}
+
+.card-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.card-group-toggle:hover .card-group-name {
+  color: var(--accent);
+}
+
+.card-caret {
+  color: var(--text-muted);
+  font-size: 11px;
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.card-group-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.card-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: color 0.15s;
+}
+
+.list-expand-btn {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--border-main);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.list-expand-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 @media (max-width: 480px) {
   .main-scroll {
     padding: 10px;

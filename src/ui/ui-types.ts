@@ -3,7 +3,7 @@ export interface ToastMsg {
   kind: 'info' | 'ok' | 'error';
 }
 
-export type TabKey = 'reader' | 'archive' | 'setup' | 'logs';
+export type TabKey = 'reader' | 'setup' | 'logs';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 
@@ -222,6 +222,8 @@ export interface StudioState {
     showStatusBadge?: boolean;
     outputMode?: 'chat_inline' | 'side_panel';
     showLoreTriggerNotice?: boolean;
+    branchSortOrder?: 'recent' | 'tree' | 'floors';
+    cardSortOrder?: 'recent' | 'name' | 'imported';
   };
   campaigns: Array<{
     id: string;
@@ -231,6 +233,7 @@ export interface StudioState {
     compactionCount?: number;
     mode: 'theater' | 'chat';
     updatedAt?: string;
+    lastActiveAt?: string;
   }>;
   activeCampaign: {
     id: string;
@@ -301,6 +304,7 @@ export interface StudioState {
     embeddedLoreCount: number;
     greetingsCount: number;
     avatarDataUrl?: string | null;
+    importedAt?: string;
   }>;
   worldbooks: Array<{ id: string; name: string; entryCount: number }>;
   presets: Array<{

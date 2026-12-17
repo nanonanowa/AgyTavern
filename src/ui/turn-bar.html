@@ -167,12 +167,18 @@
         flex-direction: column;
         gap: 5px;
       }
+      .tb-opt-row {
+        display: flex;
+        align-items: stretch;
+        gap: 5px;
+      }
       .tb-opt {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        width: 100%;
+        flex: 1;
+        min-width: 0;
         text-align: left;
         padding: 7px 11px;
         border-radius: 8px;
@@ -190,6 +196,23 @@
         background: var(--accent-soft);
       }
       .tb-opt:disabled { opacity: 0.55; cursor: not-allowed; }
+      .tb-opt-copy {
+        flex-shrink: 0;
+        padding: 0 9px;
+        border-radius: 8px;
+        border: 1px solid var(--border-main);
+        background: var(--bg-soft);
+        color: var(--text-muted);
+        font-family: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: border-color 0.15s, color 0.15s, background 0.15s;
+      }
+      .tb-opt-copy:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
       .tb-opt-arrow {
         color: var(--accent);
         font-size: 12px;
