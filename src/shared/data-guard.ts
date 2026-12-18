@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DataIntegrityIssue, StoryTurn } from './types.js';
 import { sanitizeId, type TavernStore } from './storage.js';
+import { parseFrontmatterMarkdown } from './asset-codec.js';
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -116,245 +117,412 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
     }
   }
 
-  // 3. cards/*.json
+function validateLoreMarkdownFiles(
+  dataDir: string,
+  dirPath: string,
+  issues: DataIntegrityIssue[],
+  label: string,
+): void {
+  if (!fs.existsSync(dirPath)) return;
+  for (const name of fs.readdirSync(dirPath).filter((f) => f.endsWith('.md')).sort()) {
+    const fp = path.join(dirPath, name);
+    const rel = relPosix(dataDir, fp);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(fp, 'utf8');
+    } catch (err) {
+      issues.push({
+        file: rel,
+        severity: 'error',
+        message: `Failed to read ${label} entry: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      continue;
+    }
+    let meta: Record<string, unknown>;
+    try {
+      meta = parseFrontmatterMarkdown(raw, rel).meta;
+    } catch (err) {
+      issues.push({
+        file: rel,
+        severity: 'error',
+        message: `Invalid ${label} entry frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      continue;
+    }
+    if (meta.useRegex === true && Array.isArray(meta.keys)) {
+      for (const key of meta.keys) {
+        if (typeof key !== 'string' || !key.trim()) continue;
+        const m = key.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+        try {
+          new RegExp(m ? m[1] : key, m ? m[2] : 'i');
+        } catch {
+          issues.push({
+            file: rel,
+            severity: 'warn',
+            message: `Invalid ${label} regex key "${key}"`,
+          });
+        }
+      }
+    }
+  }
+}
+
+function validatePostRegexArray(
+  rel: string,
+  arr: unknown,
+  issues: DataIntegrityIssue[],
+  label: string,
+): void {
+  if (!Array.isArray(arr)) {
+    issues.push({
+      file: rel,
+      severity: 'error',
+      message: `${label} postRegex must be an array`,
+    });
+    return;
+  }
+  for (const r of arr) {
+    if (isPlainObject(r) && typeof r.pattern === 'string' && r.pattern) {
+      try {
+        new RegExp(r.pattern, typeof r.flags === 'string' ? r.flags : 'g');
+      } catch {
+        issues.push({
+          file: rel,
+          severity: 'error',
+          message: `Invalid ${label} postRegex pattern: ${r.pattern}`,
+        });
+      }
+    }
+  }
+}
+
+  // 3. cards/<id>/ (multi-file git repo) & any stray flat cards/*.json
   const validCardIds = new Set<string>();
   const cardsDir = path.join(dataDir, 'cards');
   if (fs.existsSync(cardsDir)) {
-    for (const name of fs.readdirSync(cardsDir).filter((f) => f.endsWith('.json')).sort()) {
-      const fp = path.join(cardsDir, name);
-      const rel = relPosix(dataDir, fp);
-      const parsed = readAndParseJson(dataDir, fp, issues);
-      if (!parsed.ok) continue;
-      if (!isPlainObject(parsed.value)) {
-        issues.push({ file: rel, severity: 'error', message: 'Card file must be a JSON object' });
-        continue;
-      }
-      if (!isNonEmptyString(parsed.value.id)) {
-        issues.push({ file: rel, severity: 'error', message: 'Card missing required "id" field' });
-      } else {
-        const expectedName = `${sanitizeId(parsed.value.id, 'card')}.json`;
-        validCardIds.add(parsed.value.id);
-        if (name !== expectedName) {
+    for (const entry of fs.readdirSync(cardsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) {
+        const cDir = path.join(cardsDir, entry.name);
+        const metaFp = path.join(cDir, 'meta.json');
+        const rel = relPosix(dataDir, metaFp);
+        if (!fs.existsSync(metaFp)) {
           issues.push({
-            file: rel,
+            file: relPosix(dataDir, cDir),
             severity: 'error',
-            message: `Card filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+            message: 'Card directory missing required "meta.json"',
           });
+          continue;
         }
-      }
-      if (!isNonEmptyString(parsed.value.name)) {
-        issues.push({ file: rel, severity: 'error', message: 'Card missing required "name" field' });
-      }
-      if (
-        parsed.value.embeddedLorebook !== undefined &&
-        !Array.isArray(parsed.value.embeddedLorebook)
-      ) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Card field "embeddedLorebook" must be an array',
-        });
-      } else if (Array.isArray(parsed.value.embeddedLorebook)) {
-        for (const entry of parsed.value.embeddedLorebook) {
-          if (isPlainObject(entry) && entry.useRegex === true && Array.isArray(entry.keys)) {
-            for (const key of entry.keys) {
-              if (typeof key !== 'string' || !key.trim()) continue;
-              const m = key.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
-              try {
-                new RegExp(m ? m[1] : key, m ? m[2] : 'i');
-              } catch {
-                issues.push({
-                  file: rel,
-                  severity: 'warn',
-                  message: `Invalid embedded lore regex key "${key}"`,
-                });
-              }
-            }
+        const parsed = readAndParseJson(dataDir, metaFp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card meta.json must be a JSON object' });
+          continue;
+        }
+        if (!isNonEmptyString(parsed.value.id)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card missing required "id" field' });
+        } else {
+          const expectedDir = sanitizeId(parsed.value.id, 'card');
+          validCardIds.add(parsed.value.id);
+          if (entry.name !== expectedDir) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Card directory "${entry.name}" does not match sanitizeId(id) "${expectedDir}"`,
+            });
           }
         }
-      }
-      if (Array.isArray(parsed.value.postRegex)) {
-        for (const r of parsed.value.postRegex) {
-          if (isPlainObject(r) && typeof r.pattern === 'string' && r.pattern) {
-            try {
-              new RegExp(r.pattern, typeof r.flags === 'string' ? r.flags : 'g');
-            } catch {
-              issues.push({
-                file: rel,
-                severity: 'error',
-                message: `Invalid card postRegex pattern: ${r.pattern}`,
-              });
-            }
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card missing required "name" field' });
+        }
+        if (parsed.value.tags !== undefined && !Array.isArray(parsed.value.tags)) {
+          issues.push({ file: rel, severity: 'warn', message: 'Card field "tags" should be an array' });
+        }
+        validateLoreMarkdownFiles(dataDir, path.join(cDir, 'lore'), issues, 'embedded lore');
+        const postRegexFp = path.join(cDir, 'scripts', 'post_regex.json');
+        if (fs.existsSync(postRegexFp)) {
+          const prParsed = readAndParseJson(dataDir, postRegexFp, issues);
+          if (prParsed.ok) {
+            validatePostRegexArray(relPosix(dataDir, postRegexFp), prParsed.value, issues, 'card');
           }
         }
-      }
-      if (parsed.value.tags !== undefined && !Array.isArray(parsed.value.tags)) {
-        issues.push({ file: rel, severity: 'warn', message: 'Card field "tags" should be an array' });
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        const fp = path.join(cardsDir, entry.name);
+        const rel = relPosix(dataDir, fp);
+        const parsed = readAndParseJson(dataDir, fp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card file must be a JSON object' });
+          continue;
+        }
+        if (!isNonEmptyString(parsed.value.id)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card missing required "id" field' });
+        } else {
+          const expectedName = `${sanitizeId(parsed.value.id, 'card')}.json`;
+          validCardIds.add(parsed.value.id);
+          if (entry.name !== expectedName) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Card filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
+            });
+          }
+        }
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({ file: rel, severity: 'error', message: 'Card missing required "name" field' });
+        }
+        if (Array.isArray(parsed.value.postRegex)) {
+          validatePostRegexArray(rel, parsed.value.postRegex, issues, 'card');
+        }
       }
     }
   }
 
-  // 4. worldbooks/*.json
+  // 4. worldbooks/<id>/ (multi-file git repo) & any stray flat worldbooks/*.json
   const validWorldbookIds = new Set<string>();
   const wbDir = path.join(dataDir, 'worldbooks');
   if (fs.existsSync(wbDir)) {
-    for (const name of fs.readdirSync(wbDir).filter((f) => f.endsWith('.json')).sort()) {
-      const fp = path.join(wbDir, name);
-      const rel = relPosix(dataDir, fp);
-      const parsed = readAndParseJson(dataDir, fp, issues);
-      if (!parsed.ok) continue;
-      if (!isPlainObject(parsed.value)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Worldbook file must be a JSON object',
-        });
-        continue;
-      }
-      if (!isNonEmptyString(parsed.value.id)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Worldbook missing required "id" field',
-        });
-      } else {
-        const expectedName = `${sanitizeId(parsed.value.id, 'wb')}.json`;
-        validWorldbookIds.add(parsed.value.id);
-        if (name !== expectedName) {
+    for (const entry of fs.readdirSync(wbDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) {
+        const wDir = path.join(wbDir, entry.name);
+        const metaFp = path.join(wDir, 'meta.json');
+        const rel = relPosix(dataDir, metaFp);
+        if (!fs.existsSync(metaFp)) {
+          issues.push({
+            file: relPosix(dataDir, wDir),
+            severity: 'error',
+            message: 'Worldbook directory missing required "meta.json"',
+          });
+          continue;
+        }
+        const parsed = readAndParseJson(dataDir, metaFp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
+          issues.push({ file: rel, severity: 'error', message: 'Worldbook meta.json must be a JSON object' });
+          continue;
+        }
+        if (!isNonEmptyString(parsed.value.id)) {
+          issues.push({ file: rel, severity: 'error', message: 'Worldbook missing required "id" field' });
+        } else {
+          const expectedDir = sanitizeId(parsed.value.id, 'wb');
+          validWorldbookIds.add(parsed.value.id);
+          if (entry.name !== expectedDir) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Worldbook directory "${entry.name}" does not match sanitizeId(id) "${expectedDir}"`,
+            });
+          }
+        }
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({ file: rel, severity: 'error', message: 'Worldbook missing required "name" field' });
+        }
+        validateLoreMarkdownFiles(dataDir, path.join(wDir, 'entries'), issues, 'worldbook');
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        const fp = path.join(wbDir, entry.name);
+        const rel = relPosix(dataDir, fp);
+        const parsed = readAndParseJson(dataDir, fp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
           issues.push({
             file: rel,
             severity: 'error',
-            message: `Worldbook filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+            message: 'Worldbook file must be a JSON object',
           });
+          continue;
         }
-      }
-      if (!isNonEmptyString(parsed.value.name)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Worldbook missing required "name" field',
-        });
-      }
-      if (!Array.isArray(parsed.value.entries)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Worldbook missing required "entries" array',
-        });
-      } else {
-        const badCount = parsed.value.entries.filter(
-          (e) => !isPlainObject(e) || typeof e.content !== 'string',
-        ).length;
-        if (badCount > 0) {
+        if (!isNonEmptyString(parsed.value.id)) {
           issues.push({
             file: rel,
-            severity: 'warn',
-            message: `Worldbook contains ${badCount} malformed entr${badCount === 1 ? 'y' : 'ies'} missing string "content"`,
+            severity: 'error',
+            message: 'Worldbook missing required "id" field',
+          });
+        } else {
+          const expectedName = `${sanitizeId(parsed.value.id, 'wb')}.json`;
+          validWorldbookIds.add(parsed.value.id);
+          if (entry.name !== expectedName) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Worldbook filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
+            });
+          }
+        }
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Worldbook missing required "name" field',
           });
         }
-        for (const entry of parsed.value.entries) {
-          if (isPlainObject(entry) && entry.useRegex === true && Array.isArray(entry.keys)) {
-            for (const key of entry.keys) {
-              if (typeof key !== 'string' || !key.trim()) continue;
-              const m = key.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
-              try {
-                new RegExp(m ? m[1] : key, m ? m[2] : 'i');
-              } catch {
-                issues.push({
-                  file: rel,
-                  severity: 'warn',
-                  message: `Invalid worldbook regex key "${key}"`,
-                });
-              }
-            }
-          }
+        if (!Array.isArray(parsed.value.entries)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Worldbook missing required "entries" array',
+          });
         }
       }
     }
   }
 
-  // 5. presets/*.json
+  // 5. presets/<id>/ (multi-file git repo) & any stray flat presets/*.json
   const validPresetIds = new Set<string>();
   const presetsDir = path.join(dataDir, 'presets');
   if (fs.existsSync(presetsDir)) {
-    for (const name of fs.readdirSync(presetsDir).filter((f) => f.endsWith('.json')).sort()) {
-      const fp = path.join(presetsDir, name);
-      const rel = relPosix(dataDir, fp);
-      const parsed = readAndParseJson(dataDir, fp, issues);
-      if (!parsed.ok) continue;
-      if (!isPlainObject(parsed.value)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Preset file must be a JSON object',
-        });
-        continue;
-      }
-      if (!isNonEmptyString(parsed.value.id)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Preset missing required "id" field',
-        });
-      } else {
-        const expectedName = `${sanitizeId(parsed.value.id, 'preset')}.json`;
-        validPresetIds.add(parsed.value.id);
-        if (name !== expectedName) {
+    for (const entry of fs.readdirSync(presetsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) {
+        const pDir = path.join(presetsDir, entry.name);
+        const metaFp = path.join(pDir, 'meta.json');
+        const rel = relPosix(dataDir, metaFp);
+        if (!fs.existsSync(metaFp)) {
           issues.push({
-            file: rel,
+            file: relPosix(dataDir, pDir),
             severity: 'error',
-            message: `Preset filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+            message: 'Preset directory missing required "meta.json"',
           });
+          continue;
         }
-      }
-      if (!isNonEmptyString(parsed.value.name)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Preset missing required "name" field',
-        });
-      }
-      if (!Array.isArray(parsed.value.modules)) {
-        issues.push({
-          file: rel,
-          severity: 'error',
-          message: 'Preset missing required "modules" array',
-        });
-      } else {
-        const badCount = parsed.value.modules.filter(
-          (m) => !isPlainObject(m) || !isNonEmptyString(m.id) || !isNonEmptyString(m.name),
-        ).length;
-        if (badCount > 0) {
-          issues.push({
-            file: rel,
-            severity: 'warn',
-            message: `Preset contains ${badCount} malformed module${badCount === 1 ? '' : 's'} missing "id" or "name"`,
-          });
+        const parsed = readAndParseJson(dataDir, metaFp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
+          issues.push({ file: rel, severity: 'error', message: 'Preset meta.json must be a JSON object' });
+          continue;
         }
-      }
-      if (isNonEmptyString(parsed.value.processorFile)) {
-        const procPath = path.join(presetsDir, path.basename(parsed.value.processorFile));
-        if (!fs.existsSync(procPath)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
-          });
+        if (!isNonEmptyString(parsed.value.id)) {
+          issues.push({ file: rel, severity: 'error', message: 'Preset missing required "id" field' });
+        } else {
+          const expectedDir = sanitizeId(parsed.value.id, 'preset');
+          validPresetIds.add(parsed.value.id);
+          if (entry.name !== expectedDir) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Preset directory "${entry.name}" does not match sanitizeId(id) "${expectedDir}"`,
+            });
+          }
         }
-      }
-      if (Array.isArray(parsed.value.postRegex)) {
-        for (const r of parsed.value.postRegex) {
-          if (isPlainObject(r) && typeof r.pattern === 'string' && r.pattern) {
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({ file: rel, severity: 'error', message: 'Preset missing required "name" field' });
+        }
+
+        // Validate modules/*.md frontmatter
+        const modDir = path.join(pDir, 'modules');
+        if (fs.existsSync(modDir)) {
+          for (const f of fs.readdirSync(modDir).filter((x) => x.endsWith('.md')).sort()) {
+            const mfp = path.join(modDir, f);
+            const mrel = relPosix(dataDir, mfp);
             try {
-              new RegExp(r.pattern, typeof r.flags === 'string' ? r.flags : 'g');
-            } catch {
+              const { meta: mMeta } = parseFrontmatterMarkdown(fs.readFileSync(mfp, 'utf8'), mrel);
+              if (!isNonEmptyString(mMeta.id) || !isNonEmptyString(mMeta.name)) {
+                issues.push({
+                  file: mrel,
+                  severity: 'warn',
+                  message: 'Preset module missing "id" or "name" in ---json frontmatter',
+                });
+              }
+            } catch (err) {
               issues.push({
-                file: rel,
+                file: mrel,
                 severity: 'error',
-                message: `Invalid preset postRegex pattern: ${r.pattern}`,
+                message: `Invalid preset module frontmatter: ${err instanceof Error ? err.message : String(err)}`,
               });
             }
           }
+        }
+
+        // Validate pre_rules/*.md frontmatter
+        const preDir = path.join(pDir, 'pre_rules');
+        if (fs.existsSync(preDir)) {
+          for (const f of fs.readdirSync(preDir).filter((x) => x.endsWith('.md')).sort()) {
+            const rfp = path.join(preDir, f);
+            const rrel = relPosix(dataDir, rfp);
+            try {
+              parseFrontmatterMarkdown(fs.readFileSync(rfp, 'utf8'), rrel);
+            } catch (err) {
+              issues.push({
+                file: rrel,
+                severity: 'error',
+                message: `Invalid preset preRule frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            }
+          }
+        }
+
+        if (isNonEmptyString(parsed.value.processorFile)) {
+          const baseName = path.basename(parsed.value.processorFile);
+          const inDirPath = path.join(pDir, baseName);
+          const legacyFlatPath = path.join(presetsDir, baseName);
+          if (!fs.existsSync(inDirPath) && !fs.existsSync(legacyFlatPath)) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
+            });
+          }
+        }
+        if (parsed.value.postRegex !== undefined) {
+          validatePostRegexArray(rel, parsed.value.postRegex, issues, 'preset');
+        }
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        const fp = path.join(presetsDir, entry.name);
+        const rel = relPosix(dataDir, fp);
+        const parsed = readAndParseJson(dataDir, fp, issues);
+        if (!parsed.ok) continue;
+        if (!isPlainObject(parsed.value)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Preset file must be a JSON object',
+          });
+          continue;
+        }
+        if (!isNonEmptyString(parsed.value.id)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Preset missing required "id" field',
+          });
+        } else {
+          const expectedName = `${sanitizeId(parsed.value.id, 'preset')}.json`;
+          validPresetIds.add(parsed.value.id);
+          if (entry.name !== expectedName) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Preset filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
+            });
+          }
+        }
+        if (!isNonEmptyString(parsed.value.name)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Preset missing required "name" field',
+          });
+        }
+        if (!Array.isArray(parsed.value.modules)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Preset missing required "modules" array',
+          });
+        }
+        if (isNonEmptyString(parsed.value.processorFile)) {
+          const procPath = path.join(presetsDir, path.basename(parsed.value.processorFile));
+          if (!fs.existsSync(procPath)) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
+            });
+          }
+        }
+        if (parsed.value.postRegex !== undefined) {
+          validatePostRegexArray(rel, parsed.value.postRegex, issues, 'preset');
         }
       }
     }
@@ -704,15 +872,9 @@ export function buildCampaignRadarIndex(
 
   // Active card summary
   const rawCard = meta.cardId ? store.getCard(meta.cardId) : null;
-  let hasAvatar = false;
-  if (rawCard) {
-    if (rawCard.avatarFile) {
-      hasAvatar = true;
-    } else {
-      const pngFallback = path.join(store.dataDir, 'cards', `${sanitizeId(rawCard.id, 'card')}.png`);
-      hasAvatar = fs.existsSync(pngFallback);
-    }
-  }
+  const hasAvatar = Boolean(
+    rawCard && (rawCard.avatarFile || store.resolveCardAvatarFilePath(rawCard)),
+  );
   const card = rawCard
     ? {
         id: rawCard.id,

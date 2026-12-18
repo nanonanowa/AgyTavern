@@ -139,10 +139,31 @@ function statMtimeMsSafe(fp: string): number {
 }
 
 function getCardAvatarSig(card: CharacterCardData): string {
-  if (!card.avatarFile) return '';
-  const fp = path.join(store.dataDir, 'cards', path.basename(card.avatarFile));
+  const fp = store.resolveCardAvatarFilePath(card);
+  if (!fp) return '';
   const mt = statMtimeMsSafe(fp);
-  return mt > 0 ? `${card.avatarFile}:${mt}` : '';
+  return mt > 0 ? `${path.basename(fp)}:${mt}` : '';
+}
+
+function getAssetTreeMtimeSig(rootDir: string, depth = 0): number {
+  let maxMtime = statMtimeMsSafe(rootDir);
+  if (depth >= 3 || !fs.existsSync(rootDir)) return maxMtime;
+  try {
+    for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+      if (entry.name === '.git') continue;
+      const full = path.join(rootDir, entry.name);
+      if (entry.isDirectory()) {
+        const sub = getAssetTreeMtimeSig(full, depth + 1);
+        if (sub > maxMtime) maxMtime = sub;
+      } else {
+        const mt = statMtimeMsSafe(full);
+        if (mt > maxMtime) maxMtime = mt;
+      }
+    }
+  } catch {
+    // ignore transient filesystem errors
+  }
+  return maxMtime;
 }
 
 function getCachedCardAvatarDataUrl(card: CharacterCardData): string | null {
@@ -173,9 +194,9 @@ function computeQuickStateVersion(
     String(statMtimeMsSafe(path.join(dataDir, 'hook-state.json'))),
     String(statMtimeMsSafe(path.join(dataDir, 'active-turn.json'))),
     String(statMtimeMsSafe(path.join(dataDir, 'taste-anchors.md'))),
-    String(statMtimeMsSafe(path.join(dataDir, 'cards'))),
-    String(statMtimeMsSafe(path.join(dataDir, 'worldbooks'))),
-    String(statMtimeMsSafe(path.join(dataDir, 'presets'))),
+    String(getAssetTreeMtimeSig(path.join(dataDir, 'cards'))),
+    String(getAssetTreeMtimeSig(path.join(dataDir, 'worldbooks'))),
+    String(getAssetTreeMtimeSig(path.join(dataDir, 'presets'))),
     String(statMtimeMsSafe(path.join(dataDir, 'personas'))),
     String(statMtimeMsSafe(path.join(dataDir, 'campaigns'))),
     campDir ? String(statMtimeMsSafe(campDir)) : '0',

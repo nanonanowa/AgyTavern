@@ -7,7 +7,12 @@
  *   node scripts/studio-cli.mjs list
  *   node scripts/studio-cli.mjs inspect-st <filePath> [--index N] [--section prompts|regex|extensions|lore]
  *   node scripts/studio-cli.mjs scaffold <filePath> [--kind auto|card|worldbook|preset|chat] [--out <outFile>]
- *   node scripts/studio-cli.mjs save <card|worldbook|preset> <jsonFile> [--activate]
+ *   node scripts/studio-cli.mjs save <card|worldbook|preset> <jsonFile> [--activate] [--no-commit] [--message "..."]
+ *   node scripts/studio-cli.mjs git-status [card|worldbook|preset] [id]
+ *   node scripts/studio-cli.mjs diff <card|worldbook|preset> <id> [--rev <hash>]
+ *   node scripts/studio-cli.mjs commit <card|worldbook|preset> <id> [--message "..."]
+ *   node scripts/studio-cli.mjs history <card|worldbook|preset> <id> [--limit N]
+ *   node scripts/studio-cli.mjs rollback <card|worldbook|preset> <id> [--rev <hash>] [--no-commit]
  *   node scripts/studio-cli.mjs test-preset <presetId> [--input "..."] [--sample-output "..."]
  *   node scripts/studio-cli.mjs test-lore <campaignId> --text "..."
  *   node scripts/studio-cli.mjs export <kind> <id> [--out <path>] [--include-user] [--chapter-size N]
@@ -63,6 +68,31 @@ const {
 const { collectAllLoreEntriesAnnotated, scanTriggeredLoreAdvanced } = await importDist('lore-engine.js');
 const { getBranchAncestryTurns } = await importDist('branch-engine.js');
 const { validateDataDirectory } = await importDist('data-guard.js');
+const {
+  commitAssetRepo,
+  getAssetGitDiff,
+  getAssetGitLog,
+  getAssetGitStatus,
+  rollbackAssetRepo,
+} = await importDist('asset-git.js');
+
+function resolveAssetRepoTarget(kind, id) {
+  if (!['card', 'worldbook', 'preset'].includes(kind) || !id) {
+    console.error('Expected <card|worldbook|preset> <id>');
+    process.exit(1);
+  }
+  const dir = store.assetDir(kind, id);
+  if (!fs.existsSync(dir)) {
+    console.error(`Asset directory not found: ${dir}`);
+    process.exit(1);
+  }
+  return {
+    kind,
+    id,
+    dir,
+    relDir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+  };
+}
 
 function parseFlags(argv) {
   const positional = [];
@@ -75,13 +105,16 @@ function parseFlags(argv) {
         flags[tok.slice(2, eq)] = tok.slice(eq + 1);
       } else {
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
+        if (next !== undefined && !next.startsWith('-')) {
           flags[tok.slice(2)] = next;
           i += 1;
         } else {
           flags[tok.slice(2)] = true;
         }
       }
+    } else if (tok === '-m' && argv[i + 1] !== undefined) {
+      flags.m = argv[i + 1];
+      i += 1;
     } else {
       positional.push(tok);
     }
@@ -107,27 +140,48 @@ switch (cmd) {
         activeCampaignId: store.getConfig().activeCampaignId,
         activePresetId: store.getConfig().activePresetId,
       },
-      cards: store.listCards().map((c) => ({
-        id: c.id,
-        name: c.name,
-        embeddedLoreCount: c.embeddedLorebook?.length || 0,
-        greetingsCount: 1 + (c.alternateGreetings?.length || 0),
-        hasCustomCss: Boolean(c.customCss),
-        postRegexCount: c.postRegex?.length || 0,
-      })),
-      worldbooks: store.listWorldbooks().map((w) => ({
-        id: w.id,
-        name: w.name,
-        entryCount: w.entries.length,
-      })),
-      presets: store.listPresets().map((p) => ({
-        id: p.id,
-        name: p.name,
-        moduleCount: p.modules.length,
-        enabledCount: p.modules.filter((m) => m.enabled).length,
-        processorFile: p.processorFile || null,
-        hasCustomCss: Boolean(p.customCss),
-      })),
+      cards: store.listCards().map((c) => {
+        const dir = store.cardDir(c.id);
+        const git = getAssetGitStatus(dir);
+        return {
+          id: c.id,
+          name: c.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          embeddedLoreCount: c.embeddedLorebook?.length || 0,
+          greetingsCount: 1 + (c.alternateGreetings?.length || 0),
+          hasCustomCss: Boolean(c.customCss),
+          postRegexCount: c.postRegex?.length || 0,
+          gitDirty: git.dirty,
+          gitHead: git.headShortHash,
+        };
+      }),
+      worldbooks: store.listWorldbooks().map((w) => {
+        const dir = store.worldbookDir(w.id);
+        const git = getAssetGitStatus(dir);
+        return {
+          id: w.id,
+          name: w.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          entryCount: w.entries.length,
+          gitDirty: git.dirty,
+          gitHead: git.headShortHash,
+        };
+      }),
+      presets: store.listPresets().map((p) => {
+        const dir = store.presetDir(p.id);
+        const git = getAssetGitStatus(dir);
+        return {
+          id: p.id,
+          name: p.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          moduleCount: p.modules.length,
+          enabledCount: p.modules.filter((m) => m.enabled).length,
+          processorFile: p.processorFile || null,
+          hasCustomCss: Boolean(p.customCss),
+          gitDirty: git.dirty,
+          gitHead: git.headShortHash,
+        };
+      }),
       campaigns: store.listCampaigns().map((c) => ({
         id: c.id,
         name: c.name,
@@ -357,25 +411,55 @@ switch (cmd) {
     const kind = positional[1];
     const jsonFile = positional[2];
     if (!kind || !jsonFile || !fs.existsSync(jsonFile)) {
-      console.error('Usage: save <card|worldbook|preset|bundle> <jsonFile> [--activate]');
+      console.error('Usage: save <card|worldbook|preset|bundle|chat> <jsonFile> [--activate] [--no-commit] [--message "..."]');
       process.exit(1);
     }
     const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8').replace(/^\uFEFF/, ''));
+    const saveOpts = {
+      autoCommit: !flags['no-commit'],
+      ...(typeof flags.message === 'string' ? { commitMessage: flags.message } : {}),
+    };
     if (kind === 'card') {
-      const saved = store.saveCard(raw);
-      printJson({ ok: true, kind, id: saved.id, name: saved.name });
+      const saved = store.saveCard(raw, saveOpts);
+      const dir = store.cardDir(saved.id);
+      printJson({
+        ok: true,
+        kind,
+        id: saved.id,
+        name: saved.name,
+        dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+        git: getAssetGitStatus(dir),
+      });
     } else if (kind === 'worldbook') {
-      const saved = store.saveWorldbook(raw);
-      printJson({ ok: true, kind, id: saved.id, name: saved.name, entryCount: saved.entries.length });
+      const saved = store.saveWorldbook(raw, saveOpts);
+      const dir = store.worldbookDir(saved.id);
+      printJson({
+        ok: true,
+        kind,
+        id: saved.id,
+        name: saved.name,
+        entryCount: saved.entries.length,
+        dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+        git: getAssetGitStatus(dir),
+      });
     } else if (kind === 'preset') {
-      const saved = store.savePreset(raw);
+      const saved = store.savePreset(raw, saveOpts);
       if (flags.activate) {
         store.saveConfig({ activePresetId: saved.id });
         const activeCampId = store.getConfig().activeCampaignId;
         const camp = activeCampId ? store.getCampaign(activeCampId) : null;
         if (camp) store.saveCampaign({ ...camp, presetId: saved.id });
       }
-      printJson({ ok: true, kind, id: saved.id, name: saved.name, activated: Boolean(flags.activate) });
+      const dir = store.presetDir(saved.id);
+      printJson({
+        ok: true,
+        kind,
+        id: saved.id,
+        name: saved.name,
+        activated: Boolean(flags.activate),
+        dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+        git: getAssetGitStatus(dir),
+      });
     } else if (kind === 'bundle') {
       const res = importCampaignBundle(store, raw);
       printJson({ ok: true, kind, campaignId: res.campaign.id, turnCount: res.turnCount });
@@ -396,6 +480,109 @@ switch (cmd) {
       console.error(`Unsupported kind: ${kind}`);
       process.exit(1);
     }
+    break;
+  }
+
+  case 'git-status': {
+    const kind = positional[1];
+    const id = positional[2];
+    if (kind && id) {
+      const target = resolveAssetRepoTarget(kind, id);
+      printJson({ ...target, git: getAssetGitStatus(target.dir) });
+      break;
+    }
+    const items = [];
+    if (!kind || kind === 'card') {
+      for (const c of store.listCards()) {
+        const dir = store.cardDir(c.id);
+        items.push({
+          kind: 'card',
+          id: c.id,
+          name: c.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          git: getAssetGitStatus(dir),
+        });
+      }
+    }
+    if (!kind || kind === 'worldbook') {
+      for (const w of store.listWorldbooks()) {
+        const dir = store.worldbookDir(w.id);
+        items.push({
+          kind: 'worldbook',
+          id: w.id,
+          name: w.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          git: getAssetGitStatus(dir),
+        });
+      }
+    }
+    if (!kind || kind === 'preset') {
+      for (const p of store.listPresets()) {
+        const dir = store.presetDir(p.id);
+        items.push({
+          kind: 'preset',
+          id: p.id,
+          name: p.name,
+          dir: path.relative(store.rootDir, dir).split(path.sep).join('/'),
+          git: getAssetGitStatus(dir),
+        });
+      }
+    }
+    printJson({
+      total: items.length,
+      dirtyCount: items.filter((x) => x.git.dirty).length,
+      repos: items,
+    });
+    break;
+  }
+
+  case 'diff': {
+    const target = resolveAssetRepoTarget(positional[1], positional[2]);
+    const res = getAssetGitDiff(target.dir, typeof flags.rev === 'string' ? flags.rev : undefined);
+    if (flags.json) {
+      printJson({ ...target, ...res });
+    } else {
+      if (!res.gitAvailable) {
+        console.log('Git is not installed on this machine.');
+      } else if (!res.diff) {
+        console.log(`[clean] No diff in ${target.relDir}`);
+      } else {
+        process.stdout.write(res.diff + '\n');
+      }
+    }
+    break;
+  }
+
+  case 'commit': {
+    const target = resolveAssetRepoTarget(positional[1], positional[2]);
+    const msg =
+      (typeof flags.message === 'string' && flags.message.trim()) ||
+      (typeof flags.m === 'string' && flags.m.trim()) ||
+      `update: ${target.kind} ${target.id}`;
+    const res = commitAssetRepo(target.dir, msg);
+    printJson({ ...target, ...res });
+    break;
+  }
+
+  case 'history': {
+    const target = resolveAssetRepoTarget(positional[1], positional[2]);
+    const limit = flags.limit ? Number(flags.limit) : 20;
+    printJson({
+      ...target,
+      git: getAssetGitStatus(target.dir),
+      commits: getAssetGitLog(target.dir, limit),
+    });
+    break;
+  }
+
+  case 'rollback': {
+    const target = resolveAssetRepoTarget(positional[1], positional[2]);
+    const res = rollbackAssetRepo(target.dir, {
+      rev: typeof flags.rev === 'string' ? flags.rev : undefined,
+      commit: !flags['no-commit'],
+    });
+    printJson({ ...target, ...res });
+    if (!res.ok) process.exit(1);
     break;
   }
 
@@ -584,7 +771,7 @@ switch (cmd) {
     console.log(
       [
         'AgyTavern Studio CLI',
-        'Commands: list | inspect-st | scaffold | save | test-preset | test-lore | export | validate',
+        'Commands: list | inspect-st | scaffold | save | git-status | diff | commit | history | rollback | test-preset | test-lore | export | validate',
       ].join('\n'),
     );
 }

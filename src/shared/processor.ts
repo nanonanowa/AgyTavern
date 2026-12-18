@@ -85,7 +85,7 @@ async function loadCompanionProcessor(
   preset: PresetProfile | null,
 ): Promise<PresetProcessorModule | null> {
   if (!preset?.processorFile) return null;
-  const fullPath = store.resolvePresetProcessorPath(preset.processorFile);
+  const fullPath = store.resolvePresetProcessorPath(preset.processorFile, preset.id);
   if (!fullPath || !fs.existsSync(fullPath)) return null;
   try {
     const mtime = Math.trunc(fs.statSync(fullPath).mtimeMs);

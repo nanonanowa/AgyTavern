@@ -73,7 +73,7 @@ export interface CharacterCardData {
   customCss?: CustomCssBundle;
   /** Opaque SillyTavern V2/V3 metadata (creator, character_version, extensions, assets, characterBookMeta) */
   stMeta?: Record<string, unknown>;
-  /** Relative filename of preserved PNG portrait inside data/cards/ (e.g. "<id>.png") */
+  /** Relative filename of preserved PNG portrait inside data/cards/<id>/ (e.g. "avatar.png") */
   avatarFile?: string;
   sourcePath?: string;
   importedAt: string;
@@ -188,7 +188,7 @@ export interface PresetProfile {
   postExtractTags?: PostExtractTagRule[];
   /** Declarative post-commit regex cleaners */
   postRegex?: PostRegexRule[];
-  /** Optional companion JS processor file inside data/presets/ (e.g. "my-preset.processor.mjs") */
+  /** Optional companion JS processor file inside data/presets/<id>/ (e.g. "processor.mjs") */
   processorFile?: string;
   /** Optional preset-scoped custom CSS bundle */
   customCss?: CustomCssBundle;

@@ -10,8 +10,8 @@ description: >-
 
 ## 目标产物位置
 
-- 主配置文件：通过 `node scripts/studio-cli.mjs save preset <tmp.json> --activate` 原子写入 `data/presets/<safe_id>.json`（绝不手拼可能与 `sanitizeId(id)` 不一致的文件名）。
-- 可选伴生处理器（仅当预设含无法用声明式规则表达的动态脚本/状态机时创建）：`data/presets/<safe_id>.processor.mjs`。
+- 预设独立仓库：通过 `node scripts/studio-cli.mjs save preset <tmp.json> --activate`（修改已有预设时加 `--no-commit` 留待审阅 diff）原子拆包写入 `data/presets/<safe_id>/`（含 `.git/`、`meta.json`、`persona_role.md`、`output_theater.md`、`output_chat.md`、`modules/*.md`、`pre_rules/*.md`、`css/*.css`）。
+- 可选伴生处理器（仅当预设含无法用声明式规则表达的动态脚本/状态机时创建）：`data/presets/<safe_id>/processor.mjs`（与预设同仓追踪版本，在 `meta.json` 写 `"processorFile": "processor.mjs"`）。
 - 绝不修改只读挂载的 `/mnt/st-data/`。
 
 ## 移植 5 条铁律
@@ -28,10 +28,11 @@ description: >-
    - `outputContractTheater` 必须指示主对话框**逐字流式输出纯净正文**（不套 `<game>`/`<options>` 外壳），正文写完后再调 `rp_commit_turn` 仅提交元数据（`options`、`comment`、`tags`、`panels`、`status` 按原预设需求按需填写）。
    - 原预设自带 HTML/Markdown 状态栏、折叠内心话、背景动态时，映射到 `panels` 或 `postExtractTags`（支持在侧边栏与底栏隔离渲染 HTML + 局部 `<style>`），必要时写入 `customCss: { shared, sidebar, turnBar }`。
 4. **单选档位用 `radioGroup`，快捷控制用 `quickActions`**。
-5. **落盘后必须冒烟测试 + 完整性校验**：
-   - `node scripts/studio-cli.mjs save preset <file> --activate`
-   - `node scripts/studio-cli.mjs test-preset <presetId>`（验证 `preRules`、`postRegex`、`postExtractTags` 及 `.processor.mjs` 零报错）
+5. **落盘后必须冒烟测试 + 完整性校验 + Diff 审阅**：
+   - 新预设：`node scripts/studio-cli.mjs save preset <file> --activate`；改已有预设：直接 `edit_file` 对应 `modules/*.md` / `output_theater.md` / `css/*.css` / `processor.mjs`（或 `save preset <file> --no-commit`）；
+   - `node scripts/studio-cli.mjs test-preset <presetId>`（验证 `preRules`、`postRegex`、`postExtractTags` 及 `processor.mjs` 零报错）
    - `node scripts/studio-cli.mjs validate`（确认零 error）
+   - 若修改了已有预设，展示 `node scripts/studio-cli.mjs diff preset <presetId>`，用户确认后 `commit` 或按需 `rollback`。
 
 ## 汇报与收尾
 

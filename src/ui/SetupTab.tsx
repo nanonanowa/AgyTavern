@@ -1929,7 +1929,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       key: 'post',
                       label: '后处理与伴生脚本配置',
                       text: [
-                        p.processorFile ? `伴生脚本：data/presets/${p.processorFile}` : '',
+                        p.processorFile ? `伴生脚本：data/presets/${p.id}/${p.processorFile}` : '',
                         p.postExtractTags?.length
                           ? `标签抽取：${p.postExtractTags.map((t) => `<${t.tag}> → ${t.title}`).join('，')}`
                           : '',
