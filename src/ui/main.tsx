@@ -36,7 +36,9 @@ function AgyTavernApp() {
   const readerEndRef = useRef<HTMLDivElement | null>(null);
   const readerSearchInputRef = useRef<HTMLInputElement | null>(null);
   const typographyPopoverRef = useRef<HTMLDivElement | null>(null);
+  const lorePopoverRef = useRef<HTMLDivElement | null>(null);
   const prevFloorCtxRef = useRef({ campId: '', timelineId: '', count: 0, lastId: '' });
+  const didInitialBottomScrollRef = useRef('');
   const floorRailRef = useRef<HTMLElement | null>(null);
   const flashTimerRef = useRef<number | undefined>(undefined);
   const confirmTimerRef = useRef<number | undefined>(undefined);
@@ -72,6 +74,9 @@ function AgyTavernApp() {
 
   // Reader polish state
   const [typographyOpen, setTypographyOpen] = useState(false);
+  const [lorePopoverOpen, setLorePopoverOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [readerSearch, setReaderSearch] = useState('');
   const [readerStarredOnly, setReaderStarredOnly] = useState(false);
 
@@ -107,17 +112,23 @@ function AgyTavernApp() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Close Aa popover on outside click or Escape
+  // Close Aa / Lore popovers on outside click or Escape
   useEffect(() => {
-    if (!typographyOpen) return;
+    if (!typographyOpen && !lorePopoverOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      const box = typographyPopoverRef.current;
-      if (box && !box.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (typographyOpen && typographyPopoverRef.current && !typographyPopoverRef.current.contains(target)) {
         setTypographyOpen(false);
+      }
+      if (lorePopoverOpen && lorePopoverRef.current && !lorePopoverRef.current.contains(target)) {
+        setLorePopoverOpen(false);
       }
     };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTypographyOpen(false);
+      if (e.key === 'Escape') {
+        setTypographyOpen(false);
+        setLorePopoverOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onEsc);
@@ -125,7 +136,7 @@ function AgyTavernApp() {
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onEsc);
     };
-  }, [typographyOpen]);
+  }, [typographyOpen, lorePopoverOpen]);
 
   const requestConfirm = useCallback(
     (key: string, onConfirmed: () => void) => {
@@ -546,6 +557,72 @@ function AgyTavernApp() {
     };
   }, [connected, applyIncomingState]);
 
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const scroller = mainScrollRef.current;
+    if (!scroller) return;
+    setUnreadFloorNum(null);
+    setShowScrollToBottom(false);
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior });
+  }, []);
+
+  const scrollToTop = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const scroller = mainScrollRef.current;
+    if (!scroller) return;
+    scroller.scrollTo({ top: 0, behavior });
+  }, []);
+
+  // Reset initial-bottom scroll flag whenever leaving Reader so returning lands cleanly at latest floor
+  useEffect(() => {
+    if (tab !== 'reader') {
+      didInitialBottomScrollRef.current = '';
+      setShowScrollToBottom(false);
+    }
+  }, [tab]);
+
+  // Default open / campaign-branch switch directly to the latest floor (bottom) when turns exist
+  useEffect(() => {
+    if (tab !== 'reader') return;
+    const campId = state?.activeCampaign?.id || '';
+    const timelineId = state?.activeBranch?.id || state?.activeTimelineId || '';
+    const turns = state?.currentArcTurns || [];
+    const prior = state?.priorArcTurns || [];
+    const totalTurns = turns.length + prior.length;
+    if (!campId) return;
+    const ctxKey = `${campId}:${timelineId}`;
+    if (didInitialBottomScrollRef.current === ctxKey) return;
+    didInitialBottomScrollRef.current = ctxKey;
+
+    if (totalTurns === 0 || readerSearch.trim() || readerStarredOnly) {
+      mainScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+      setShowScrollToBottom(false);
+      return;
+    }
+
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const scroller = mainScrollRef.current;
+        if (!scroller) return;
+        scroller.scrollTop = scroller.scrollHeight;
+        setShowScrollToBottom(false);
+        setUnreadFloorNum(null);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [
+    tab,
+    state?.activeCampaign?.id,
+    state?.activeBranch?.id,
+    state?.activeTimelineId,
+    state?.currentArcTurns?.length,
+    state?.priorArcTurns?.length,
+    readerSearch,
+    readerStarredOnly,
+  ]);
+
   useEffect(() => {
     const campId = state?.activeCampaign?.id || '';
     const timelineId = state?.activeBranch?.id || state?.activeTimelineId || '';
@@ -560,9 +637,14 @@ function AgyTavernApp() {
       setFloorRevIdx({});
       setUnreadFloorNum(null);
       setEditingNoteTurnId(null);
+      setLorePopoverOpen(false);
       if (campId !== prev.campId) {
+        if (readerSearch || readerStarredOnly) {
+          didInitialBottomScrollRef.current = '';
+        }
         setReaderSearch('');
         setReaderStarredOnly(false);
+        setSearchOpen(false);
         setCollapsedPriorArcs({});
       }
       prevFloorCtxRef.current = { campId, timelineId, count, lastId };
@@ -881,34 +963,38 @@ function AgyTavernApp() {
   }, [collapsedPriorArcs]);
 
   useEffect(() => {
-    if (!showFloorRail) return;
+    if (tab !== 'reader' || !camp) return;
     const scroller = mainScrollRef.current;
     if (!scroller) return;
     const keys = navItemsKeySig ? navItemsKeySig.split(',') : [];
     let raf = 0;
     const updateActive = () => {
       raf = 0;
-      const scrollerRect = scroller.getBoundingClientRect();
-      const anchorY = scrollerRect.top + Math.min(140, scrollerRect.height * 0.28);
-      let bestKey = keys[0] || '';
-      let bestDist = Number.POSITIVE_INFINITY;
-      for (const k of keys) {
-        const el = floorElsRef.current[k];
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.top <= anchorY && rect.bottom >= anchorY) {
-          bestKey = k;
-          bestDist = 0;
-          break;
+      if (showFloorRail && keys.length > 0) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const anchorY = scrollerRect.top + Math.min(140, scrollerRect.height * 0.28);
+        let bestKey = keys[0] || '';
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (const k of keys) {
+          const el = floorElsRef.current[k];
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.top <= anchorY && rect.bottom >= anchorY) {
+            bestKey = k;
+            bestDist = 0;
+            break;
+          }
+          const dist = Math.abs(rect.top - anchorY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestKey = k;
+          }
         }
-        const dist = Math.abs(rect.top - anchorY);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestKey = k;
-        }
+        if (bestKey) setActiveNavKey(bestKey);
       }
-      if (bestKey) setActiveNavKey(bestKey);
-      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120) {
+      const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      setShowScrollToBottom(distFromBottom > 260 && keys.length > 0);
+      if (distFromBottom < 120) {
         setUnreadFloorNum(null);
       }
     };
@@ -921,7 +1007,7 @@ function AgyTavernApp() {
       scroller.removeEventListener('scroll', onScroll);
       if (raf) window.cancelAnimationFrame(raf);
     };
-  }, [showFloorRail, camp?.id, state?.activeTimelineId, navItemsKeySig]);
+  }, [tab, showFloorRail, camp?.id, state?.activeTimelineId, navItemsKeySig]);
 
   useEffect(() => {
     if (!showFloorRail || !activeRailEntryId) return;
@@ -936,11 +1022,14 @@ function AgyTavernApp() {
   useEffect(() => {
     if (tab !== 'reader' || !camp) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      // Ctrl+F / Cmd+F focuses reader inline search even from inside inputs
+      // Ctrl+F / Cmd+F opens & focuses reader inline search even from inside inputs
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        readerSearchInputRef.current?.focus();
-        readerSearchInputRef.current?.select();
+        setSearchOpen(true);
+        window.requestAnimationFrame(() => {
+          readerSearchInputRef.current?.focus();
+          readerSearchInputRef.current?.select();
+        });
         return;
       }
 
@@ -1078,17 +1167,64 @@ function AgyTavernApp() {
     return groups;
   }, [state?.cards, state?.campaigns, state?.config?.cardSortOrder]);
 
+  const sortedBranchesForSticky = useMemo(() => {
+    const raw = [...(state?.branches || [])];
+    const order = state?.config?.branchSortOrder || 'recent';
+    if (order === 'tree') return raw;
+    if (order === 'floors') {
+      return raw.sort(
+        (a, b) =>
+          (b.lastFloor ?? 0) - (a.lastFloor ?? 0) ||
+          b.turnCount - a.turnCount ||
+          (b.lastActiveAt || '').localeCompare(a.lastActiveAt || ''),
+      );
+    }
+    return raw.sort(
+      (a, b) =>
+        (b.lastActiveAt || '').localeCompare(a.lastActiveAt || '') ||
+        (b.lastFloor ?? 0) - (a.lastFloor ?? 0),
+    );
+  }, [state?.branches, state?.config?.branchSortOrder]);
+
+  const campaignVarsCount = Object.keys(state?.campaignVars || {}).length;
+  const loreAndVarsTotal = triggeredLore.length + campaignVarsCount;
+
   return (
     <div className="app-shell">
       <div className="topbar">
         <div className="brand">
-          <span className="brand-title">✦ AgyTavern</span>
+          {camp ? (
+            <button
+              type="button"
+              className="topbar-card-btn"
+              disabled={inspectorLoading}
+              title={`当前角色卡：${state?.activeCard?.name || camp.name}（点击查看/编辑角色卡）`}
+              onClick={() => {
+                setTab('setup');
+                void openInspector('card', camp.cardId);
+              }}
+            >
+              {state?.activeCard?.avatarDataUrl ? (
+                <img
+                  className="topbar-card-avatar"
+                  src={state.activeCard.avatarDataUrl}
+                  alt={state.activeCard.name}
+                />
+              ) : (
+                <span className="topbar-card-avatar topbar-card-fallback">
+                  {(state?.activeCard?.name || camp.name || '✦').trim().slice(0, 1).toUpperCase()}
+                </span>
+              )}
+            </button>
+          ) : (
+            <span className="brand-title">✦ AgyTavern</span>
+          )}
           {state?.campaigns && state.campaigns.length > 0 ? (
             <select
               className="topbar-camp-select"
               disabled={busy}
               value={camp?.id || ''}
-              title="按角色卡分类切换存档剧目"
+              title={`当前角色卡：${state?.activeCard?.name || '未绑定'} · 点击按角色卡分类切换存档剧目`}
               onChange={(e) => {
                 if (e.target.value) {
                   callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
@@ -1230,277 +1366,420 @@ function AgyTavernApp() {
                 </div>
               ) : (
                 <>
-                  {/* Sticky Slim Context Bar + Aa Typography Popover */}
-                  <div className="ctx-bar sticky-ctx-bar">
-                    <div className="ctx-meter">
-                      <span>
-                        <strong>{liveTel ? `${estK}k` : `~${estK}k`}</strong> / {warnK}k
-                        <span className="ctx-meta-sub">
-                          {' '}
-                          · {liveTel ? `${liveTel.totalUserTurns} 轮 / ` : ''}
-                          {allCurrentTurns.length} 楼
-                          {liveTel && liveTel.cacheHitRatePct !== null
-                            ? ` · 缓存 ${liveTel.cacheHitRatePct}%`
-                            : ''}
+                  {/* Sticky Slim Reader Dock: Context Meter + Branch Switcher + 🔍 / 📚 / Aa Popovers */}
+                  <div className="sticky-reader-dock">
+                    <div className="ctx-bar sticky-ctx-bar">
+                      <div className="ctx-meter">
+                        <span>
+                          <strong>{liveTel ? `${estK}k` : `~${estK}k`}</strong> / {warnK}k
+                          <span className="ctx-meta-sub">
+                            {' '}
+                            · {liveTel ? `${liveTel.totalUserTurns} 轮 / ` : ''}
+                            {allCurrentTurns.length} 楼
+                            {liveTel && liveTel.cacheHitRatePct !== null
+                              ? ` · 缓存 ${liveTel.cacheHitRatePct}%`
+                              : ''}
+                          </span>
                         </span>
-                      </span>
-                      <div className="ctx-bar-track">
-                        <div className={`ctx-bar-fill ${meterClass}`} style={{ width: `${meterPct}%` }} />
+                        <div className="ctx-bar-track">
+                          <div className={`ctx-bar-fill ${meterClass}`} style={{ width: `${meterPct}%` }} />
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="row" style={{ gap: 5 }}>
-                      <div className="popover-anchor" ref={typographyPopoverRef}>
-                        <button
-                          type="button"
-                          className={`btn sm ${typographyOpen ? 'primary' : ''}`}
-                          onClick={() => setTypographyOpen((v) => !v)}
-                          title="排版、栏宽与显示偏好"
-                          aria-expanded={typographyOpen}
-                        >
-                          Aa
-                        </button>
-                        {typographyOpen && (
-                          <div className="typography-popover" role="dialog" aria-label="排版与显示设置">
-                            <div className="typo-row">
-                              <span className="typo-label">字号</span>
-                              <div className="row" style={{ gap: 4 }}>
-                                <button
-                                  type="button"
-                                  className="btn sm"
-                                  disabled={busy || fontSize <= 12}
-                                  onClick={() =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'update_ui_config',
-                                      fontSizePx: Math.max(12, fontSize - 1),
-                                    })
-                                  }
-                                >
-                                  A-
-                                </button>
-                                <span className="typo-val">{fontSize}px</span>
-                                <button
-                                  type="button"
-                                  className="btn sm"
-                                  disabled={busy || fontSize >= 22}
-                                  onClick={() =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'update_ui_config',
-                                      fontSizePx: Math.min(22, fontSize + 1),
-                                    })
-                                  }
-                                >
-                                  A+
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="typo-row">
-                              <span className="typo-label">行距</span>
-                              <div className="mode-pill">
-                                {[1.6, 1.8, 2.0].map((lh) => (
-                                  <button
-                                    key={lh}
-                                    type="button"
-                                    disabled={busy}
-                                    className={Math.abs(lineHeight - lh) < 0.05 ? 'active' : ''}
-                                    onClick={() =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'update_ui_config',
-                                        lineHeight: lh,
-                                      })
-                                    }
-                                  >
-                                    {lh.toFixed(1)}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div className="typo-row">
-                              <span className="typo-label">栏宽</span>
-                              <div className="mode-pill">
-                                {(
-                                  [
-                                    [600, '窄'],
-                                    [760, '适中'],
-                                    [920, '宽'],
-                                  ] as Array<[number, string]>
-                                ).map(([w, lbl]) => (
-                                  <button
-                                    key={w}
-                                    type="button"
-                                    disabled={busy}
-                                    className={Math.abs(readerWidthPx - w) < 40 ? 'active' : ''}
-                                    title={`${lbl} ${w}px`}
-                                    onClick={() =>
-                                      callTool('rp_app_update_campaign', {
-                                        action: 'update_ui_config',
-                                        readerWidthPx: w,
-                                      })
-                                    }
-                                  >
-                                    {lbl} {w}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div className="typo-divider" />
-
-                            <label className="check-label typo-check">
-                              <input
-                                type="checkbox"
-                                disabled={busy}
-                                checked={showCommentByDefault}
-                                onChange={(e) =>
-                                  callTool('rp_app_update_campaign', {
-                                    action: 'update_ui_config',
-                                    showCommentByDefault: e.target.checked,
-                                  })
-                                }
-                              />
-                              <span>默认展开导演备注</span>
-                            </label>
-
-                            <label className="check-label typo-check">
-                              <input
-                                type="checkbox"
-                                disabled={busy}
-                                checked={showStatusBadge}
-                                onChange={(e) =>
-                                  callTool('rp_app_update_campaign', {
-                                    action: 'update_ui_config',
-                                    showStatusBadge: e.target.checked,
-                                  })
-                                }
-                              />
-                              <span>显示状态标签（地点/时间/心情/穿搭）</span>
-                            </label>
-
-                            <div className="typo-divider" />
-
-                            <label className="check-label typo-check">
-                              <input
-                                type="checkbox"
-                                disabled={busy}
-                                checked={Boolean(state.config.showLoreTriggerNotice)}
-                                onChange={(e) =>
-                                  callTool('rp_app_update_campaign', {
-                                    action: 'update_ui_config',
-                                    showLoreTriggerNotice: e.target.checked,
-                                  })
-                                }
-                              />
-                              <span>在对话流内回显本轮触发的世界书</span>
-                            </label>
-                          </div>
+                      <div className="row sticky-tools-right" style={{ gap: 5 }}>
+                        {sortedBranchesForSticky.length >= 2 && (
+                          <select
+                            className="sticky-branch-select"
+                            disabled={busy}
+                            value={state.activeBranch?.id || ''}
+                            title="当前分支（点击快速切换查看其他分支）"
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                callTool('rp_app_update_campaign', {
+                                  action: 'switch_branch',
+                                  branchId: e.target.value,
+                                });
+                              }
+                            }}
+                          >
+                            {sortedBranchesForSticky.map((b) => {
+                              const prefix =
+                                (state.config.branchSortOrder || 'recent') === 'tree'
+                                  ? '　'.repeat(Math.min(3, b.depth)) + (b.depth > 0 ? '└ ' : '')
+                                  : '';
+                              const span =
+                                b.firstFloor && b.lastFloor
+                                  ? b.firstFloor === b.lastFloor
+                                    ? `#${b.firstFloor}`
+                                    : `#${b.firstFloor}–#${b.lastFloor}`
+                                  : '0 楼';
+                              return (
+                                <option key={b.id} value={b.id}>
+                                  {prefix}
+                                  {b.label}（{span}）
+                                </option>
+                              );
+                            })}
+                          </select>
                         )}
-                      </div>
 
-                      {canSendMessage && Boolean(state.config.enableLegacyManualCompact) && (
-                        <button
-                          className={`btn sm ${meterPct >= 85 ? 'primary' : ''}`}
-                          disabled={busy || sendingChat}
-                          onClick={() =>
-                            sendToChat(
-                              '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
-                            )
-                          }
-                          title="旧版手动压缩：在当前热缓存会话中发起 /rp-compact 生成草案"
-                        >
-                          手动压缩
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Reader Inline Filter Bar */}
-                  <div className="reader-filter-bar">
-                    <div className="reader-search-wrap">
-                      <input
-                        ref={readerSearchInputRef}
-                        type="text"
-                        className="reader-search-input"
-                        value={readerSearch}
-                        onChange={(e) => setReaderSearch(e.target.value)}
-                        placeholder="搜索本段楼层… (Ctrl+F)"
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            if (readerSearch) setReaderSearch('');
-                            e.currentTarget.blur();
-                          }
-                        }}
-                      />
-                      {readerSearch && (
                         <button
                           type="button"
-                          className="reader-search-clear"
-                          onClick={() => setReaderSearch('')}
-                          title="清除搜索"
-                          aria-label="清除搜索"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className={`filter-chip ${readerStarredOnly ? 'active' : ''}`}
-                      onClick={() => setReaderStarredOnly((v) => !v)}
-                      title="仅显示本段已标星楼层（快捷键 Alt+S 跳至下一标星）"
-                    >
-                      ★ 仅看标星 ({starredInArcCount})
-                    </button>
-                    {isReaderFiltered && (
-                      <span className="tag gold" style={{ flexShrink: 0 }}>
-                        {filteredTurns.length}/{allReaderTurns.length}
-                      </span>
-                    )}
-                  </div>
-
-                  {((state.branches && state.branches.length >= 2) ||
-                    (state.storedArcTurnCount || 0) > allCurrentTurns.length) && (
-                    <div className="timeline-bar">
-                      <span>
-                        🌳 分支：<strong>{state.activeBranch?.label || `第 ${camp.arcNumber} 段`}</strong>（本段 {allCurrentTurns.length} 楼）
-                      </span>
-                      {state.branches && state.branches.length >= 2 && (
-                        <select
-                          disabled={busy}
-                          value={state.activeBranch?.id || ''}
-                          title="在主线各压缩段与任意 Fork 分支之间切换阅读与档案视图（聊天时会自动跟随当前对话分支）"
-                          style={{ padding: '3px 8px', fontSize: 11.5, maxWidth: 260 }}
-                          onChange={(e) => {
-                            if (e.target.value) {
-                              callTool('rp_app_update_campaign', {
-                                action: 'switch_branch',
-                                branchId: e.target.value,
+                          className={`btn sm ${searchOpen || isReaderFiltered ? 'primary' : ''}`}
+                          onClick={() => {
+                            const nextOpen = !searchOpen;
+                            setSearchOpen(nextOpen);
+                            setTypographyOpen(false);
+                            setLorePopoverOpen(false);
+                            if (nextOpen) {
+                              window.requestAnimationFrame(() => {
+                                readerSearchInputRef.current?.focus();
                               });
                             }
                           }}
+                          title="搜索楼层与标星筛选（Ctrl+F）"
+                          aria-expanded={searchOpen}
                         >
-                          {state.branches.map((b) => {
-                            const prefix =
-                              '　'.repeat(Math.min(4, b.depth)) + (b.depth > 0 ? '└ ' : '');
-                            const span =
-                              b.firstFloor && b.lastFloor
-                                ? b.firstFloor === b.lastFloor
-                                  ? `#${b.firstFloor}`
-                                  : `#${b.firstFloor}–#${b.lastFloor}`
-                                : '0 楼';
-                            return (
-                              <option key={b.id} value={b.id}>
-                                {prefix}
-                                {b.label}（{span}
-                                {b.hasDraft ? ' · 📝草案' : ''}）
-                              </option>
-                            );
-                          })}
-                        </select>
-                      )}
+                          🔍
+                          {isReaderFiltered
+                            ? ` ${filteredTurns.length}/${allReaderTurns.length}`
+                            : ''}
+                        </button>
+
+                        {loreAndVarsTotal > 0 && (
+                          <div className="popover-anchor" ref={lorePopoverRef}>
+                            <button
+                              type="button"
+                              className={`btn sm ${lorePopoverOpen ? 'primary' : ''}`}
+                              onClick={() => {
+                                setLorePopoverOpen((v) => !v);
+                                setTypographyOpen(false);
+                              }}
+                              title={`查看本段已触发世界书（${triggeredLore.length}）与状态变量（${campaignVarsCount}）`}
+                              aria-expanded={lorePopoverOpen}
+                            >
+                              📚 {triggeredLore.length}
+                              {campaignVarsCount > 0 ? ` · 📊${campaignVarsCount}` : ''}
+                            </button>
+                            {lorePopoverOpen && (
+                              <div className="lore-vars-popover" role="dialog" aria-label="世界书触发与状态变量">
+                                {triggeredLore.length > 0 && (
+                                  <div className="popover-section">
+                                    <div className="popover-section-head">
+                                      <strong>📚 本段已触发世界书 ({triggeredLore.length})</strong>
+                                      <span className="row" style={{ gap: 4 }}>
+                                        {constantLoreHits.length > 0 && (
+                                          <span className="tag">常驻 {constantLoreHits.length}</span>
+                                        )}
+                                        {dynamicLoreHits.length > 0 && (
+                                          <span className="tag gold">动态 {dynamicLoreHits.length}</span>
+                                        )}
+                                      </span>
+                                    </div>
+                                    <div className="triggered-lore-list">
+                                      {dynamicLoreHits.length > 0 && (
+                                        <div className="triggered-lore-group">
+                                          <div className="triggered-lore-group-title">
+                                            动态触发（{dynamicLoreHits.length}）
+                                          </div>
+                                          {dynamicLoreHits.map((item, idx) => (
+                                            <div key={`dyn-${item.key}-${idx}`} className="triggered-lore-row">
+                                              <div className="row" style={{ gap: 5 }}>
+                                                <strong>{item.comment || item.key}</strong>
+                                                <span className="tag">{item.source}</span>
+                                                <span className="tag">第 {item.turnNum} 轮</span>
+                                                {item.recursionDepth > 0 && (
+                                                  <span className="tag gold">递归 #{item.recursionDepth}</span>
+                                                )}
+                                              </div>
+                                              {item.matchedKeys && item.matchedKeys.length > 0 && (
+                                                <div className="key-chips" style={{ padding: '4px 0 0' }}>
+                                                  {item.matchedKeys.map((mk, mi) => (
+                                                    <span key={mi} className="key-chip">
+                                                      {mk}
+                                                    </span>
+                                                  ))}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {constantLoreHits.length > 0 && (
+                                        <div className="triggered-lore-group">
+                                          <div className="triggered-lore-group-title">
+                                            常驻注入（{constantLoreHits.length}）
+                                          </div>
+                                          {constantLoreHits.map((item, idx) => (
+                                            <div key={`con-${item.key}-${idx}`} className="triggered-lore-row">
+                                              <div className="row" style={{ gap: 5 }}>
+                                                <strong>{item.comment || item.key}</strong>
+                                                <span className="tag">{item.source}</span>
+                                                <span className="tag gold">常驻</span>
+                                              </div>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {campaignVarsCount > 0 && (
+                                  <div className="popover-section">
+                                    <div className="popover-section-head">
+                                      <strong>📊 持久化状态变量 ({campaignVarsCount})</strong>
+                                      <button
+                                        className={`btn sm ${confirmKey === 'vars:clear' ? 'danger' : ''}`}
+                                        disabled={busy}
+                                        onClick={() =>
+                                          requestConfirm('vars:clear', () =>
+                                            callTool('rp_app_update_campaign', {
+                                              action: 'update_vars',
+                                              vars: {},
+                                            }),
+                                          )
+                                        }
+                                      >
+                                        {confirmKey === 'vars:clear' ? '确认清空？' : '清空'}
+                                      </button>
+                                    </div>
+                                    <pre className="popover-vars-pre">
+                                      {JSON.stringify(state.campaignVars, null, 2)}
+                                    </pre>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="popover-anchor" ref={typographyPopoverRef}>
+                          <button
+                            type="button"
+                            className={`btn sm ${typographyOpen ? 'primary' : ''}`}
+                            onClick={() => {
+                              setTypographyOpen((v) => !v);
+                              setLorePopoverOpen(false);
+                            }}
+                            title="排版、栏宽与显示偏好"
+                            aria-expanded={typographyOpen}
+                          >
+                            Aa
+                          </button>
+                          {typographyOpen && (
+                            <div className="typography-popover" role="dialog" aria-label="排版与显示设置">
+                              <div className="typo-row">
+                                <span className="typo-label">字号</span>
+                                <div className="row" style={{ gap: 4 }}>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={busy || fontSize <= 12}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'update_ui_config',
+                                        fontSizePx: Math.max(12, fontSize - 1),
+                                      })
+                                    }
+                                  >
+                                    A-
+                                  </button>
+                                  <span className="typo-val">{fontSize}px</span>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={busy || fontSize >= 22}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'update_ui_config',
+                                        fontSizePx: Math.min(22, fontSize + 1),
+                                      })
+                                    }
+                                  >
+                                    A+
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="typo-row">
+                                <span className="typo-label">行距</span>
+                                <div className="mode-pill">
+                                  {[1.6, 1.8, 2.0].map((lh) => (
+                                    <button
+                                      key={lh}
+                                      type="button"
+                                      disabled={busy}
+                                      className={Math.abs(lineHeight - lh) < 0.05 ? 'active' : ''}
+                                      onClick={() =>
+                                        callTool('rp_app_update_campaign', {
+                                          action: 'update_ui_config',
+                                          lineHeight: lh,
+                                        })
+                                      }
+                                    >
+                                      {lh.toFixed(1)}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="typo-row">
+                                <span className="typo-label">栏宽</span>
+                                <div className="mode-pill">
+                                  {(
+                                    [
+                                      [600, '窄'],
+                                      [760, '适中'],
+                                      [920, '宽'],
+                                    ] as Array<[number, string]>
+                                  ).map(([w, lbl]) => (
+                                    <button
+                                      key={w}
+                                      type="button"
+                                      disabled={busy}
+                                      className={Math.abs(readerWidthPx - w) < 40 ? 'active' : ''}
+                                      title={`${lbl} ${w}px`}
+                                      onClick={() =>
+                                        callTool('rp_app_update_campaign', {
+                                          action: 'update_ui_config',
+                                          readerWidthPx: w,
+                                        })
+                                      }
+                                    >
+                                      {lbl} {w}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="typo-divider" />
+
+                              <label className="check-label typo-check">
+                                <input
+                                  type="checkbox"
+                                  disabled={busy}
+                                  checked={showCommentByDefault}
+                                  onChange={(e) =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      showCommentByDefault: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>默认展开导演备注</span>
+                              </label>
+
+                              <label className="check-label typo-check">
+                                <input
+                                  type="checkbox"
+                                  disabled={busy}
+                                  checked={showStatusBadge}
+                                  onChange={(e) =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      showStatusBadge: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>显示状态标签（地点/时间/心情/穿搭）</span>
+                              </label>
+
+                              <div className="typo-divider" />
+
+                              <label className="check-label typo-check">
+                                <input
+                                  type="checkbox"
+                                  disabled={busy}
+                                  checked={Boolean(state.config.showLoreTriggerNotice)}
+                                  onChange={(e) =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      showLoreTriggerNotice: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>在对话流内回显本轮触发的世界书</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+
+                        {canSendMessage && Boolean(state.config.enableLegacyManualCompact) && (
+                          <button
+                            className={`btn sm ${meterPct >= 85 ? 'primary' : ''}`}
+                            disabled={busy || sendingChat}
+                            onClick={() =>
+                              sendToChat(
+                                '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
+                              )
+                            }
+                            title="旧版手动压缩：在当前热缓存会话中发起 /rp-compact 生成草案"
+                          >
+                            手动压缩
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
+
+                    {/* Expandable Search & Starred Filter Bar (opens on 🔍 click or Ctrl+F) */}
+                    {searchOpen && (
+                      <div className="reader-filter-bar sticky-search-bar">
+                        <div className="reader-search-wrap">
+                          <input
+                            ref={readerSearchInputRef}
+                            type="text"
+                            className="reader-search-input"
+                            value={readerSearch}
+                            onChange={(e) => setReaderSearch(e.target.value)}
+                            placeholder="搜索本段楼层… (Ctrl+F / Esc 关闭)"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                if (readerSearch) {
+                                  setReaderSearch('');
+                                } else {
+                                  setSearchOpen(false);
+                                  e.currentTarget.blur();
+                                }
+                              }
+                            }}
+                          />
+                          {readerSearch && (
+                            <button
+                              type="button"
+                              className="reader-search-clear"
+                              onClick={() => setReaderSearch('')}
+                              title="清除搜索"
+                              aria-label="清除搜索"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className={`filter-chip ${readerStarredOnly ? 'active' : ''}`}
+                          onClick={() => setReaderStarredOnly((v) => !v)}
+                          title="仅显示本段已标星楼层（快捷键 Alt+S 跳至下一标星）"
+                        >
+                          ★ 仅看标星 ({starredInArcCount})
+                        </button>
+                        {isReaderFiltered && (
+                          <span className="tag gold" style={{ flexShrink: 0 }}>
+                            {filteredTurns.length}/{allReaderTurns.length}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => setSearchOpen(false)}
+                          title="收起搜索栏"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
                   {canSendMessage &&
                     state.activePreset?.quickActions &&
@@ -1523,95 +1802,6 @@ function AgyTavernApp() {
                           ))}
                       </div>
                     )}
-
-                  {/* Triggered Worldbook Entries Drawer */}
-                  {triggeredLore.length > 0 && (
-                    <details className="vars-drawer">
-                      <summary>
-                        <span className="vars-drawer-title">
-                          📚 本段已触发世界书词条 ({triggeredLore.length})
-                        </span>
-                        <span className="row" style={{ gap: 4 }}>
-                          {constantLoreHits.length > 0 && (
-                            <span className="tag">常驻 {constantLoreHits.length}</span>
-                          )}
-                          {dynamicLoreHits.length > 0 && (
-                            <span className="tag gold">动态 {dynamicLoreHits.length}</span>
-                          )}
-                        </span>
-                      </summary>
-                      <div className="drawer-body triggered-lore-list">
-                        {dynamicLoreHits.length > 0 && (
-                          <div className="triggered-lore-group">
-                            <div className="triggered-lore-group-title">
-                              动态触发（{dynamicLoreHits.length}）
-                            </div>
-                            {dynamicLoreHits.map((item, idx) => (
-                              <div key={`dyn-${item.key}-${idx}`} className="triggered-lore-row">
-                                <div className="row" style={{ gap: 5 }}>
-                                  <strong>{item.comment || item.key}</strong>
-                                  <span className="tag">{item.source}</span>
-                                  <span className="tag">第 {item.turnNum} 轮</span>
-                                  {item.recursionDepth > 0 && (
-                                    <span className="tag gold">递归 #{item.recursionDepth}</span>
-                                  )}
-                                </div>
-                                {item.matchedKeys && item.matchedKeys.length > 0 && (
-                                  <div className="key-chips" style={{ padding: '4px 0 0' }}>
-                                    {item.matchedKeys.map((mk, mi) => (
-                                      <span key={mi} className="key-chip">
-                                        {mk}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        {constantLoreHits.length > 0 && (
-                          <div className="triggered-lore-group">
-                            <div className="triggered-lore-group-title">
-                              常驻注入（{constantLoreHits.length}）
-                            </div>
-                            {constantLoreHits.map((item, idx) => (
-                              <div key={`con-${item.key}-${idx}`} className="triggered-lore-row">
-                                <div className="row" style={{ gap: 5 }}>
-                                  <strong>{item.comment || item.key}</strong>
-                                  <span className="tag">{item.source}</span>
-                                  <span className="tag gold">常驻</span>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </details>
-                  )}
-
-                  {state.campaignVars && Object.keys(state.campaignVars).length > 0 && (
-                    <details className="vars-drawer">
-                      <summary>
-                        <span className="vars-drawer-title">
-                          📊 剧目持久化状态变量（{Object.keys(state.campaignVars).length} 项）
-                        </span>
-                        <button
-                          className={`btn sm ${confirmKey === 'vars:clear' ? 'danger' : ''}`}
-                          disabled={busy}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            requestConfirm('vars:clear', () =>
-                              callTool('rp_app_update_campaign', { action: 'update_vars', vars: {} }),
-                            );
-                          }}
-                        >
-                          {confirmKey === 'vars:clear' ? '确认清空？' : '清空'}
-                        </button>
-                      </summary>
-                      <pre>{JSON.stringify(state.campaignVars, null, 2)}</pre>
-                    </details>
-                  )}
 
                   {/* Opening Greeting Card (#0) with Character Avatar */}
                   {showOpeningCard && (
@@ -2187,16 +2377,23 @@ function AgyTavernApp() {
           )}
         </div>
 
-        {tab === 'reader' && unreadFloorNum !== null && (
+        {tab === 'reader' && (unreadFloorNum !== null || showScrollToBottom) && (
           <button
-            className="new-floor-pill"
+            className={`scroll-bottom-pill ${unreadFloorNum !== null ? 'has-new' : ''} ${showFloorRail ? 'with-rail' : ''}`}
+            title={unreadFloorNum !== null ? `跳转到新楼 #${unreadFloorNum}` : '快速直达最新楼层'}
             onClick={() => {
-              const target = `floor-${unreadFloorNum}`;
-              setUnreadFloorNum(null);
-              jumpToNavKey(target);
+              if (unreadFloorNum !== null) {
+                const target = `floor-${unreadFloorNum}`;
+                setUnreadFloorNum(null);
+                jumpToNavKey(target);
+              } else {
+                scrollToBottom('smooth');
+              }
             }}
           >
-            ↓ 新楼 #{unreadFloorNum}
+            {unreadFloorNum !== null
+              ? `↓ 新楼 #${unreadFloorNum}`
+              : `↓ 回到最新${actualLastTurn ? ` (#${actualLastTurn.floor})` : ''}`}
           </button>
         )}
 
@@ -2208,6 +2405,14 @@ function AgyTavernApp() {
             onMouseEnter={cancelRailHide}
             onMouseLeave={scheduleRailHide}
           >
+            <button
+              className="rail-step-btn"
+              disabled={activeNavIdx <= 0}
+              title="直达顶部 (#0)"
+              onClick={() => scrollToTop('smooth')}
+            >
+              ⤒
+            </button>
             <button
               className="rail-step-btn"
               disabled={activeNavIdx <= 0}
@@ -2313,6 +2518,14 @@ function AgyTavernApp() {
               }}
             >
               ↓
+            </button>
+            <button
+              className="rail-step-btn"
+              disabled={!showScrollToBottom && activeNavIdx >= navItems.length - 1}
+              title="直达底部（最新楼层）"
+              onClick={() => scrollToBottom('smooth')}
+            >
+              ⤓
             </button>
           </nav>
         )}
