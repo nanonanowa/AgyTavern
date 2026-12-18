@@ -155,13 +155,18 @@ function getCachedCardAvatarDataUrl(card: CharacterCardData): string | null {
   return dataUrl;
 }
 
-function computeQuickStateVersion(reqCampId?: string, reqBranchId?: string): string {
+function computeQuickStateVersion(
+  reqCampId?: string,
+  reqBranchId?: string,
+  standby = false,
+): string {
   const cfg = store.getConfig();
-  const effCampId = (reqCampId || cfg.activeCampaignId || '').trim();
+  const effCampId = standby && !reqCampId ? '' : (reqCampId || cfg.activeCampaignId || '').trim();
   const dataDir = store.dataDir;
   const campDir = effCampId ? path.join(dataDir, 'campaigns', effCampId) : '';
   const parts = [
     String(stateMutationNonce),
+    standby ? 'standby' : 'active',
     effCampId,
     reqBranchId || '',
     String(statMtimeMsSafe(path.join(dataDir, 'config.json'))),
@@ -475,12 +480,19 @@ function buildStatePayload(
     campaignId?: string;
     branchId?: string;
     omitCardListAvatars?: boolean;
+    /**
+     * When true and no explicit `campaignId` is requested, stay unselected (Standby Lobby)
+     * unless a very fresh (< 3.5s) inline `turn-bar` beacon just fired from an existing RP chat.
+     */
+    standby?: boolean;
   } = {},
 ) {
   const config = store.getConfig();
   const campaigns = store.listCampaigns();
-  const reqCampId = opts.campaignId?.trim() || '';
-  const reqBranchId = opts.branchId?.trim() || '';
+  const rawReqCamp = opts.campaignId?.trim() || '';
+  const explicitNone = rawReqCamp === '__none__';
+  const reqCampId = explicitNone ? '' : rawReqCamp;
+  const reqBranchId = explicitNone ? '' : opts.branchId?.trim() || '';
   const nowMs = Date.now();
 
   // Expire stale in-memory focus events
@@ -493,31 +505,22 @@ function buildStatePayload(
 
   const activeTurnCtx = store.getActiveTurnContext();
 
-  let activeCampaign =
-    (reqCampId ? store.getCampaign(reqCampId) : null) ||
-    (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
-    campaigns[0] ||
-    null;
-
-  // Cold-mounted iframe (no explicit campaignId/branchId) inherits the newest recent signal
-  // between an inline turn-bar beacon (<=15s) and PreInvocation liveTurnEvent (<=60s), so switching
-  // to BOTH existing-turn AND 0-turn conversations of different character cards aligns immediately!
-  if (!reqCampId && !reqBranchId) {
-    const beaconMs =
-      latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000
-        ? latestTurnBeaconEvent.atMs
-        : -1;
-    const liveTurnMsRaw = activeTurnCtx?.updatedAt ? Date.parse(activeTurnCtx.updatedAt) : NaN;
-    const liveTurnMs =
-      Number.isFinite(liveTurnMsRaw) && nowMs - liveTurnMsRaw < 60_000 ? liveTurnMsRaw : -1;
-
-    if (beaconMs >= liveTurnMs && beaconMs > 0 && latestTurnBeaconEvent) {
-      const beaconCamp = store.getCampaign(latestTurnBeaconEvent.campaignId);
-      if (beaconCamp) activeCampaign = beaconCamp;
-    } else if (liveTurnMs > beaconMs && liveTurnMs > 0 && activeTurnCtx) {
-      const liveCamp = store.getCampaign(activeTurnCtx.campaignId);
-      if (liveCamp) activeCampaign = liveCamp;
+  let activeCampaign: CampaignMeta | null = null;
+  if (explicitNone) {
+    activeCampaign = null;
+  } else if (reqCampId) {
+    activeCampaign = store.getCampaign(reqCampId) || null;
+  } else if (opts.standby) {
+    // Pure Option B UI invariant: brand-new / unbound conversations default to unselected standby
+    // unless an inline turn-bar in an existing RP conversation JUST emitted a reveal/mount beacon (<= 3.5s).
+    if (latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 3_500) {
+      activeCampaign = store.getCampaign(latestTurnBeaconEvent.campaignId) || null;
     }
+  } else {
+    activeCampaign =
+      (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
+      campaigns[0] ||
+      null;
   }
 
   const cards = store.listCards();
@@ -850,7 +853,11 @@ function buildStatePayload(
     sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
     serverVersion: AGY_TAVERN_VERSION,
-    stateVersion: computeQuickStateVersion(activeCampaign?.id, activeBranch?.id),
+    stateVersion: computeQuickStateVersion(
+      activeCampaign?.id,
+      activeBranch?.id,
+      Boolean(opts.standby && !activeCampaign),
+    ),
     resolvedCss: resolveEffectiveCustomCss({
       config,
       preset: activePreset,
@@ -1289,7 +1296,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   try {
     switch (effectiveName) {
       case 'rp_open_reader': {
-        const state = buildStatePayload();
+        const state = buildStatePayload({ standby: true });
         const tab = typeof args.tab === 'string' ? args.tab : 'reader';
         return {
           content: [
@@ -1297,7 +1304,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               type: 'text',
               text: state.activeCampaign
                 ? `已打开 AgyTavern（剧目：${state.activeCampaign.name} · ${state.activeBranch?.label || `第 ${state.activeCampaign.arcNumber} 段`} · 当前模式：${state.activeCampaign.mode === 'chat' ? '聊天/OOC' : '剧场'}）。`
-                : '已打开 AgyTavern 侧边栏，请先在「设定 & 导入」页导入角色卡并创建剧目。',
+                : '已打开 AgyTavern（当前对话处于未绑定待机状态；可在侧边栏选择角色卡或剧目启动）。',
             },
           ],
           structuredContent: { ...state, focusTab: tab },
@@ -1880,10 +1887,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_get_state': {
         const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
         const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
+        const standby = Boolean(args.standby) || reqCampId === '__none__';
         const forceRefresh = Boolean(args.forceRefresh);
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
         if (!forceRefresh && sinceVersion) {
-          const curVer = computeQuickStateVersion(reqCampId, reqBranchId);
+          const curVer = computeQuickStateVersion(
+            reqCampId === '__none__' ? '' : reqCampId,
+            reqBranchId,
+            standby,
+          );
           if (curVer === sinceVersion) {
             return {
               content: [{ type: 'text', text: 'unchanged' }],
@@ -1896,6 +1908,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
           omitCardListAvatars: Boolean(args.omitCardListAvatars),
+          standby,
         });
         return {
           content: [{ type: 'text', text: 'ok' }],
@@ -2348,13 +2361,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           action !== 'create' &&
           action !== 'new_run' &&
           action !== 'delete_campaign';
+        const viewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
         const state = buildStatePayload(
           preserveView
             ? {
-                campaignId: typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined,
+                campaignId: viewCampId,
                 branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
+                ...(action === 'update_ui_config' && !viewCampId ? { standby: true } : {}),
               }
-            : {},
+            : { standby: action === 'delete_campaign' },
         );
         return { content: [{ type: 'text', text: 'updated' }], structuredContent: state };
       }
@@ -2365,6 +2380,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const fullPath = resolveSafeStFile(relPath);
         let importedMessage = '';
         let focusTab: 'reader' | undefined;
+        let createdCampId: string | undefined;
         if (kind === 'card') {
           const parsedCard = parseCharacterCardFile(fullPath);
           const existingSameId = store.getCard(parsedCard.id);
@@ -2379,6 +2395,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           importedMessage = `已导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
+            createdCampId = camp.id;
             latestTurnBeaconEvent = null;
             importedMessage += `，并创建激活剧目「${camp.name}」`;
           }
@@ -2406,6 +2423,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const rawText = fs.readFileSync(fullPath, 'utf8');
           const parsedChat = parseStChatJsonl(rawText, path.basename(fullPath, path.extname(fullPath)));
           const res = importParsedStChatIntoStore(store, parsedChat);
+          createdCampId = res.campaign.id;
           latestTurnBeaconEvent = null;
           focusTab = 'reader';
           importedMessage = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮上下文）`;
@@ -2413,7 +2431,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           throw new Error(`Unsupported import kind: ${kind}`);
         }
         invalidateDataWarningsCache();
-        const state = buildStatePayload({ forceCatalogRefresh: true });
+        const state = buildStatePayload({
+          forceCatalogRefresh: true,
+          ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
+        });
         return {
           content: [{ type: 'text', text: importedMessage }],
           structuredContent: {
@@ -3061,7 +3082,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
 
         invalidateDataWarningsCache();
-        const state = buildStatePayload();
+        const viewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
+        const viewBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
+        const state = buildStatePayload({
+          ...(viewCampId ? { campaignId: viewCampId } : {}),
+          ...(viewBranchId ? { branchId: viewBranchId } : {}),
+          ...(!viewCampId && args.standby ? { standby: true } : {}),
+        });
         return {
           content: [{ type: 'text', text: toast || 'ok' }],
           structuredContent: { ...state, toast },
@@ -3084,6 +3111,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const parsed = parseUploadedBase64Asset({ filename, base64Content, hintKind });
         let toast = '';
         let focusTab: 'reader' | undefined;
+        let createdCampId: string | undefined;
 
         if (parsed.kind === 'card') {
           const existingSameId = store.getCard(parsed.card.id);
@@ -3098,6 +3126,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           toast = `已上传导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
+            createdCampId = camp.id;
+            focusTab = 'reader';
             latestTurnBeaconEvent = null;
             toast += `，并创建激活剧目「${camp.name}」`;
           }
@@ -3118,11 +3148,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? { cardId: args.cardId.trim() }
               : {}),
           });
+          createdCampId = res.campaign.id;
           latestTurnBeaconEvent = null;
           focusTab = 'reader';
           toast = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮续写上下文）`;
         } else if (parsed.kind === 'bundle') {
           const res = importCampaignBundle(store, parsed.bundle);
+          createdCampId = res.campaign.id;
           latestTurnBeaconEvent = null;
           focusTab = 'reader';
           toast = `已导入剧目备份包「${res.campaign.name}」（共 ${res.turnCount} 楼）`;
@@ -3138,7 +3170,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
 
         invalidateDataWarningsCache();
-        const state = buildStatePayload({ forceCatalogRefresh: true });
+        const state = buildStatePayload({
+          forceCatalogRefresh: true,
+          ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
+        });
         return {
           content: [{ type: 'text', text: toast }],
           structuredContent: {

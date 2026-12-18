@@ -341,9 +341,13 @@ function AgyTavernApp() {
       } else if (document.visibilityState === 'visible') {
         const curView = viewCtxRef.current;
         const becameVisAt = becameVisibleAtRef.current;
+        const inStandby = !curView.campaignId;
+        // When in Standby (brand-new / unbound chat), ONLY snap to events that happened AFTER this frame became visible
+        // so switching from an RP chat into a new blank chat never inherits the old chat's campaign!
+        const liveWindowMs = inStandby ? 500 : 15_000;
+        const beaconWindowMs = inStandby ? 1500 : 15_000;
 
         // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
-        // (15s window covers switching to a 0-turn conversation of another card right before opening side pane)
         if (
           next.liveTurnEvent?.updatedAt &&
           next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
@@ -352,7 +356,7 @@ function AgyTavernApp() {
           const evMs = Date.parse(next.liveTurnEvent.updatedAt);
           if (
             Number.isFinite(evMs) &&
-            evMs >= becameVisAt - 15_000 &&
+            evMs >= becameVisAt - liveWindowMs &&
             (next.liveTurnEvent.branchId !== curView.branchId ||
               next.liveTurnEvent.campaignId !== curView.campaignId)
           ) {
@@ -369,7 +373,7 @@ function AgyTavernApp() {
           lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
           const evMs = Date.parse(next.freshForkEvent.updatedAt);
           const isFreshFrame =
-            Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
+            !inStandby && Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
           const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 500;
           if (
             (isFreshFrame || happenedWhileVisible) &&
@@ -400,7 +404,7 @@ function AgyTavernApp() {
             !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
           if (
             Number.isFinite(evMs) &&
-            evMs >= becameVisAt - 15_000 &&
+            evMs >= becameVisAt - beaconWindowMs &&
             !blockedBySameArcScrollUp &&
             (isDifferentCampaign || isDifferentBranch)
           ) {
@@ -549,10 +553,13 @@ function AgyTavernApp() {
         'rp_app_archive_ops',
         'rp_app_search_floors',
         'rp_app_export_asset',
+        'rp_app_manage_asset',
       ]);
       if (scopedTools.has(name) && !isCampaignChange) {
         if (!('campaignId' in scopedArgs) && curView.campaignId) {
           scopedArgs.campaignId = curView.campaignId;
+        } else if (!('campaignId' in scopedArgs) && !curView.campaignId && !('standby' in scopedArgs)) {
+          scopedArgs.standby = true;
         }
         if (!('branchId' in scopedArgs) && curView.branchId) {
           scopedArgs.branchId = curView.branchId;
@@ -628,7 +635,7 @@ function AgyTavernApp() {
             try {
               const res = (await app.callServerTool({
                 name: 'rp_app_dispatch',
-                arguments: { action: 'get_state', payload: {} },
+                arguments: { action: 'get_state', payload: { standby: true } },
               })) as McpToolResult;
               const sc = res?.structuredContent;
               if (isStudioState(sc)) applyIncomingState(sc);
@@ -667,7 +674,7 @@ function AgyTavernApp() {
           arguments: {
             action: 'get_state',
             payload: {
-              ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
+              ...(curView.campaignId ? { campaignId: curView.campaignId } : { standby: true }),
               ...(curView.branchId ? { branchId: curView.branchId } : {}),
               ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
               omitCardListAvatars: true,
@@ -1552,13 +1559,17 @@ function AgyTavernApp() {
               className="topbar-camp-select"
               disabled={busy}
               value={camp?.id || ''}
-              title={`当前角色卡：${state?.activeCard?.name || '未绑定'} · 点击按角色卡分类切换存档剧目`}
+              title={`当前角色卡：${state?.activeCard?.name || '未选中（待机）'} · 点击切换存档剧目或返回待机`}
               onChange={(e) => {
                 if (e.target.value) {
                   callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
+                } else {
+                  viewCtxRef.current = { campaignId: '', branchId: '' };
+                  callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
                 }
               }}
             >
+              <option value="">— 未选中剧目（待机）—</option>
               {campaignsByCard
                 .filter((g) => g.runs.length > 0)
                 .map((g) => (
@@ -1726,6 +1737,142 @@ function AgyTavernApp() {
               style={{ maxWidth: readerWidthPx }}
             >
               {!camp ? (
+                state.cards.length > 0 || state.campaigns.length > 0 ? (
+                  <div className="panel-section onboarding-card">
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <h3 style={{ margin: 0, fontSize: 14.5 }}>✦ 当前对话未启用 AgyTavern</h3>
+                      <span className="tag">静默待机中</span>
+                    </div>
+                    <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.65 }}>
+                      本对话未选中任何角色卡或剧目，所有 RP 钩子 100% 静默（日常编程或使用 <code>rp-studio-editor</code> 完全无干扰）。要在本对话开玩，请选一张卡或剧目启动：
+                    </p>
+
+                    {state.cards.length > 0 && (
+                      <div style={{ marginTop: 10 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
+                          🃏 按角色卡开新局（{state.cards.length} 张）
+                        </div>
+                        <div className="module-stack">
+                          {state.cards.slice(0, 8).map((c) => {
+                            const runCount = state.campaigns.filter((r) => r.cardId === c.id).length;
+                            return (
+                              <div key={c.id} className="import-row">
+                                <div className="row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                                  {c.avatarDataUrl ? (
+                                    <img className="avatar-thumb avatar-sm" src={c.avatarDataUrl} alt={c.name} />
+                                  ) : (
+                                    <span className="avatar-thumb avatar-sm avatar-fallback">
+                                      {(c.name || '?').slice(0, 1).toUpperCase()}
+                                    </span>
+                                  )}
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    <strong>{c.name}</strong>
+                                    {runCount > 0 && (
+                                      <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 6 }}>
+                                        已有 {runCount} 局
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="row" style={{ gap: 5 }}>
+                                  <button
+                                    type="button"
+                                    className="btn sm primary"
+                                    disabled={busy || sendingChat}
+                                    onClick={async () => {
+                                      const res = await callTool('rp_app_update_campaign', {
+                                        action: 'create',
+                                        cardId: c.id,
+                                        name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
+                                      });
+                                      const created = (res?.structuredContent as StudioState | undefined)
+                                        ?.activeCampaign;
+                                      if (created && canSendMessage) {
+                                        void sendToChat(`/rp-start ${created.id}`);
+                                      }
+                                    }}
+                                  >
+                                    {canSendMessage ? '▶ 新开并启动' : '+ 新开一局'}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {state.campaigns.length > 0 && (
+                      <div style={{ marginTop: 12 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
+                          📖 已有剧目存档（{state.campaigns.length} 局）
+                        </div>
+                        <div className="module-stack">
+                          {[...state.campaigns]
+                            .sort((a, b) =>
+                              (b.lastActiveAt || b.updatedAt || '').localeCompare(
+                                a.lastActiveAt || a.updatedAt || '',
+                              ),
+                            )
+                            .slice(0, 8)
+                            .map((r) => (
+                              <div key={r.id} className="import-row">
+                                <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  <strong>{r.name}</strong>
+                                  <span className="tag" style={{ marginLeft: 6 }}>
+                                    {(r.compactionCount || 0) > 0
+                                      ? `已压缩 ${r.compactionCount} 次`
+                                      : `第 ${r.arcNumber} 段`}
+                                  </span>
+                                </span>
+                                <div className="row" style={{ gap: 5 }}>
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'switch',
+                                        campaignId: r.id,
+                                      })
+                                    }
+                                  >
+                                    浏览
+                                  </button>
+                                  {canSendMessage && (
+                                    <button
+                                      type="button"
+                                      className="btn sm primary"
+                                      disabled={busy || sendingChat}
+                                      title="在当前空白对话中启动/续写此剧目"
+                                      onClick={async () => {
+                                        await callTool('rp_app_update_campaign', {
+                                          action: 'switch',
+                                          campaignId: r.id,
+                                        });
+                                        void sendToChat(`/rp-start ${r.id}`);
+                                      }}
+                                    >
+                                      ▶ 启动
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="row" style={{ marginTop: 12, justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        提示：切回之前玩过的 RP 对话时，侧边栏会自动对齐对应剧目与分支。
+                      </span>
+                      <button type="button" className="btn sm" onClick={() => setTab('setup')}>
+                        导入新卡 / 管理设定 →
+                      </button>
+                    </div>
+                  </div>
+                ) : (
                 <div className="panel-section onboarding-card">
                   <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                     <h3 style={{ margin: 0, fontSize: 15 }}>✦ 欢迎来到 AgyTavern</h3>
@@ -1827,6 +1974,7 @@ function AgyTavernApp() {
                     </button>
                   </div>
                 </div>
+                )
               ) : (
                 <>
                   {/* Sticky Slim Reader Dock: Context Meter + Branch Switcher + 🔍 / 📚 / Aa Popovers */}
@@ -2397,10 +2545,14 @@ function AgyTavernApp() {
                     </div>
                   )}
 
-                  {allReaderTurns.length === 0 && (
+                  {(allReaderTurns.length === 0 || (canSendMessage && !state.activeBranch?.conversationId)) && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
                       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                        <h3 style={{ margin: 0 }}>▶ 准备就绪：启动这一局</h3>
+                        <h3 style={{ margin: 0 }}>
+                          {allReaderTurns.length === 0
+                            ? '▶ 准备就绪：启动这一局'
+                            : '▶ 本剧目尚未绑定到当前对话（可在此续写）'}
+                        </h3>
                         <button
                           type="button"
                           className="btn primary"
