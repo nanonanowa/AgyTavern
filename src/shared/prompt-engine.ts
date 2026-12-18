@@ -453,7 +453,7 @@ export function buildPreInvocationTail(params: {
     );
   } else {
     ruleLines.push(
-      `[本轮锚点 · 持久 OOC 模式] 当前为 OOC 自由讨论模式（用户发送 \`/ooc off\` 或 \`/theater\` 可切回剧场），请直接自然回复交流。`,
+      `[本轮锚点 · 持久 OOC 模式] 当前为持久 OOC 场外讨论模式（用户发送 \`/ooc off\` 或 \`/theater\` 可切回剧场）。请直接自然回复讨论，不要推进剧情正文，也不要调用 \`rp_commit_turn\`。`,
     );
   }
 
@@ -577,18 +577,6 @@ export function buildNativeCompactionPreGuide(params: {
           .slice(0, 120);
         const note = t.starNote ? `【批注：${t.starNote}】` : '';
         lines.push(`  - [#${t.floor}] ${note}${snippet}`);
-      }
-    }
-
-    const oocTurns = arcTurns.filter((t) => t.mode === 'chat');
-    if (oocTurns.length > 0) {
-      lines.push('- **💬 本段已留档的 OOC 讨论楼层（请提炼其中的设定共识与雷点）**：');
-      for (const t of oocTurns.slice(-15)) {
-        const snippet = (t.userMessage || t.game || '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 120);
-        lines.push(`  - [#${t.floor}] ${snippet}`);
       }
     }
   }

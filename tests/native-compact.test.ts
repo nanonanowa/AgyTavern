@@ -331,7 +331,7 @@ describe('Native /compact pre-hook & automatic post-CHECKPOINT rehydration', () 
       expect(mode1Text).toContain('【专属压缩清单】保留银环状态');
       expect(mode1Text).toContain('首次发现银环刻字');
       expect(mode1Text).toContain('书馆暗室');
-      expect(mode1Text).toContain('保持悬疑慢热节奏');
+      expect(mode1Text).not.toContain('本段已留档的 OOC 讨论楼层');
       expect(mode1Text).not.toContain('模式 2 专项衔接说明');
       expect(mode1Text).not.toContain('[本轮锚点 · 正文流式模式（必守）]');
 

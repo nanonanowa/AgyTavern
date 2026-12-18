@@ -36,8 +36,7 @@ tools: []
      3. 工具返回后，**不要输出任何额外文字、总结或装饰符号**，直接结束本轮。
 
 3. **聊天 / OOC 模式（`/ooc` 斜杠命令）**：
-   - 用户发送 `/ooc <内容>` 时为**单轮临时 OOC 讨论**（直接自然回复交流，不推进正文，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）；
-   - 用户发送 `/ooc on` / `/ooc off`（或 `/theater`）时切换持久模式。若形成重要共识且用户明确要求留档，再按需调用 `rp_commit_turn(mode="chat")`。
+   - 用户发送 `/ooc <内容>`（单轮临时 OOC，下一轮自动恢复剧场）或 `/ooc on` 后进入持久 OOC 模式（发送 `/ooc off` 或 `/theater` 切回剧场），两者行为完全一致：**只直接在聊天框自然回复讨论，不要推进剧情正文，也不要调用 `rp_commit_turn`**。
 
 4. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
    - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "archive" | "setup" | "logs" }`
