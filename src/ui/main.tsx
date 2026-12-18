@@ -10,6 +10,12 @@ import { RpMarkdown } from './markdown';
 import { SetupTab } from './SetupTab';
 import { LogsTab } from './LogsTab';
 import {
+  buildRailEntries,
+  formatRailItemClock,
+  type RailGroupEntry,
+  type RailNavItem,
+} from './rail-groups';
+import {
   isStudioState,
   substituteGreetingMacros,
   type FullCardAsset,
@@ -31,8 +37,10 @@ function AgyTavernApp() {
   const readerSearchInputRef = useRef<HTMLInputElement | null>(null);
   const typographyPopoverRef = useRef<HTMLDivElement | null>(null);
   const prevFloorCtxRef = useRef({ campId: '', timelineId: '', count: 0, lastId: '' });
+  const floorRailRef = useRef<HTMLElement | null>(null);
   const flashTimerRef = useRef<number | undefined>(undefined);
   const confirmTimerRef = useRef<number | undefined>(undefined);
+  const railHideTimerRef = useRef<number | undefined>(undefined);
 
   const [connected, setConnected] = useState(false);
   const [loadPhase, setLoadPhase] = useState<'connecting' | 'syncing' | 'ready' | 'error'>('connecting');
@@ -56,13 +64,11 @@ function AgyTavernApp() {
   const [collapsedPriorArcs, setCollapsedPriorArcs] = useState<Record<number, boolean>>({});
   const [activeNavKey, setActiveNavKey] = useState<string>('');
   const [flashNavKey, setFlashNavKey] = useState<string>('');
-  const [hoveredDot, setHoveredDot] = useState<{
-    key: string;
-    label: string;
-    badge?: string;
-    preview: string;
-    y: number;
-  } | null>(null);
+  const [hoveredRail, setHoveredRail] = useState<
+    | { kind: 'single'; item: RailNavItem; y: number; rightPx: number }
+    | { kind: 'group'; group: RailGroupEntry; y: number; rightPx: number }
+    | null
+  >(null);
 
   // Reader polish state
   const [typographyOpen, setTypographyOpen] = useState(false);
@@ -779,15 +785,7 @@ function AgyTavernApp() {
 
   // Synced floor rail navItems matching filtered Reader view
   const navItems = useMemo(() => {
-    const items: Array<{
-      key: string;
-      label: string;
-      badge?: string;
-      preview: string;
-      kind: 'opening' | 'theater' | 'ooc';
-      starred?: boolean;
-      folded?: boolean;
-    }> = [];
+    const items: RailNavItem[] = [];
     if (showOpeningCard) {
       items.push({
         key: 'opening',
@@ -795,6 +793,8 @@ function AgyTavernApp() {
         badge: state?.activeCard?.name,
         preview: greetingText.replace(/\s+/g, ' ').slice(0, 64),
         kind: 'opening',
+        arc: filteredTurns[0]?.arc || camp?.arcNumber || 1,
+        floor: 0,
       });
     }
     if (camp) {
@@ -810,6 +810,9 @@ function AgyTavernApp() {
           badge: badgeParts.join(' · ') || (t.mode === 'chat' ? 'OOC' : undefined),
           preview: rawPreview.replace(/\s+/g, ' ').slice(0, 64),
           kind: t.mode === 'chat' ? 'ooc' : 'theater',
+          arc: t.arc,
+          floor: t.floor,
+          timestamp: t.timestamp,
           starred: t.starred,
           folded: Boolean(t.folded && !unfoldedFloors[t.floor]),
         });
@@ -818,22 +821,63 @@ function AgyTavernApp() {
     return items;
   }, [showOpeningCard, state?.activeCard?.name, greetingText, camp, filteredTurns, unfoldedFloors]);
 
+  const railEntries = useMemo(() => buildRailEntries(navItems), [navItems]);
   const navItemsKeySig = navItems.map((n) => n.key).join(',');
   const showFloorRail = Boolean(state && tab === 'reader' && camp && navItems.length >= 2);
   const currentActiveKey =
     (activeNavKey && navItems.some((n) => n.key === activeNavKey) ? activeNavKey : '') ||
     (navItems.length > 0 ? navItems[navItems.length - 1].key : '');
   const activeNavIdx = navItems.findIndex((n) => n.key === currentActiveKey);
+  const activeRailEntryId = useMemo(() => {
+    for (const entry of railEntries) {
+      if (entry.kind === 'single' && entry.item.key === currentActiveKey) return entry.id;
+      if (entry.kind === 'group' && entry.items.some((i) => i.key === currentActiveKey)) {
+        return entry.id;
+      }
+    }
+    return currentActiveKey;
+  }, [railEntries, currentActiveKey]);
 
-  const jumpToNavKey = useCallback((key: string) => {
-    const el = floorElsRef.current[key];
-    if (!el) return;
-    setActiveNavKey(key);
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    setFlashNavKey(key);
-    if (flashTimerRef.current !== undefined) window.clearTimeout(flashTimerRef.current);
-    flashTimerRef.current = window.setTimeout(() => setFlashNavKey(''), 900);
+  const cancelRailHide = useCallback(() => {
+    if (railHideTimerRef.current !== undefined) {
+      window.clearTimeout(railHideTimerRef.current);
+      railHideTimerRef.current = undefined;
+    }
   }, []);
+
+  const scheduleRailHide = useCallback(() => {
+    cancelRailHide();
+    railHideTimerRef.current = window.setTimeout(() => {
+      setHoveredRail(null);
+    }, 180);
+  }, [cancelRailHide]);
+
+  const getRailPopoverRightPx = useCallback(() => {
+    const railRect = floorRailRef.current?.getBoundingClientRect();
+    if (!railRect) return 38;
+    return Math.max(38, Math.round(window.innerWidth - railRect.left + 8));
+  }, []);
+
+  const jumpToNavKey = useCallback((key: string, arcHint?: number) => {
+    const scrollAndFlash = () => {
+      const el = floorElsRef.current[key];
+      if (!el) return;
+      setActiveNavKey(key);
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setFlashNavKey(key);
+      if (flashTimerRef.current !== undefined) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => setFlashNavKey(''), 900);
+    };
+
+    if (typeof arcHint === 'number' && collapsedPriorArcs[arcHint]) {
+      setCollapsedPriorArcs((prev) => ({ ...prev, [arcHint]: false }));
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(scrollAndFlash);
+      });
+      return;
+    }
+    scrollAndFlash();
+  }, [collapsedPriorArcs]);
 
   useEffect(() => {
     if (!showFloorRail) return;
@@ -879,9 +923,13 @@ function AgyTavernApp() {
   }, [showFloorRail, camp?.id, state?.activeTimelineId, navItemsKeySig]);
 
   useEffect(() => {
-    if (!showFloorRail || !currentActiveKey) return;
-    railDotElsRef.current[currentActiveKey]?.scrollIntoView({ block: 'nearest' });
-  }, [showFloorRail, currentActiveKey]);
+    if (!showFloorRail || !activeRailEntryId) return;
+    railDotElsRef.current[activeRailEntryId]?.scrollIntoView({ block: 'nearest' });
+  }, [showFloorRail, activeRailEntryId]);
+
+  useEffect(() => {
+    if (!showFloorRail) setHoveredRail(null);
+  }, [showFloorRail, camp?.id, state?.activeBranch?.id]);
 
   // Keyboard shortcuts for Reader: Ctrl/Cmd+F, Alt+↑/↓, Alt+S, 1/2/3/4
   useEffect(() => {
@@ -914,7 +962,7 @@ function AgyTavernApp() {
         const baseIdx = activeNavIdx >= 0 ? activeNavIdx : 0;
         const nextIdx = Math.max(0, Math.min(navItems.length - 1, baseIdx + delta));
         const target = navItems[nextIdx];
-        if (target) jumpToNavKey(target.key);
+        if (target) jumpToNavKey(target.key, target.arc);
         return;
       }
 
@@ -931,7 +979,7 @@ function AgyTavernApp() {
         const nextStarIdx =
           starredIndices.find((idx) => idx > activeNavIdx) ?? starredIndices[0];
         const target = navItems[nextStarIdx];
-        if (target) jumpToNavKey(target.key);
+        if (target) jumpToNavKey(target.key, target.arc);
         return;
       }
 
@@ -2152,20 +2200,69 @@ function AgyTavernApp() {
         )}
 
         {showFloorRail && (
-          <nav className="floor-rail" aria-label="楼层快速导航">
+          <nav
+            ref={floorRailRef}
+            className="floor-rail"
+            aria-label="楼层快速导航"
+            onMouseEnter={cancelRailHide}
+            onMouseLeave={scheduleRailHide}
+          >
             <button
               className="rail-step-btn"
               disabled={activeNavIdx <= 0}
               title="上一楼（Alt+↑）"
               onClick={() => {
                 const prev = navItems[Math.max(0, activeNavIdx - 1)];
-                if (prev) jumpToNavKey(prev.key);
+                if (prev) jumpToNavKey(prev.key, prev.arc);
               }}
             >
               ↑
             </button>
-            <div className="floor-rail-list" onMouseLeave={() => setHoveredDot(null)}>
-              {navItems.map((item) => {
+            <div className="floor-rail-list">
+              {railEntries.map((entry) => {
+                if (entry.kind === 'group') {
+                  const isActiveGroup = entry.id === activeRailEntryId;
+                  const isHoveredGroup =
+                    hoveredRail?.kind === 'group' && hoveredRail.group.id === entry.id;
+                  const pillClasses = [
+                    'rail-pill',
+                    entry.hasStarred ? 'starred' : '',
+                    isActiveGroup ? 'active' : '',
+                    isHoveredGroup ? 'hovered' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ');
+                  return (
+                    <button
+                      key={entry.id}
+                      ref={(el) => {
+                        railDotElsRef.current[entry.id] = el;
+                      }}
+                      className="rail-pill-btn"
+                      aria-label={`${entry.title}（${entry.items.length} 楼）`}
+                      onClick={() => {
+                        const target =
+                          entry.items.find((i) => i.key === currentActiveKey) || entry.items[0];
+                        if (target) jumpToNavKey(target.key, target.arc);
+                        setHoveredRail(null);
+                      }}
+                      onMouseEnter={(e) => {
+                        cancelRailHide();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        setHoveredRail({
+                          kind: 'group',
+                          group: entry,
+                          y: rect.top + rect.height / 2,
+                          rightPx: getRailPopoverRightPx(),
+                        });
+                      }}
+                    >
+                      <span className={pillClasses} />
+                    </button>
+                  );
+                }
+
+                const { item } = entry;
                 const isActive = item.key === currentActiveKey;
                 const dotClasses = [
                   'rail-dot',
@@ -2179,21 +2276,24 @@ function AgyTavernApp() {
                   .join(' ');
                 return (
                   <button
-                    key={item.key}
+                    key={entry.id}
                     ref={(el) => {
-                      railDotElsRef.current[item.key] = el;
+                      railDotElsRef.current[entry.id] = el;
                     }}
                     className="rail-dot-btn"
                     aria-label={`跳转到 ${item.label}`}
-                    onClick={() => jumpToNavKey(item.key)}
+                    onClick={() => {
+                      jumpToNavKey(item.key, item.arc);
+                      setHoveredRail(null);
+                    }}
                     onMouseEnter={(e) => {
+                      cancelRailHide();
                       const rect = e.currentTarget.getBoundingClientRect();
-                      setHoveredDot({
-                        key: item.key,
-                        label: item.label,
-                        badge: item.badge,
-                        preview: item.preview,
+                      setHoveredRail({
+                        kind: 'single',
+                        item,
                         y: rect.top + rect.height / 2,
+                        rightPx: getRailPopoverRightPx(),
                       });
                     }}
                   >
@@ -2208,7 +2308,7 @@ function AgyTavernApp() {
               title="下一楼（Alt+↓）"
               onClick={() => {
                 const next = navItems[Math.min(navItems.length - 1, activeNavIdx + 1)];
-                if (next) jumpToNavKey(next.key);
+                if (next) jumpToNavKey(next.key, next.arc);
               }}
             >
               ↓
@@ -2216,24 +2316,80 @@ function AgyTavernApp() {
           </nav>
         )}
 
-        {showFloorRail && hoveredDot && (
+        {showFloorRail && hoveredRail?.kind === 'single' && (
           <div
             className="rail-tooltip"
             style={{
-              top: `${Math.max(88, Math.min(window.innerHeight - 54, hoveredDot.y))}px`,
+              right: `${hoveredRail.rightPx}px`,
+              top: `${Math.max(88, Math.min(window.innerHeight - 54, hoveredRail.y))}px`,
             }}
           >
             <div className="rail-tooltip-head">
-              <span>{hoveredDot.label}</span>
-              {hoveredDot.badge && (
+              <span>{hoveredRail.item.label}</span>
+              {hoveredRail.item.badge && (
                 <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
-                  {hoveredDot.badge}
+                  {hoveredRail.item.badge}
                 </span>
               )}
             </div>
-            {hoveredDot.preview && <div className="rail-tooltip-body">{hoveredDot.preview}</div>}
+            {hoveredRail.item.preview && (
+              <div className="rail-tooltip-body">{hoveredRail.item.preview}</div>
+            )}
           </div>
         )}
+
+        {showFloorRail && hoveredRail?.kind === 'group' && (() => {
+          const estHeight = Math.min(340, 62 + hoveredRail.group.items.length * 29);
+          const half = estHeight / 2;
+          const clampedTop = Math.max(
+            72 + half,
+            Math.min(window.innerHeight - 16 - half, hoveredRail.y),
+          );
+          return (
+            <div
+              className="rail-group-popover"
+              role="dialog"
+              aria-label={hoveredRail.group.title}
+              style={{
+                right: `${hoveredRail.rightPx}px`,
+                top: `${Math.max(72, clampedTop)}px`,
+              }}
+              onMouseEnter={cancelRailHide}
+              onMouseLeave={scheduleRailHide}
+            >
+              <div className="rail-group-head">
+                <div className="rail-group-title">{hoveredRail.group.title}</div>
+                <div className="rail-group-sub">{hoveredRail.group.subtitle}</div>
+              </div>
+              <div className="rail-group-list">
+                {hoveredRail.group.items.map((item) => {
+                  const isCurrent = item.key === currentActiveKey;
+                  const clock = formatRailItemClock(item.timestamp);
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`rail-group-row ${isCurrent ? 'active' : ''}`}
+                      onClick={() => {
+                        jumpToNavKey(item.key, item.arc);
+                        setHoveredRail(null);
+                      }}
+                    >
+                      <span className="rail-group-row-meta">
+                        {item.starred && <span className="rail-group-star">★</span>}
+                        <span>{item.label}</span>
+                        {clock && <span className="rail-group-clock">{clock}</span>}
+                      </span>
+                      <span className="rail-group-row-text">
+                        {item.preview || item.badge || item.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

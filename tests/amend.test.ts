@@ -12,6 +12,7 @@ import { projectArcTurnsForTimeline } from '../src/shared/telemetry.js';
 import { runSessionStart } from '../src/hooks/session-start.js';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 import { runStop } from '../src/hooks/stop.js';
+import { buildRailEntries, type RailNavItem } from '../src/ui/rail-groups.js';
 import type { StoryTurn } from '../src/shared/types.js';
 
 describe('Non-destructive Floor Amend (Full Replace & Mid-Floor Splice)', () => {
@@ -288,5 +289,47 @@ describe('Non-destructive Floor Amend (Full Replace & Mid-Floor Splice)', () => 
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('folds older floors into arc-aware capsules while keeping the latest tail floors as individual dots', () => {
+    const makeItems = (count: number, arcSplit = 999): RailNavItem[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const floor = idx + 1;
+        return {
+          key: `floor-${floor}`,
+          label: `#${floor}`,
+          preview: `第 ${floor} 楼剧情`,
+          kind: 'theater',
+          arc: floor <= arcSplit ? 1 : 2,
+          floor,
+          timestamp: new Date(Date.UTC(2026, 11, 18, 10, idx)).toISOString(),
+          starred: floor === 5,
+        };
+      });
+
+    // Short story (<= 16): all individual dots, no capsules
+    const shortEntries = buildRailEntries(makeItems(14));
+    expect(shortEntries).toHaveLength(14);
+    expect(shortEntries.every((e) => e.kind === 'single')).toBe(true);
+
+    // Long story (60 floors across Arc 1 [1..32] & Arc 2 [33..60]):
+    // latest 12 floors stay individual dots; earlier 48 floors fold cleanly into arc-respecting capsules!
+    const longEntries = buildRailEntries(makeItems(60, 32));
+    const groups = longEntries.filter((e) => e.kind === 'group');
+    const singles = longEntries.filter((e) => e.kind === 'single');
+    expect(singles).toHaveLength(12);
+    expect(singles[0].kind === 'single' && singles[0].item.floor).toBe(49);
+    expect(singles[11].kind === 'single' && singles[11].item.floor).toBe(60);
+    expect(groups.length).toBeGreaterThanOrEqual(4);
+    expect(groups.length).toBeLessThanOrEqual(10);
+    // Every capsule stays strictly within a single Arc, and total items match 48 + 12 = 60
+    let groupedTotal = 0;
+    for (const g of groups) {
+      if (g.kind !== 'group') continue;
+      expect(g.items.every((i) => i.arc === g.arc)).toBe(true);
+      groupedTotal += g.items.length;
+    }
+    expect(groupedTotal).toBe(48);
+    expect(groups.some((g) => g.kind === 'group' && g.hasStarred && g.starCount === 1)).toBe(true);
   });
 });
