@@ -3194,7 +3194,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     title="让当前或编辑助手根据标星楼层提炼口味锚点"
                     onClick={() =>
                       sendToChat(
-                        '/extract-taste 请结合当前剧目里已标星（★）的楼层与我的近期反馈，提炼玩家口味锚点草案（文风偏好、互动节奏、人物红线），方便我审阅后保存到 taste-anchors.md。',
+                        `/extract-taste 请结合剧目「${camp.name}」(ID: ${camp.id}) 里已标星（★）的楼层与我的近期反馈，提炼玩家口味锚点草案（文风偏好、互动节奏、人物红线），方便我审阅后保存到 taste-anchors.md。`,
                       )
                     }
                   >

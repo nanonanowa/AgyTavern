@@ -26,13 +26,14 @@ description: >-
 
 ## 标准执行步骤
 
-1. **剧目雷达摸底（`rp_inspect_campaign_index`）**：
-   - 先直接调用 `rp_inspect_campaign_index`，快速获取目标剧目的分段结构、楼层总数、所有带 ⭐ 书签的楼层号与 `starNote` 批注，以及 OOC（`mode: "chat"`）讨论楼层的分布。
+1. **定位目标剧目并做雷达摸底（`studio-cli.mjs list` + `rp_inspect_campaign_index`）**：
+   - 若用户未明确指定剧目名/ID，先运行 `node scripts/studio-cli.mjs list`；存在多个剧目时先请用户确认目标剧目，再调用 `rp_inspect_campaign_index({ campaignId })` 获取分段结构、楼层总数、所有带 ⭐ 书签的楼层号与 `starNote` 批注，以及 OOC（`mode: "chat"`）讨论楼层的分布。
    - 若工作区已有旧版 `taste-anchors.md`，先用 `read_file` 读取，以便增量合并而不是覆盖丢失既有共识。
 
 2. **精准抽样回溯（`rp_recall_floors`）**：
-   - **拉取高光楼层**：调用 `rp_recall_floors` 并传 `starredOnly: true`，集中审读用户标星的楼层原文与 `starNote`（重点识别“为什么用户在这层点了赞”）。
-   - **拉取 OOC 复盘与纠偏**：调用 `rp_recall_floors` 并传 `mode: "chat"`，集中提取用户在 OOC 中明确要求强化、删改、叫停或延后的写法与节奏共识。
+   - 每次调用 `rp_recall_floors` 时显式传入目标 `campaignId`：
+   - **拉取高光楼层**：调用 `rp_recall_floors` 并传 `campaignId` + `starredOnly: true`，集中审读用户标星的楼层原文与 `starNote`（重点识别“为什么用户在这层点了赞”）。
+   - **拉取 OOC 复盘与纠偏**：调用 `rp_recall_floors` 并传 `campaignId` + `mode: "chat"`，集中提取用户在 OOC 中明确要求强化、删改、叫停或延后的写法与节奏共识。
    - **按需补读对照楼层**：若 OOC 讨论点名了某几层（或需要对比同一场景的前后楼层），用精确坐标数组（如 `floors: [[12, 15], 28]`）或中英文关键词补读原楼层上下文。
 
 3. **综合归纳四类 Taste 锚点**：

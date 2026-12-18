@@ -1146,6 +1146,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'number',
             description: `Strict output character budget (default & hard cap ${MAX_SAFE_MCP_RECALL_CHARS} to avoid host truncation).`,
           },
+          campaignId: {
+            type: 'string',
+            description: 'Optional target campaign ID (useful for rp-studio-editor inspecting a specific campaign).',
+          },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -1606,7 +1610,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_recall_floors': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const reqCampId =
+          typeof args.campaignId === 'string' && args.campaignId.trim()
+            ? args.campaignId.trim()
+            : undefined;
+        const { campaign: camp, branch } = resolveBranchForModelTool(reqCampId);
         const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
         const parsedFloors = parseFloorsArg(args.floors);
