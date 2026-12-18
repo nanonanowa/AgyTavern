@@ -33,6 +33,7 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   showLoreTriggerNotice: false,
   branchSortOrder: 'recent',
   cardSortOrder: 'recent',
+  enableLegacyManualCompact: false,
 };
 
 function findInstalledRepoRoot(): string | null {

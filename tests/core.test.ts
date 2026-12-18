@@ -214,7 +214,20 @@ describe('AgyTavern Core & Hooks', () => {
         alreadyInjectedKeys: new Set(),
         estimatedArcTokens: 120000,
       });
-      expect(tail.text).toContain('/rp-compact');
+      expect(tail.text).toContain('/compact');
+      expect(tail.text).not.toContain('/rp-compact');
+      const legacyTail = buildPreInvocationTail({
+        campaign: camp,
+        card,
+        preset: null,
+        worldbooks: [],
+        lastUserInput: '继续探索',
+        recentTurns: [],
+        alreadyInjectedKeys: new Set(),
+        estimatedArcTokens: 120000,
+        enableLegacyManualCompact: true,
+      });
+      expect(legacyTail.text).toContain('/rp-compact');
 
       // 8. Deduplicates identical entries shared between card embedded lorebook and external worldbook
       const deduped = collectAllLoreEntries(

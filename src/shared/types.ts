@@ -335,6 +335,8 @@ export interface GlobalConfig {
   branchSortOrder?: BranchSortOrder;
   /** Preferred ordering for character cards in UI (default: 'recent') */
   cardSortOrder?: CardSortOrder;
+  /** Opt-in toggle to show legacy manual `/rp-compact` hints, buttons, and archive editor (default: false) */
+  enableLegacyManualCompact?: boolean;
 }
 
 export interface HookRuntimeState {

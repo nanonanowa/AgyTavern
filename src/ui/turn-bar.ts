@@ -290,7 +290,7 @@ function render() {
         el(
           'span',
           'tb-note-text',
-          turn.starNote ? `★ 批注：${turn.starNote}` : '★ 已标星（可加批注，/rp-compact 会保留此锚点）',
+          turn.starNote ? `★ 批注：${turn.starNote}` : '★ 已标星（可加批注，压缩时会自动保留此锚点）',
         ),
       );
       const editBtn = el('button', 'tb-btn', turn.starNote ? '编辑批注' : '+ 批注');

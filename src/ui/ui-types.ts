@@ -251,6 +251,7 @@ export interface StudioState {
     showLoreTriggerNotice?: boolean;
     branchSortOrder?: 'recent' | 'tree' | 'floors';
     cardSortOrder?: 'recent' | 'name' | 'imported';
+    enableLegacyManualCompact?: boolean;
   };
   campaigns: Array<{
     id: string;

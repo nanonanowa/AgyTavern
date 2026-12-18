@@ -314,6 +314,7 @@ function AgyTavernApp() {
         liveTurnBr: next.liveTurnEvent?.branchId || '',
         branchSort: next.config?.branchSortOrder || 'recent',
         cardSort: next.config?.cardSortOrder || 'recent',
+        legacyCompact: Boolean(next.config?.enableLegacyManualCompact),
         campsSig: (next.campaigns || [])
           .map((c) => `${c.id}:${c.lastActiveAt || c.updatedAt || ''}`)
           .join(','),
@@ -1194,7 +1195,7 @@ function AgyTavernApp() {
                   <div className="boot-sub">
                     {loadPhase === 'connecting'
                       ? '正在与 Antigravity 宿主建立通道…'
-                      : '正在同步剧目、角色卡与 6 维档案…'}
+                      : '正在同步剧目、角色卡与预设…'}
                   </div>
                 </>
               ) : (
@@ -1397,7 +1398,7 @@ function AgyTavernApp() {
                         )}
                       </div>
 
-                      {canSendMessage && (
+                      {canSendMessage && Boolean(state.config.enableLegacyManualCompact) && (
                         <button
                           className={`btn sm ${meterPct >= 85 ? 'primary' : ''}`}
                           disabled={busy || sendingChat}
@@ -1406,9 +1407,9 @@ function AgyTavernApp() {
                               '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
                             )
                           }
-                          title="上下文变长时，随时在当前热缓存会话中发起 RP 压缩（支持场景中途无痕断点）"
+                          title="旧版手动压缩：在当前热缓存会话中发起 /rp-compact 生成草案"
                         >
-                          压缩
+                          手动压缩
                         </button>
                       )}
                     </div>

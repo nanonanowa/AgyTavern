@@ -205,7 +205,7 @@ export function buildSessionStartSections(params: {
     }
     if (preset.compactionTemplate?.trim()) {
       sections.push(
-        '## 本预设专属压缩档案模板（仅执行 `/rp-compact` 时遵循）\n' +
+        '## 本预设专属压缩规范（压缩上下文时遵循）\n' +
           sub(preset.compactionTemplate.trim()),
       );
     }
@@ -360,6 +360,8 @@ export function buildPreInvocationTail(params: {
   skipLoreScan?: boolean;
   /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
   suggestAmendHint?: boolean;
+  /** When true, context warning also mentions legacy `/rp-compact` alongside `/compact` (default: false) */
+  enableLegacyManualCompact?: boolean;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -381,6 +383,7 @@ export function buildPreInvocationTail(params: {
     modeSwitchNotice,
     skipLoreScan = false,
     suggestAmendHint = false,
+    enableLegacyManualCompact = false,
   } = params;
 
   const vars = {
@@ -460,7 +463,9 @@ export function buildPreInvocationTail(params: {
   const warnThreshold = (campaign.warnTokenK || 110) * 1000;
   if (warnThreshold > 0 && estimatedArcTokens >= warnThreshold) {
     ruleLines.push(
-      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑压缩上下文（如已启用原位压缩可直接发 \`/compact\`，或使用 \`/rp-compact\` 生成可审阅档案并开新对话）。`,
+      enableLegacyManualCompact
+        ? `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑压缩上下文（从 \`/\` 菜单发送 \`/compact\` 原位压缩，或使用 \`/rp-compact\` 手动归档）。`
+        : `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
     );
   }
 

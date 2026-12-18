@@ -7,6 +7,6 @@
   "suggestedPrompts": [
     "打开 AgyTavern 侧边栏阅读器",
     "以剧场模式继续当前剧情",
-    "/rp-compact 压缩当前上下文并生成 6 维活态导演档案草案"
+    "/sessions 查看本剧目全部分支与历史对话"
   ]
 }

@@ -860,6 +860,13 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   // Context rehydration tail & warning threshold inputs (used by native /compact + meter)
   const [keepTailInput, setKeepTailInput] = useState(String(keepTailDraft));
   const [warnKInput, setWarnKInput] = useState(String(warnKDraft));
+  const [legacyArchiveDraft, setLegacyArchiveDraft] = useState(
+    state.archiveDraft || state.archive || '',
+  );
+
+  useEffect(() => {
+    setLegacyArchiveDraft(state.archiveDraft || state.archive || '');
+  }, [camp?.id, state.activeBranch?.id, state.archiveDraft, state.archive]);
 
   useEffect(() => {
     setKeepTailInput(String(keepTailDraft));
@@ -2474,7 +2481,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               )}
             </div>
             <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-              原生 <code>/compact</code> 压缩后会自动无损重注完整角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文（<code>/rp-compact</code> 技能仍保留作备用）。
+              从 <code>/</code> 菜单发送 <code>/compact</code> 压缩后，插件会自动无损重注完整角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
             </p>
             <textarea
               rows={3}
@@ -2482,6 +2489,85 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               onChange={(e) => setAuthorsNoteDraft(e.target.value)}
               placeholder="导演注释（Author's Note）：挂在每轮动态尾注中，用于临时微调气氛、推进方向或禁忌，不会破坏静态前缀缓存…"
             />
+            <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-main)' }}>
+              <label className="check-label" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={Boolean(state.config.enableLegacyManualCompact)}
+                  onChange={(e) =>
+                    callTool('rp_app_update_campaign', {
+                      action: 'update_ui_config',
+                      enableLegacyManualCompact: e.target.checked,
+                    })
+                  }
+                />
+                <span>启用旧版手动压缩模式（显示 <code>/rp-compact</code> 提示、按钮与手动归档区）</span>
+              </label>
+
+              {Boolean(state.config.enableLegacyManualCompact) && (
+                <div style={{ marginTop: 10 }}>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <strong style={{ fontSize: 12 }}>
+                      旧版手动压缩档案（<code>/rp-compact</code> 备用）
+                      {state.archiveDraft && <span className="tag gold" style={{ marginLeft: 6 }}>有新草案</span>}
+                    </strong>
+                    {canSendMessage && camp && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={busy}
+                        onClick={() =>
+                          sendToChat(
+                            '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
+                          )
+                        }
+                      >
+                        生成草案
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={8}
+                    value={legacyArchiveDraft}
+                    onChange={(e) => setLegacyArchiveDraft(e.target.value)}
+                    placeholder="运行 /rp-compact 生成草案后可在此审改并归档…"
+                  />
+                  <div className="row" style={{ marginTop: 6, justifyContent: 'space-between' }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={busy || !camp || !legacyArchiveDraft.trim()}
+                      onClick={() =>
+                        callTool('rp_app_commit_archive', {
+                          archiveMarkdown: legacyArchiveDraft,
+                          advanceArc: false,
+                          keepTailTurns: parsedKeepTail,
+                          warnTokenK: parsedWarnK,
+                        })
+                      }
+                    >
+                      仅保存档案
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={busy || !camp || !legacyArchiveDraft.trim()}
+                      onClick={() =>
+                        callTool('rp_app_commit_archive', {
+                          archiveMarkdown: legacyArchiveDraft,
+                          advanceArc: true,
+                          keepTailTurns: parsedKeepTail,
+                          warnTokenK: parsedWarnK,
+                        })
+                      }
+                    >
+                      确认压缩并归档（准备新对话续接）
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </>
       )}
@@ -3340,14 +3426,16 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   />
                   包含 OOC 楼层
                 </label>
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    checked={exportArchive}
-                    onChange={(e) => setExportArchive(e.target.checked)}
-                  />
-                  附带 6 维档案
-                </label>
+                {(Boolean(state.archive?.trim()) || Boolean(state.config.enableLegacyManualCompact)) && (
+                  <label className="check-label">
+                    <input
+                      type="checkbox"
+                      checked={exportArchive}
+                      onChange={(e) => setExportArchive(e.target.checked)}
+                    />
+                    附带归档档案
+                  </label>
+                )}
               </div>
               <div className="row">
                 <button

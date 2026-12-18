@@ -1171,6 +1171,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           showLoreTriggerNotice: { type: 'boolean' },
           branchSortOrder: { type: 'string', enum: ['recent', 'tree', 'floors'] },
           cardSortOrder: { type: 'string', enum: ['recent', 'name', 'imported'] },
+          enableLegacyManualCompact: { type: 'boolean' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -2022,6 +2023,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             args.cardSortOrder === 'name' ||
             args.cardSortOrder === 'imported'
               ? { cardSortOrder: args.cardSortOrder }
+              : {}),
+            ...(typeof args.enableLegacyManualCompact === 'boolean'
+              ? { enableLegacyManualCompact: args.enableLegacyManualCompact }
               : {}),
           });
         } else if (action === 'switch' && typeof args.campaignId === 'string') {

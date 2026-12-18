@@ -472,6 +472,7 @@ export async function runPreInvocation(
     skipLoreScan: effectiveMode === 'chat',
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
+    enableLegacyManualCompact: Boolean(cfg.enableLegacyManualCompact),
   });
 
   convState.campaignId = campaign.id;

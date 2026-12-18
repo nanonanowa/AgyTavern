@@ -235,9 +235,12 @@ export async function runSessionStart(
     })
     .join(' · ');
 
+  const compactHint = cfg.enableLegacyManualCompact
+    ? '上下文变长时发 `/compact`（或备用 `/rp-compact`）'
+    : '上下文变长时从 `/` 菜单发送 `/compact`';
   const cardLines = [
     `✦ **AgyTavern 已就绪** — ${metaBadges}`,
-    `> 提示：正文在主对话框流式输出并自动同步至右侧阅读器；临时场外交流发 \`/ooc 你的话\`；查看/跳转全部分支与历史对话发 \`/sessions\`；上下文变长时发 \`/rp-compact\`。`,
+    `> 提示：正文在主对话框流式输出并自动同步至右侧阅读器；临时场外交流发 \`/ooc 你的话\`；查看/跳转全部分支与历史对话发 \`/sessions\`；${compactHint}。`,
   ];
   if (otherBranchLinks) {
     cardLines.push(`> 🌳 **本剧目其他分支/历史对话（点击直跳）**：${otherBranchLinks}`);

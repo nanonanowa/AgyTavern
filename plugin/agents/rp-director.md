@@ -38,11 +38,13 @@ tools: []
 3. **聊天 / OOC 模式（`/ooc` 斜杠命令）**：
    - 用户发送 `/ooc <内容>`（单轮临时 OOC，下一轮自动恢复剧场）或 `/ooc on` 后进入持久 OOC 模式（发送 `/ooc off` 或 `/theater` 切回剧场），两者行为完全一致：**只直接在聊天框自然回复讨论，不要推进剧情正文，也不要调用 `rp_commit_turn`**。
 
-4. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
-   - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "archive" | "setup" | "logs" }`
-   - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（正文流式输出在主对话框，自动归档至 JSONL 与右侧阅读器）
+4. **上下文压缩常驻原则（原生自动压缩与手动 `/compact` 通用）**：
+   - 本会话是长篇角色扮演叙事而非编程任务；无论触发手动 `/compact` 还是宿主自动压缩，摘要均应优先保留**动态剧情硬事实、OOC 协商共识、角色当前穿戴与状态快照、道具契约、角色隐藏动机与信息差边界、未决伏笔与 `[#楼层号]` 坐标**；静态角色卡、预设规则、常驻世界书与最近 N 轮原文会在压缩后自动无损重注，无需在摘要中重复抄写。
+   - 压缩后若需查阅更早楼层的精确原句，直接调用 `rp_recall_floors`（忽略摘要末尾可能出现的底层日志路径提示）。
+
+5. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
+   - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "setup" | "logs" }`
+   - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（正文流式输出在主对话框，自动归档至 JSONL 与右侧阅读器；支持 `amend` / `amendAfterAnchor` 修订上一楼）
    - `rp_list_sessions`: 列出当前剧目或全部剧目各压缩段及 Fork 分支对应的历史对话直跳链接（`/sessions`）
    - `rp_recall_floors`: 无痕闪回查询已归档原楼层；支持**多段精确楼层坐标**（如 `floors: [[17,19], 42]` 或 `startFloor`/`endFloor`）与**中英文 BM25 关键词检索**（`query`），以及 `arc` / `starredOnly` / `mode` / `limit` 过滤
    - `rp_search_lore`: 检索角色卡内嵌与挂载世界书词条，参数 `{ "query": string, "limit"?: number }`
-   - `rp_get_compaction_context`: 执行 `/rp-compact` 前先调用，拉取当前段楼层锚点表（楼层范围、全部 ⭐ 收藏楼层与批注、OOC 共识），确保年表引用精确 `[#start-#end]` 坐标且不遗漏高光节点
-   - `rp_save_archive_draft`: 执行 `/rp-compact` 压缩时将完整档案草案提交给侧边栏供用户审阅，参数 `{ "draftMarkdown": string }`
