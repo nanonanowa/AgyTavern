@@ -1,8 +1,11 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type {
+  CampaignBranch,
   CampaignMeta,
   CharacterCardData,
+  CustomCssBundle,
   LorebookEntry,
   PostExtractTagRule,
   PostRegexRule,
@@ -14,11 +17,16 @@ import type {
   StoryTurn,
   WorldbookData,
 } from './types.js';
-import { cleanStPresetText, extractCardJsonFromPng } from './st-importer.js';
-import { sanitizeId } from './storage.js';
+import {
+  buildCharacterCardFromRaw,
+  extractCardJsonFromPng,
+  parseStPresetJson,
+  parseWorldbookJson,
+} from './st-importer.js';
+import { sanitizeId, type TavernStore } from './storage.js';
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MiB
+const MAX_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB (handles large ST JSONL chats & HD cards)
 
 // IEEE 802.3 CRC-32 lookup table (polynomial 0xEDB88320)
 const CRC32_TABLE = (() => {
@@ -93,24 +101,23 @@ export function createPlaceholderPngBuffer(): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth: 8
-  ihdr[9] = 6; // color type: 6 (RGBA)
-  ihdr[10] = 0; // compression: deflate
-  ihdr[11] = 0; // filter: adaptive
-  ihdr[12] = 0; // interlace: none
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
 
-  // 4 scanlines: each starts with filter byte 0 (None) + 4 RGBA pixels
   const rowStride = 1 + width * 4;
   const raw = Buffer.alloc(height * rowStride);
   for (let y = 0; y < height; y++) {
     const rowStart = y * rowStride;
-    raw[rowStart] = 0; // filter: None
+    raw[rowStart] = 0;
     for (let x = 0; x < width; x++) {
       const px = rowStart + 1 + x * 4;
-      raw[px] = 44 + x * 6; // R
-      raw[px + 1] = 48 + y * 6; // G
-      raw[px + 2] = 64 + (x + y) * 4; // B
-      raw[px + 3] = 255; // A
+      raw[px] = 44 + x * 6;
+      raw[px + 1] = 48 + y * 6;
+      raw[px + 2] = 64 + (x + y) * 4;
+      raw[px + 3] = 255;
     }
   }
 
@@ -137,33 +144,32 @@ function selectiveLogicToStCode(logic?: SelectiveLogic): number {
   }
 }
 
-function parseSelectiveLogic(raw: unknown): SelectiveLogic | undefined {
-  if (raw === 0 || raw === 'and_any') return 'and_any';
-  if (raw === 1 || raw === 'not_all') return 'not_all';
-  if (raw === 2 || raw === 'not_any') return 'not_any';
-  if (raw === 3 || raw === 'and_all') return 'and_all';
-  return undefined;
-}
-
 function positionToStCode(pos: LorebookEntry['position']): number {
   if (pos === 'before_char') return 0;
   if (pos === 'after_char') return 1;
-  return 4; // in_chat / at_depth
+  return 4;
 }
 
-function normalizePosition(rawPos: unknown): LorebookEntry['position'] {
-  if (rawPos === 0 || rawPos === 'before_char') return 'before_char';
-  if (rawPos === 1 || rawPos === 'after_char') return 'after_char';
-  return 'in_chat';
-}
-
-function loreEntryToStBookEntry(entry: LorebookEntry, idx: number): Record<string, unknown> {
+export function loreEntryToStBookEntry(entry: LorebookEntry, idx: number): Record<string, unknown> {
   const numericUid = /^\d+$/.test(entry.uid) ? Number(entry.uid) : null;
   const depth = Number.isFinite(entry.depth) ? entry.depth : 4;
   const order = Number.isFinite(entry.order) ? entry.order : 100;
   const logicCode = selectiveLogicToStCode(entry.selectiveLogic);
 
+  const extraCopy: Record<string, unknown> = {};
+  let preservedExt: Record<string, unknown> = {};
+  if (entry.stExtra && typeof entry.stExtra === 'object') {
+    for (const [k, v] of Object.entries(entry.stExtra)) {
+      if (k === '_extensions' && v && typeof v === 'object' && !Array.isArray(v)) {
+        preservedExt = { ...(v as Record<string, unknown>) };
+      } else {
+        extraCopy[k] = v;
+      }
+    }
+  }
+
   const extensions: Record<string, unknown> = {
+    ...preservedExt,
     position: positionToStCode(entry.position),
     depth,
     use_regex: Boolean(entry.useRegex),
@@ -180,10 +186,13 @@ function loreEntryToStBookEntry(entry: LorebookEntry, idx: number): Record<strin
   };
 
   return {
+    ...extraCopy,
     id: numericUid ?? idx,
     uid: numericUid ?? entry.uid,
     keys: [...entry.keys],
+    key: [...entry.keys],
     secondary_keys: [...entry.secondaryKeys],
+    keysecondary: [...entry.secondaryKeys],
     comment: entry.comment,
     name: entry.comment,
     content: entry.content,
@@ -191,7 +200,9 @@ function loreEntryToStBookEntry(entry: LorebookEntry, idx: number): Record<strin
     selective: Boolean(entry.selective),
     selectiveLogic: logicCode,
     insertion_order: order,
+    order,
     enabled: Boolean(entry.enabled),
+    disable: !Boolean(entry.enabled),
     position: entry.position,
     depth,
     use_regex: Boolean(entry.useRegex),
@@ -201,6 +212,23 @@ function loreEntryToStBookEntry(entry: LorebookEntry, idx: number): Record<strin
 }
 
 function buildStCardDataObject(card: CharacterCardData): Record<string, unknown> {
+  const stMeta = (card.stMeta && typeof card.stMeta === 'object' ? card.stMeta : {}) as Record<
+    string,
+    unknown
+  >;
+  const preservedExtensions =
+    stMeta.extensions && typeof stMeta.extensions === 'object' && !Array.isArray(stMeta.extensions)
+      ? { ...(stMeta.extensions as Record<string, unknown>) }
+      : {};
+
+  const agytavernExt: Record<string, unknown> = {
+    ...(preservedExtensions.agytavern && typeof preservedExtensions.agytavern === 'object'
+      ? (preservedExtensions.agytavern as Record<string, unknown>)
+      : {}),
+    id: card.id,
+    ...(card.customCss ? { customCss: card.customCss } : {}),
+  };
+
   const data: Record<string, unknown> = {
     name: card.name,
     description: card.description,
@@ -213,23 +241,30 @@ function buildStCardDataObject(card: CharacterCardData): Record<string, unknown>
     post_history_instructions: card.postHistoryInstructions,
     creator_notes: card.creatorNotes,
     tags: [...(card.tags || [])],
-    creator: '',
-    character_version: '1.0',
+    creator: typeof stMeta.creator === 'string' ? stMeta.creator : '',
+    character_version: typeof stMeta.character_version === 'string' ? stMeta.character_version : '1.0',
+    ...(typeof stMeta.nickname === 'string' ? { nickname: stMeta.nickname } : {}),
+    ...(Array.isArray(stMeta.assets) ? { assets: stMeta.assets } : {}),
     extensions: {
-      agytavern: {
-        id: card.id,
-      },
+      ...preservedExtensions,
+      agytavern: agytavernExt,
     },
   };
 
   if (card.embeddedLorebook && card.embeddedLorebook.length > 0) {
+    const bookMeta =
+      stMeta.characterBookMeta && typeof stMeta.characterBookMeta === 'object'
+        ? (stMeta.characterBookMeta as Record<string, unknown>)
+        : {};
     data.character_book = {
-      name: `${card.name} Lorebook`,
-      description: '',
-      scan_depth: 4,
-      token_budget: 2048,
-      recursive_scanning: true,
-      extensions: {},
+      name: typeof bookMeta.name === 'string' ? bookMeta.name : `${card.name} Lorebook`,
+      description: typeof bookMeta.description === 'string' ? bookMeta.description : '',
+      scan_depth: typeof bookMeta.scan_depth === 'number' ? bookMeta.scan_depth : 4,
+      token_budget: typeof bookMeta.token_budget === 'number' ? bookMeta.token_budget : 2048,
+      recursive_scanning:
+        typeof bookMeta.recursive_scanning === 'boolean' ? bookMeta.recursive_scanning : true,
+      extensions:
+        bookMeta.extensions && typeof bookMeta.extensions === 'object' ? bookMeta.extensions : {},
       entries: card.embeddedLorebook.map(loreEntryToStBookEntry),
     };
   }
@@ -238,7 +273,8 @@ function buildStCardDataObject(card: CharacterCardData): Record<string, unknown>
 }
 
 /**
- * Build a SillyTavern `chara_card_v2` JSON payload from an AgyTavern CharacterCardData.
+ * Build a SillyTavern `chara_card_v2` JSON payload from an AgyTavern CharacterCardData
+ * (losslessly preserving ST extensions & AgyTavern customCss while stripping local sourcePath).
  */
 export function toStV2CardPayload(card: CharacterCardData): Record<string, unknown> {
   const data = buildStCardDataObject(card);
@@ -258,9 +294,15 @@ export function toStV2CardPayload(card: CharacterCardData): Record<string, unkno
 }
 
 function toStV3CardPayload(card: CharacterCardData): Record<string, unknown> {
+  const stMeta = (card.stMeta && typeof card.stMeta === 'object' ? card.stMeta : {}) as Record<
+    string,
+    unknown
+  >;
   const data = {
     ...buildStCardDataObject(card),
-    group_only_greetings: [],
+    group_only_greetings: Array.isArray(stMeta.group_only_greetings)
+      ? stMeta.group_only_greetings
+      : [],
   };
   return {
     spec: 'chara_card_v3',
@@ -287,9 +329,7 @@ export function embedCardJsonIntoPng(basePng: Buffer | null, card: CharacterCard
     const chunkEnd = dataEnd + 4;
     if (chunkEnd > sourcePng.length) break;
 
-    if (type === 'IEND') {
-      break;
-    }
+    if (type === 'IEND') break;
 
     let stripChunk = false;
     if (type === 'tEXt' || type === 'zTXt' || type === 'iTXt') {
@@ -320,269 +360,523 @@ export function embedCardJsonIntoPng(basePng: Buffer | null, card: CharacterCard
   return Buffer.concat([PNG_SIGNATURE, ...keptChunks, charaChunk, ccv3Chunk, iendChunk]);
 }
 
-// ---- Browser Drag-and-Drop Asset Parser ----
+// ---- Worldbook & Preset Exporters ----
 
-export type UploadedAssetHintKind = 'auto' | 'card' | 'worldbook' | 'preset';
+export function exportWorldbookToStJson(wb: WorldbookData): Record<string, unknown> {
+  const stMeta = (wb.stMeta && typeof wb.stMeta === 'object' ? wb.stMeta : {}) as Record<
+    string,
+    unknown
+  >;
+  const entriesObj: Record<string, Record<string, unknown>> = {};
+  wb.entries.forEach((entry, idx) => {
+    entriesObj[String(idx)] = loreEntryToStBookEntry(entry, idx);
+  });
+  return {
+    name: wb.name,
+    ...(wb.description ? { description: wb.description } : {}),
+    ...(typeof stMeta.scan_depth === 'number' ? { scan_depth: stMeta.scan_depth } : {}),
+    ...(typeof stMeta.token_budget === 'number' ? { token_budget: stMeta.token_budget } : {}),
+    ...(typeof stMeta.recursive_scanning === 'boolean'
+      ? { recursive_scanning: stMeta.recursive_scanning }
+      : {}),
+    ...(stMeta.extensions && typeof stMeta.extensions === 'object'
+      ? { extensions: stMeta.extensions }
+      : {}),
+    entries: entriesObj,
+  };
+}
+
+/** Export AgyTavern native preset JSON cleanly (strips machine-local sourcePath). */
+export function exportPresetToNativeJson(preset: PresetProfile): Record<string, unknown> {
+  const { sourcePath: _localPath, ...clean } = preset;
+  return clean;
+}
+
+/** Export an AgyTavern preset back to a SillyTavern OpenAI preset JSON. */
+export function exportPresetToStJson(preset: PresetProfile): Record<string, unknown> {
+  const prompts: Array<Record<string, unknown>> = [];
+  const order: Array<{ identifier: string; enabled: boolean }> = [];
+
+  if (preset.personaRolePrompt.trim()) {
+    prompts.push({
+      identifier: 'main',
+      name: `${preset.name} - 总纲`,
+      system_prompt: true,
+      role: 'system',
+      content: preset.personaRolePrompt.trim(),
+    });
+    order.push({ identifier: 'main', enabled: true });
+  }
+
+  for (const mod of preset.modules) {
+    const id = `agy_${mod.id}`;
+    prompts.push({
+      identifier: id,
+      name: mod.name,
+      role: 'system',
+      content: mod.content,
+    });
+    order.push({ identifier: id, enabled: Boolean(mod.enabled) });
+  }
+
+  prompts.push({ identifier: 'chatHistory', name: 'Chat History', marker: true });
+  order.push({ identifier: 'chatHistory', enabled: true });
+
+  return {
+    name: preset.name,
+    prompts,
+    prompt_order: [{ character_id: 100001, order }],
+  };
+}
+
+// ---- SillyTavern .jsonl Chat Import & Export ----
+
+export interface ParsedStChat {
+  name: string;
+  userName: string;
+  characterName: string;
+  greeting?: string;
+  turns: Array<Omit<StoryTurn, 'id' | 'arc'>>;
+  rawMessageCount: number;
+}
+
+function extractMesText(obj: Record<string, unknown>): string {
+  if (Array.isArray(obj.swipes) && typeof obj.swipe_id === 'number') {
+    const sw = obj.swipes[obj.swipe_id];
+    if (typeof sw === 'string') return sw;
+  }
+  return typeof obj.mes === 'string' ? obj.mes : '';
+}
+
+/**
+ * Parse a SillyTavern `.jsonl` chat export into structured AgyTavern turns.
+ * Gracefully handles header metadata line, greeting (#0), consecutive user/assistant
+ * messages, and `swipes[swipe_id]`.
+ */
+export function parseStChatJsonl(rawText: string, fallbackName = 'SillyTavern 导入存档'): ParsedStChat {
+  const lines = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    throw new Error('聊天记录文件为空');
+  }
+
+  const records: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < lines.length; i++) {
+    try {
+      const parsed = JSON.parse(lines[i]);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        records.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      throw new Error(`第 ${i + 1} 行不是有效的 JSONL 格式`);
+    }
+  }
+
+  let userName = 'User';
+  let characterName = '';
+  let startIdx = 0;
+
+  // Line 0 in ST `.jsonl` is usually the chat metadata header (`user_name`, `character_name`, `chat_metadata`)
+  const first = records[0];
+  if (
+    first &&
+    ('chat_metadata' in first ||
+      ('user_name' in first && 'character_name' in first && !('mes' in first)))
+  ) {
+    if (typeof first.user_name === 'string' && first.user_name.trim()) {
+      userName = first.user_name.trim();
+    }
+    if (typeof first.character_name === 'string' && first.character_name.trim()) {
+      characterName = first.character_name.trim();
+    }
+    startIdx = 1;
+  }
+
+  const msgs = records.slice(startIdx).filter((m) => m.is_system !== true);
+  let greeting: string | undefined;
+  let cursor = 0;
+
+  if (msgs.length > 0 && msgs[0].is_user !== true) {
+    if (!characterName && typeof msgs[0].name === 'string' && msgs[0].name.trim()) {
+      characterName = msgs[0].name.trim();
+    }
+    const firstMes = extractMesText(msgs[0]).trim();
+    if (firstMes) greeting = firstMes;
+    cursor = 1;
+  }
+
+  const turns: Array<Omit<StoryTurn, 'id' | 'arc'>> = [];
+  let pendingUser = '';
+  let floor = 1;
+
+  for (let i = cursor; i < msgs.length; i++) {
+    const m = msgs[i];
+    const isUser = m.is_user === true;
+    const text = extractMesText(m).trim();
+    const ts =
+      typeof m.send_date === 'string' && !Number.isNaN(Date.parse(m.send_date))
+        ? new Date(m.send_date).toISOString()
+        : new Date().toISOString();
+
+    if (isUser) {
+      if (typeof m.name === 'string' && m.name.trim() && userName === 'User') {
+        userName = m.name.trim();
+      }
+      pendingUser = pendingUser ? `${pendingUser}\n\n${text}` : text;
+    } else {
+      if (!characterName && typeof m.name === 'string' && m.name.trim()) {
+        characterName = m.name.trim();
+      }
+      turns.push({
+        floor: floor++,
+        timestamp: ts,
+        mode: 'theater',
+        userMessage: pendingUser,
+        game: text,
+        options: [],
+        comment: '',
+      });
+      pendingUser = '';
+    }
+  }
+
+  if (pendingUser) {
+    turns.push({
+      floor: floor++,
+      timestamp: new Date().toISOString(),
+      mode: 'theater',
+      userMessage: pendingUser,
+      game: '',
+      options: [],
+      comment: '',
+    });
+  }
+
+  return {
+    name: characterName || fallbackName,
+    userName,
+    characterName: characterName || fallbackName,
+    ...(greeting ? { greeting } : {}),
+    turns,
+    rawMessageCount: msgs.length,
+  };
+}
+
+export function exportCampaignToStChatJsonl(params: {
+  campaign: CampaignMeta;
+  card: CharacterCardData | null;
+  turns: StoryTurn[];
+  includeOoc?: boolean;
+}): string {
+  const { campaign, card, turns, includeOoc = false } = params;
+  const userName = campaign.userName || 'User';
+  const charName = card?.name || campaign.name || 'Character';
+  const nowIso = new Date().toISOString();
+
+  const lines: string[] = [
+    JSON.stringify({
+      user_name: userName,
+      character_name: charName,
+      create_date: campaign.createdAt || nowIso,
+      chat_metadata: {
+        agytavern_campaign_id: campaign.id,
+        agytavern_campaign_name: campaign.name,
+        exported_at: nowIso,
+      },
+    }),
+  ];
+
+  const greeting = resolveOpeningGreeting(card, campaign.greetingIndex);
+  if (greeting) {
+    lines.push(
+      JSON.stringify({
+        name: charName,
+        is_user: false,
+        is_system: false,
+        send_date: campaign.createdAt || nowIso,
+        mes: replaceBasicMacros(greeting, { user: userName, char: charName }),
+        extra: {},
+      }),
+    );
+  }
+
+  const ordered = [...turns].sort((a, b) => a.floor - b.floor || a.timestamp.localeCompare(b.timestamp));
+  for (const turn of ordered) {
+    if (turn.mode === 'chat' && !includeOoc) continue;
+    const sendDate = turn.timestamp || nowIso;
+    if (turn.userMessage?.trim()) {
+      lines.push(
+        JSON.stringify({
+          name: userName,
+          is_user: true,
+          is_system: false,
+          send_date: sendDate,
+          mes: turn.userMessage.trim(),
+          extra: { agytavern_floor: turn.floor },
+        }),
+      );
+    }
+    if (turn.game?.trim()) {
+      lines.push(
+        JSON.stringify({
+          name: charName,
+          is_user: false,
+          is_system: false,
+          send_date: sendDate,
+          mes: turn.game.trim(),
+          extra: {
+            agytavern_floor: turn.floor,
+            ...(turn.status ? { agytavern_status: turn.status } : {}),
+            ...(turn.tags ? { agytavern_tags: turn.tags } : {}),
+          },
+        }),
+      );
+    }
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+export function importParsedStChatIntoStore(
+  store: TavernStore,
+  parsed: ParsedStChat,
+  opts: { cardId?: string; campaignName?: string } = {},
+): { campaign: CampaignMeta; card: CharacterCardData; turnCount: number; tailCount: number } {
+  // Resolve matching card: explicit cardId > name match > create minimal stub card
+  let card: CharacterCardData | null = opts.cardId ? store.getCard(opts.cardId) : null;
+  if (!card && parsed.characterName) {
+    const targetLower = parsed.characterName.trim().toLowerCase();
+    card =
+      store
+        .listCards()
+        .find((c) => c.name.trim().toLowerCase() === targetLower) || null;
+  }
+  if (!card) {
+    const cardName = parsed.characterName || parsed.name || '酒馆导入角色';
+    card = store.saveCard({
+      id: store.ensureUniqueCardId(cardName),
+      name: cardName,
+      description: `由 SillyTavern 聊天记录自动创建的占位角色卡（共 ${parsed.turns.length} 楼）。你随时可以上传原 PNG 角色卡或在「设定」中补全人设。`,
+      personality: '',
+      scenario: '',
+      firstMessage: parsed.greeting || '',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: 'Imported from SillyTavern .jsonl chat',
+      tags: ['酒馆导入'],
+      importedAt: new Date().toISOString(),
+    });
+  }
+
+  const campName = (opts.campaignName || `${parsed.name}（酒馆导入）`).trim();
+  const campaign = store.createCampaign({
+    name: campName,
+    cardId: card.id,
+    userName: parsed.userName || 'User',
+  });
+  const branches = store.ensureBranches(campaign.id);
+  const rootBranchId = branches[0]?.id || 'main';
+
+  const savedTurns: StoryTurn[] = [];
+  for (const t of parsed.turns) {
+    const saved = store.appendTurn(
+      campaign.id,
+      {
+        mode: t.mode,
+        userMessage: t.userMessage,
+        game: t.game,
+        options: t.options || [],
+        comment: t.comment || '',
+        branchId: rootBranchId,
+      },
+      t.floor,
+      1,
+    );
+    savedTurns.push(saved);
+  }
+
+  const keepTail = Math.max(1, campaign.keepTailTurns || 15);
+  const tailTurns = savedTurns.slice(-keepTail).map((t) => ({
+    floor: t.floor,
+    arc: t.arc,
+    mode: t.mode,
+    userMessage: t.userMessage,
+    game: t.game,
+  }));
+  if (tailTurns.length > 0) {
+    store.saveHandoffTail(campaign.id, tailTurns, rootBranchId);
+  }
+
+  return {
+    campaign,
+    card,
+    turnCount: savedTurns.length,
+    tailCount: tailTurns.length,
+  };
+}
+
+// ---- Full Campaign Backup Bundle ----
+
+export interface AgyCampaignBundle {
+  format: 'agytavern_campaign_bundle_v1';
+  exportedAt: string;
+  campaign: CampaignMeta;
+  branches: CampaignBranch[];
+  turnsByArc: Record<string, StoryTurn[]>;
+  varsByBranch: Record<string, Record<string, unknown>>;
+  tasteAnchors?: string;
+  card?: CharacterCardData | null;
+  worldbooks?: WorldbookData[];
+  preset?: PresetProfile | null;
+}
+
+export function exportCampaignBundle(store: TavernStore, campaignId: string): AgyCampaignBundle {
+  const campaign = store.getCampaign(campaignId);
+  if (!campaign) throw new Error(`未找到剧目：${campaignId}`);
+  const branches = store.ensureBranches(campaign.id);
+  const turnsByArc: Record<string, StoryTurn[]> = {};
+  for (const arc of store.listArcNumbers(campaign.id)) {
+    turnsByArc[String(arc)] = store.readArcTurns(campaign.id, arc);
+  }
+  const varsByBranch: Record<string, Record<string, unknown>> = {};
+  for (const b of branches) {
+    const v = store.getCampaignVars(campaign.id, b.id);
+    if (Object.keys(v).length > 0) varsByBranch[b.id] = v;
+  }
+  const card = campaign.cardId ? store.getCard(campaign.cardId) : null;
+  const cleanCard = card ? (({ sourcePath: _s, ...rest }) => rest)(card) : null;
+  const worldbooks = campaign.activeWorldbookIds
+    .map((id) => store.getWorldbook(id))
+    .filter((w): w is WorldbookData => Boolean(w))
+    .map(({ sourcePath: _s, ...rest }) => rest);
+  const preset = campaign.presetId ? store.getPreset(campaign.presetId) : null;
+  const cleanPreset = preset ? (({ sourcePath: _s, ...rest }) => rest)(preset) : null;
+
+  return {
+    format: 'agytavern_campaign_bundle_v1',
+    exportedAt: new Date().toISOString(),
+    campaign,
+    branches,
+    turnsByArc,
+    varsByBranch,
+    tasteAnchors: store.getCampaignTasteAnchors(campaign.id) || undefined,
+    card: cleanCard,
+    worldbooks,
+    preset: cleanPreset,
+  };
+}
+
+export function importCampaignBundle(
+  store: TavernStore,
+  bundle: AgyCampaignBundle,
+): { campaign: CampaignMeta; turnCount: number } {
+  if (bundle.card && bundle.card.name) {
+    if (!store.getCard(bundle.card.id)) {
+      store.saveCard(bundle.card);
+    }
+  }
+  for (const wb of bundle.worldbooks || []) {
+    if (wb?.name && !store.getWorldbook(wb.id)) {
+      store.saveWorldbook(wb);
+    }
+  }
+  if (bundle.preset && bundle.preset.name && !store.getPreset(bundle.preset.id)) {
+    store.savePreset(bundle.preset);
+  }
+
+  const baseId = sanitizeId(bundle.campaign.id || bundle.campaign.name, 'camp');
+  const campId = store.getCampaign(baseId)
+    ? `${baseId}_${crypto.randomBytes(2).toString('hex')}`
+    : baseId;
+  const now = new Date().toISOString();
+  const savedCamp = store.saveCampaign({
+    ...bundle.campaign,
+    id: campId,
+    name: store.getCampaign(baseId) ? `${bundle.campaign.name}（导入）` : bundle.campaign.name,
+    updatedAt: now,
+  });
+
+  // Reset conversationId bindings on imported branches so they don't collide with local host brain IDs
+  const cleanBranches = (bundle.branches || []).map((b) => {
+    const copy = { ...b };
+    delete copy.conversationId;
+    delete copy.transcriptPath;
+    return copy;
+  });
+  for (const b of cleanBranches) {
+    store.saveBranch(campId, b);
+  }
+  store.ensureBranches(campId);
+
+  let turnCount = 0;
+  for (const [arcStr, turns] of Object.entries(bundle.turnsByArc || {})) {
+    const arcNum = Number(arcStr) || 1;
+    if (!Array.isArray(turns)) continue;
+    for (const t of turns) {
+      store.appendTurn(
+        campId,
+        {
+          mode: t.mode === 'chat' ? 'chat' : 'theater',
+          userMessage: t.userMessage || '',
+          game: t.game || '',
+          options: Array.isArray(t.options) ? t.options : [],
+          comment: t.comment || '',
+          ...(t.commentLabel ? { commentLabel: t.commentLabel } : {}),
+          ...(t.status ? { status: t.status } : {}),
+          ...(t.tags ? { tags: t.tags } : {}),
+          ...(t.panels ? { panels: t.panels } : {}),
+          ...(t.branchId ? { branchId: t.branchId } : {}),
+          ...(t.starred ? { starred: true } : {}),
+          ...(t.starNote ? { starNote: t.starNote } : {}),
+          ...(t.varsSnapshot ? { varsSnapshot: t.varsSnapshot } : {}),
+        },
+        t.floor,
+        arcNum,
+      );
+      turnCount += 1;
+    }
+  }
+
+  for (const [brId, vars] of Object.entries(bundle.varsByBranch || {})) {
+    if (vars && typeof vars === 'object') {
+      store.saveCampaignVars(campId, vars, brId);
+    }
+  }
+  if (bundle.tasteAnchors?.trim()) {
+    store.saveCampaignTasteAnchors(campId, bundle.tasteAnchors);
+  }
+  store.saveConfig({ activeCampaignId: campId });
+  return { campaign: savedCamp, turnCount };
+}
+
+// ---- Unified Browser Upload Asset Parser ----
+
+export type UploadedAssetHintKind = 'auto' | 'card' | 'worldbook' | 'preset' | 'chat' | 'bundle';
 
 export type ParsedUploadedAsset =
   | { kind: 'card'; card: CharacterCardData; pngBuffer?: Buffer }
   | { kind: 'worldbook'; worldbook: WorldbookData }
-  | { kind: 'preset'; preset: PresetProfile };
-
-function parseLoreEntriesFromRaw(rawEntries: unknown): LorebookEntry[] {
-  const list: Record<string, unknown>[] = Array.isArray(rawEntries)
-    ? (rawEntries as Record<string, unknown>[])
-    : rawEntries && typeof rawEntries === 'object'
-      ? Object.values(rawEntries as Record<string, Record<string, unknown>>)
-      : [];
-
-  return list
-    .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
-    .map((e, idx): LorebookEntry => {
-      const keys = Array.isArray(e.keys)
-        ? e.keys.map(String)
-        : Array.isArray(e.key)
-          ? e.key.map(String)
-          : [];
-      const secondaryKeys = Array.isArray(e.secondary_keys)
-        ? e.secondary_keys.map(String)
-        : Array.isArray(e.secondaryKeys)
-          ? e.secondaryKeys.map(String)
-          : Array.isArray(e.keysecondary)
-            ? e.keysecondary.map(String)
-            : [];
-      const ext = (e.extensions && typeof e.extensions === 'object' ? e.extensions : {}) as Record<
-        string,
-        unknown
-      >;
-      const enabled =
-        e.disable !== undefined
-          ? !Boolean(e.disable)
-          : e.enabled !== undefined
-            ? Boolean(e.enabled)
-            : true;
-
-      const selectiveLogic = parseSelectiveLogic(
-        ext.selectiveLogic ?? e.selectiveLogic ?? e.selective_logic,
-      );
-      const rawCaseSensitive = ext.case_sensitive ?? e.case_sensitive ?? e.caseSensitive;
-      const rawMatchWhole = ext.match_whole_words ?? e.match_whole_words ?? e.matchWholeWords;
-      const rawScanDepth = ext.scan_depth ?? e.scan_depth ?? e.scanDepth;
-      const rawPreventRec = ext.prevent_recursion ?? e.prevent_recursion ?? e.preventRecursion;
-      const rawExcludeRec = ext.exclude_recursion ?? e.exclude_recursion ?? e.excludeRecursion;
-
-      const entry: LorebookEntry = {
-        uid: String(e.uid ?? e.id ?? idx),
-        comment: String(e.comment ?? e.name ?? `Entry ${idx + 1}`).trim(),
-        content: String(e.content ?? '').trim(),
-        keys: keys.map((k) => k.trim()).filter(Boolean),
-        secondaryKeys: secondaryKeys.map((k) => k.trim()).filter(Boolean),
-        constant: Boolean(e.constant),
-        enabled,
-        selective: Boolean(e.selective),
-        order: Number(e.insertion_order ?? e.order ?? 100),
-        position: normalizePosition(ext.position ?? e.position),
-        depth: Number(ext.depth ?? e.depth ?? 4),
-        useRegex: Boolean(e.use_regex ?? ext.use_regex ?? e.useRegex ?? false),
-      };
-
-      if (selectiveLogic) entry.selectiveLogic = selectiveLogic;
-      if (typeof rawCaseSensitive === 'boolean') entry.caseSensitive = rawCaseSensitive;
-      if (typeof rawMatchWhole === 'boolean') entry.matchWholeWords = rawMatchWhole;
-      if (typeof rawScanDepth === 'number' && Number.isFinite(rawScanDepth)) {
-        entry.scanDepth = rawScanDepth;
-      }
-      if (typeof rawPreventRec === 'boolean') entry.preventRecursion = rawPreventRec;
-      if (typeof rawExcludeRec === 'boolean') entry.excludeRecursion = rawExcludeRec;
-
-      return entry;
-    })
-    .filter((e) => e.content.length > 0);
-}
-
-function buildCharacterCardFromRaw(
-  raw: Record<string, unknown>,
-  fallbackName: string,
-): CharacterCardData {
-  const data = (
-    raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw
-  ) as Record<string, unknown>;
-  const name = String(data.name ?? raw.name ?? fallbackName).trim() || fallbackName;
-
-  const charBook = data.character_book as Record<string, unknown> | undefined;
-  const embeddedLorebook = charBook?.entries
-    ? parseLoreEntriesFromRaw(charBook.entries)
-    : Array.isArray(data.embeddedLorebook)
-      ? parseLoreEntriesFromRaw(data.embeddedLorebook)
-      : undefined;
-
-  const rawAltGreetings = data.alternate_greetings ?? data.alternateGreetings;
-  const alternateGreetings = Array.isArray(rawAltGreetings)
-    ? rawAltGreetings.map(String).filter((s) => s.trim().length > 0)
-    : [];
-
-  return {
-    id: sanitizeId(String(data.id ?? name), 'card'),
-    name,
-    description: String(data.description ?? '').trim(),
-    personality: String(data.personality ?? '').trim(),
-    scenario: String(data.scenario ?? '').trim(),
-    firstMessage: String(data.first_mes ?? data.firstMessage ?? '').trim(),
-    alternateGreetings,
-    messageExample: String(data.mes_example ?? data.messageExample ?? '').trim(),
-    systemPrompt: String(data.system_prompt ?? data.systemPrompt ?? '').trim(),
-    postHistoryInstructions: String(
-      data.post_history_instructions ?? data.postHistoryInstructions ?? '',
-    ).trim(),
-    creatorNotes: String(data.creator_notes ?? data.creatorNotes ?? '').trim(),
-    tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
-    ...(embeddedLorebook && embeddedLorebook.length > 0 ? { embeddedLorebook } : {}),
-    importedAt: new Date().toISOString(),
-  };
-}
-
-const SKIP_PRESET_ENTRY_RE =
-  /SPreset配置|免责声明|自定义宏教程|token重定义|上下文构造|^别关$|^【别关】$|^char$|^\/char$|继续游戏|^----.*----$|其它格式|用户角色|^<\/?(?:user|char|character|info|order|scenario|persona|world|history)>$/i;
-
-function extractMacroCategory(rawContent: string): string | null {
-  const m = String(rawContent || '').match(/<<<\|catgodml\|(?:menu|radio):([^:>]+):/i);
-  return m ? m[1].trim() : null;
-}
-
-function extractRadioGroup(rawContent: string): string | undefined {
-  const m = String(rawContent || '').match(/<<<\|catgodml\|radio:([^:>]+):/i);
-  return m ? m[1].trim() : undefined;
-}
-
-function classifyPresetModuleCategory(name: string, rawContent: string): string {
-  const macroCat = extractMacroCategory(rawContent);
-  if (macroCat) return macroCat;
-  if (/思考步骤|思维链/.test(name)) return '深度思考';
-  if (/情绪|活人感|防媚|防全知|人设/.test(name)) return '角色与人设';
-  if (/文风|字数|写作|人称/.test(name)) return '文风与篇幅';
-  if (/历史|回顾|记忆/.test(name)) return '连贯与记忆';
-  if (/game|选项|留言|格式|总结/.test(name)) return '输出格式';
-  return '其他规则';
-}
+  | { kind: 'preset'; preset: PresetProfile }
+  | { kind: 'chat'; chat: ParsedStChat }
+  | { kind: 'bundle'; bundle: AgyCampaignBundle };
 
 const DEFAULT_THEATER_CONTRACT = [
   '【正文模式输出契约】',
-  '- 将完整主剧情正文写入 `rp_commit_turn` 的 `game` 字段（必填）。',
-  '- 可按当前预设与角色卡需求填写可选的 `tags`（顶部状态键值对）或 `panels`（结构化/折叠板块）。',
-  '- 如需提供快捷行动选项，可写入 `options` 数组；不需要则留空。',
-  '- 如需附带简短场外备注/留言，可写入 `comment` 字段；不需要则留空。',
+  '- 直接在主对话框逐字流式输出纯净自然排版的主剧情正文，严禁输出 `<game>` / `<options>` / `<comment>` 等旧 XML 外壳标签。',
+  '- 正文写完后调用 `rp_commit_turn` 提交元数据（无需重复传入 `game`），按需填写 `options` / `comment` / `tags` / `panels` / `status`。',
   '- 请把构思与推演留在原生内部思考块内，不要在正文中输出显式思考标签。',
 ].join('\n');
 
 const DEFAULT_CHAT_CONTRACT = [
   '【聊天 / OOC 模式输出契约】',
-  '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。',
-  '- 可以直接自然对话交流，或按需将重要共识通过 `rp_commit_turn`（`mode: "chat"`）留档。',
+  '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。请直接自然对话交流，不要推进剧情或调用 `rp_commit_turn`。',
 ].join('\n');
-
-function parseStPresetObject(raw: Record<string, unknown>, fallbackName: string): PresetProfile {
-  const name = String(raw.name ?? fallbackName).trim() || fallbackName;
-  const prompts = Array.isArray(raw.prompts)
-    ? (raw.prompts as Array<Record<string, unknown>>)
-    : [];
-  const promptMap = new Map<string, Record<string, unknown>>();
-  for (const p of prompts) {
-    if (typeof p.identifier === 'string') {
-      promptMap.set(p.identifier, p);
-    }
-  }
-
-  const promptOrders = Array.isArray(raw.prompt_order)
-    ? (raw.prompt_order as Array<{
-        character_id?: number;
-        order?: Array<{ identifier: string; enabled?: boolean }>;
-      }>)
-    : [];
-  const activeOrder =
-    promptOrders.find((o) => o.character_id === 100001)?.order ??
-    promptOrders[promptOrders.length - 1]?.order ??
-    [];
-
-  const modules: PresetModule[] = [];
-  const usedIds = new Set<string>();
-
-  for (const item of activeOrder) {
-    if (item.identifier === 'chatHistory') continue;
-    const p = promptMap.get(item.identifier);
-    if (!p || p.marker === true) continue;
-    const pName = String(p.name ?? item.identifier).trim();
-    if (SKIP_PRESET_ENTRY_RE.test(pName)) continue;
-
-    const rawContent = String(p.content ?? '');
-    const cleaned = cleanStPresetText(rawContent);
-    if (!cleaned || cleaned.length < 4) continue;
-    if (/^(?:<\/?[a-zA-Z0-9_-]+>\s*)+$/.test(cleaned)) continue;
-    if (/^\|[^|]+\|/.test(cleaned) && cleaned.length < 80) continue;
-
-    let modId = sanitizeId(pName, 'mod');
-    let suffix = 2;
-    while (usedIds.has(modId)) {
-      modId = `${sanitizeId(pName, 'mod')}_${suffix++}`;
-    }
-    usedIds.add(modId);
-
-    const radioGroup = extractRadioGroup(rawContent);
-    modules.push({
-      id: modId,
-      name: pName,
-      category: classifyPresetModuleCategory(pName, rawContent),
-      content: cleaned,
-      enabled: Boolean(item.enabled),
-      placement: 'system',
-      ...(radioGroup ? { radioGroup } : {}),
-    });
-  }
-
-  const allText = modules.map((m) => `${m.name}\n${m.content}`).join('\n');
-  const postExtractTags: PostExtractTagRule[] = [];
-  if (/<details\b/i.test(allText)) {
-    postExtractTags.push({
-      tag: 'details',
-      title: '折叠详情',
-      collapsible: true,
-      defaultCollapsed: true,
-      stripFromGame: true,
-    });
-  }
-  if (/<summary\b/i.test(allText) && !/<details\b[\s\S]*?<summary\b/i.test(allText)) {
-    postExtractTags.push({
-      tag: 'summary',
-      title: '场记小总结',
-      collapsible: true,
-      defaultCollapsed: true,
-      stripFromGame: true,
-    });
-  }
-  if (/<background\b/i.test(allText)) {
-    postExtractTags.push({
-      tag: 'background',
-      title: '背景动态',
-      collapsible: true,
-      defaultCollapsed: true,
-      stripFromGame: true,
-    });
-  }
-
-  return {
-    id: sanitizeId(name, 'preset'),
-    name,
-    importedAt: new Date().toISOString(),
-    personaRolePrompt: [
-      '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
-      '请严格以本会话提供的角色设定、世界观资料、压缩档案、近期剧情和下方激活的写作规则为准进行创作。',
-      '严禁代入编程助手身份，严禁在故事正文中提及代码、工具名称、系统规则或打破第四面墙（除非处于聊天/OOC模式）。',
-    ].join('\n'),
-    modules,
-    outputContractTheater: DEFAULT_THEATER_CONTRACT,
-    outputContractChat: DEFAULT_CHAT_CONTRACT,
-    ...(postExtractTags.length > 0 ? { postExtractTags } : {}),
-  };
-}
 
 function normalizeNativePreset(raw: Record<string, unknown>, fallbackName: string): PresetProfile {
   const name = String(raw.name ?? fallbackName).trim() || fallbackName;
@@ -630,9 +924,6 @@ function normalizeNativePreset(raw: Record<string, unknown>, fallbackName: strin
         : DEFAULT_CHAT_CONTRACT,
   };
 
-  if (typeof raw.sourcePath === 'string' && raw.sourcePath.trim()) {
-    normalized.sourcePath = raw.sourcePath;
-  }
   if (typeof raw.commentLabel === 'string' && raw.commentLabel.trim()) {
     normalized.commentLabel = raw.commentLabel;
   }
@@ -654,8 +945,14 @@ function normalizeNativePreset(raw: Record<string, unknown>, fallbackName: strin
   if (typeof raw.processorFile === 'string' && raw.processorFile.trim()) {
     normalized.processorFile = path.basename(raw.processorFile.trim());
   }
-
+  if (raw.customCss && typeof raw.customCss === 'object' && !Array.isArray(raw.customCss)) {
+    normalized.customCss = raw.customCss as CustomCssBundle;
+  }
   return normalized;
+}
+
+function isCampaignBundleJson(obj: Record<string, unknown>): boolean {
+  return obj.format === 'agytavern_campaign_bundle_v1' && Boolean(obj.campaign && typeof obj.campaign === 'object');
 }
 
 function isNativePresetJson(obj: Record<string, unknown>): boolean {
@@ -682,7 +979,13 @@ function isWorldbookJson(obj: Record<string, unknown>): boolean {
   if (!('entries' in obj) || obj.entries === null || typeof obj.entries !== 'object') {
     return false;
   }
-  if ('first_mes' in obj || 'firstMessage' in obj || 'description' in obj) {
+  // Never reject standard ST character_book / worldbook exports just because they carry a `description`!
+  if (
+    obj.spec === 'chara_card_v2' ||
+    obj.spec === 'chara_card_v3' ||
+    'first_mes' in obj ||
+    'firstMessage' in obj
+  ) {
     return false;
   }
   return true;
@@ -713,24 +1016,27 @@ function isRawEntryMapWorldbook(obj: Record<string, unknown>): boolean {
   });
 }
 
-function buildWorldbookFromRaw(raw: unknown, fallbackName: string): WorldbookData {
-  const obj =
-    raw && typeof raw === 'object' && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>)
-      : null;
-  const name = String(obj?.name ?? fallbackName).trim() || fallbackName;
-  const rawEntries = obj && 'entries' in obj ? obj.entries : raw;
-  return {
-    id: sanitizeId(String(obj?.id ?? name), 'wb'),
-    name,
-    importedAt: new Date().toISOString(),
-    entries: parseLoreEntriesFromRaw(rawEntries),
-  };
+function looksLikeStChatJsonl(text: string): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  try {
+    const first = JSON.parse(lines[0]) as Record<string, unknown>;
+    if (!first || typeof first !== 'object' || Array.isArray(first)) return false;
+    if ('chat_metadata' in first || ('user_name' in first && 'character_name' in first)) return true;
+    if ('mes' in first && ('is_user' in first || 'name' in first)) return true;
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 /**
  * Parse a browser-uploaded (drag-and-drop / FileReader) base64 asset into a typed
- * Character Card (PNG or JSON), Worldbook (JSON), or Preset (ST OpenAI or AgyTavern native JSON).
+ * Character Card (PNG or JSON), Worldbook (JSON), Preset (ST OpenAI or AgyTavern native JSON),
+ * SillyTavern `.jsonl` chat history, or AgyTavern Campaign Bundle.
  */
 export function parseUploadedBase64Asset(params: {
   filename: string;
@@ -739,6 +1045,7 @@ export function parseUploadedBase64Asset(params: {
 }): ParsedUploadedAsset {
   const hintKind: UploadedAssetHintKind = params.hintKind ?? 'auto';
   const safeFilename = path.basename(String(params.filename || 'upload').trim() || 'upload');
+  const ext = path.extname(safeFilename).toLowerCase();
   const baseName = safeFilename.replace(/\.[^.]+$/, '') || 'upload';
 
   const cleanB64 = String(params.base64Content || '')
@@ -747,23 +1054,23 @@ export function parseUploadedBase64Asset(params: {
     .replace(/\s+/g, '');
 
   if (!cleanB64) {
-    throw new Error('Uploaded file content is empty');
+    throw new Error('上传的文件内容为空');
   }
 
   const estimatedBytes = Math.floor((cleanB64.length * 3) / 4);
   if (estimatedBytes > MAX_UPLOAD_BYTES + 16) {
-    throw new Error('Uploaded asset exceeds 12MB size limit');
+    throw new Error('文件超过 16MB 大小上限，请精简后再试');
   }
 
   const buf = Buffer.from(cleanB64, 'base64');
   if (buf.length === 0) {
-    throw new Error('Uploaded base64 payload decoded to 0 bytes');
+    throw new Error('文件解码后为空');
   }
   if (buf.length > MAX_UPLOAD_BYTES) {
-    throw new Error('Uploaded asset exceeds 12MB size limit');
+    throw new Error('文件超过 16MB 大小上限');
   }
 
-  // PNG binary check (`89 50 4E 47`)
+  // 1. PNG binary check (`89 50 4E 47`)
   const isPngHeader =
     buf.length >= 4 &&
     buf[0] === 0x89 &&
@@ -773,86 +1080,106 @@ export function parseUploadedBase64Asset(params: {
 
   if (isPngHeader) {
     if (hintKind !== 'auto' && hintKind !== 'card') {
-      throw new Error(`PNG files can only be imported as character cards (got hintKind="${hintKind}")`);
+      throw new Error(`PNG 图片只能作为「角色卡」导入（当前选择了类型 "${hintKind}"）`);
     }
     const rawCard = extractCardJsonFromPng(buf);
     const card = buildCharacterCardFromRaw(rawCard, baseName);
     return { kind: 'card', card, pngBuffer: buf };
   }
 
-  // JSON branch
   const utf8Text = buf.toString('utf8').replace(/^\uFEFF/, '').trim();
+
+  // 2. SillyTavern `.jsonl` chat detection (supports .jsonl, .txt, or multi-line JSONL even with .json suffix)
+  if (hintKind === 'chat' || ext === '.jsonl' || (hintKind === 'auto' && looksLikeStChatJsonl(utf8Text))) {
+    return { kind: 'chat', chat: parseStChatJsonl(utf8Text, baseName) };
+  }
+
+  // 3. Single-document JSON branch
   let parsed: unknown;
   try {
     parsed = JSON.parse(utf8Text);
   } catch {
-    throw new Error(`Unsupported file format for "${safeFilename}": expected PNG card or valid JSON`);
+    throw new Error(
+      `无法识别文件「${safeFilename}」：请上传 PNG 角色卡原图、有效 JSON（卡/世界书/预设/备份包）或 SillyTavern .jsonl 聊天记录。`,
+    );
   }
 
   if (Array.isArray(parsed)) {
     if (hintKind === 'worldbook' || hintKind === 'auto') {
-      const worldbook = buildWorldbookFromRaw(parsed, baseName);
+      const worldbook = parseWorldbookJson(parsed, baseName);
       if (worldbook.entries.length > 0 || hintKind === 'worldbook') {
         return { kind: 'worldbook', worldbook };
       }
     }
-    throw new Error(`Unrecognized JSON array asset in "${safeFilename}"`);
+    throw new Error(`未能识别数组格式的 JSON 文件「${safeFilename}」`);
   }
 
   if (!parsed || typeof parsed !== 'object') {
-    throw new Error(`Expected a JSON object in "${safeFilename}"`);
+    throw new Error(`文件「${safeFilename}」的顶层内容不是有效的 JSON 对象`);
   }
 
   const obj = parsed as Record<string, unknown>;
+
+  if (hintKind === 'bundle') {
+    if (isCampaignBundleJson(obj)) {
+      return { kind: 'bundle', bundle: obj as unknown as AgyCampaignBundle };
+    }
+    throw new Error(`「${safeFilename}」不是有效的 AgyTavern 剧目备份包`);
+  }
 
   if (hintKind === 'preset') {
     if (isNativePresetJson(obj)) {
       return { kind: 'preset', preset: normalizeNativePreset(obj, baseName) };
     }
     if (isStPresetJson(obj)) {
-      return { kind: 'preset', preset: parseStPresetObject(obj, baseName) };
+      return { kind: 'preset', preset: parseStPresetJson(obj, baseName) };
     }
-    throw new Error(`"${safeFilename}" is not a recognized SillyTavern or AgyTavern preset JSON`);
+    throw new Error(`「${safeFilename}」不是有效的 SillyTavern 或 AgyTavern 预设 JSON`);
   }
 
   if (hintKind === 'worldbook') {
     if (isWorldbookJson(obj) || isRawEntryMapWorldbook(obj)) {
-      return { kind: 'worldbook', worldbook: buildWorldbookFromRaw(obj, baseName) };
+      return { kind: 'worldbook', worldbook: parseWorldbookJson(obj, baseName) };
     }
-    throw new Error(`"${safeFilename}" is not a recognized worldbook JSON`);
+    throw new Error(`「${safeFilename}」不是有效的世界书 JSON`);
   }
 
   if (hintKind === 'card') {
     if (isExplicitCardJson(obj) || isLooseCardJson(obj)) {
       return { kind: 'card', card: buildCharacterCardFromRaw(obj, baseName) };
     }
-    throw new Error(`"${safeFilename}" is not a recognized character card JSON`);
+    throw new Error(`「${safeFilename}」不是有效的角色卡 JSON`);
   }
 
   // Auto-detection order
+  if (isCampaignBundleJson(obj)) {
+    return { kind: 'bundle', bundle: obj as unknown as AgyCampaignBundle };
+  }
   if (isNativePresetJson(obj)) {
     return { kind: 'preset', preset: normalizeNativePreset(obj, baseName) };
   }
   if (isStPresetJson(obj)) {
-    return { kind: 'preset', preset: parseStPresetObject(obj, baseName) };
+    return { kind: 'preset', preset: parseStPresetJson(obj, baseName) };
   }
   if (isExplicitCardJson(obj)) {
     return { kind: 'card', card: buildCharacterCardFromRaw(obj, baseName) };
   }
   if (isWorldbookJson(obj)) {
-    return { kind: 'worldbook', worldbook: buildWorldbookFromRaw(obj, baseName) };
+    return { kind: 'worldbook', worldbook: parseWorldbookJson(obj, baseName) };
   }
   if (isLooseCardJson(obj)) {
     return { kind: 'card', card: buildCharacterCardFromRaw(obj, baseName) };
   }
   if (isRawEntryMapWorldbook(obj)) {
-    return { kind: 'worldbook', worldbook: buildWorldbookFromRaw(obj, baseName) };
+    return { kind: 'worldbook', worldbook: parseWorldbookJson(obj, baseName) };
   }
 
-  throw new Error(`Unable to auto-detect asset type for "${safeFilename}"`);
+  throw new Error(
+    `无法自动识别「${safeFilename}」的资产类型，请在上方手动选择具体类型（角色卡 / 世界书 / 预设 / 聊天记录）后重试。`,
+  );
 }
 
-// ---- Markdown Story Exporter ----
+// ---- Markdown & Clean Novel Story Exporters ----
 
 function replaceBasicMacros(text: string, vars: { user: string; char: string }): string {
   return String(text || '')
@@ -871,11 +1198,23 @@ function formatBlockquote(text: string, prefixLabel?: string): string {
   return lines.map((l) => (l ? `> ${l}` : '>')).join('\n');
 }
 
-function escapeHtmlSummary(title: string): string {
-  return String(title || '详情')
+function escapeHtml(text: string): string {
+  return String(text || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function escapeHtmlSummary(title: string): string {
+  return escapeHtml(title || '详情');
+}
+
+function stripGreetingLegacyOptions(raw: string): string {
+  return String(raw || '')
+    .replace(/<options\b[^>]*>[\s\S]*?<\/options>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function resolveOpeningGreeting(card: CharacterCardData | null, greetingIndex: number): string {
@@ -887,9 +1226,189 @@ function resolveOpeningGreeting(card: CharacterCardData | null, greetingIndex: n
   return (card.firstMessage || '').trim();
 }
 
+/** Clean RP/meta/CoT artifacts out of prose for crisp novel reading */
+export function cleanProseForNovel(raw: string): string {
+  return String(raw || '')
+    .replace(/<(?:think|think_nya|thinking|UpdateVariable|options|status|details|background|summary)\b[^>]*>[\s\S]*?<\/(?:think|think_nya|thinking|UpdateVariable|options|status|details|background|summary)>/gi, '')
+    .replace(/<\/?(?:game|content|prose)\b[^>]*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<div\b[^>]*class=["'][^"']*(?:status|hud|bar|panel)[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function exportCampaignToNovel(params: {
+  campaign: CampaignMeta;
+  card: CharacterCardData | null;
+  turns: StoryTurn[];
+  format: 'txt' | 'md' | 'html';
+  includeUserActions?: boolean;
+  includeGreeting?: boolean;
+  chapterSize?: number;
+}): { filename: string; mimeType: string; content: string } {
+  const {
+    campaign,
+    card,
+    turns,
+    format,
+    includeUserActions = false,
+    includeGreeting = true,
+  } = params;
+  const chapterSize = Math.max(1, Math.min(50, Math.floor(params.chapterSize ?? 8)));
+  const userName = campaign.userName || 'User';
+  const charName = card?.name || campaign.name || 'Character';
+  const title = campaign.name || charName;
+  const safeBase = sanitizeId(title, 'novel');
+
+  const theaterTurns = [...turns]
+    .filter((t) => t.mode !== 'chat')
+    .sort((a, b) => a.arc - b.arc || a.floor - b.floor || a.timestamp.localeCompare(b.timestamp));
+
+  interface NovelChapter {
+    index: number;
+    title: string;
+    paragraphs: string[];
+  }
+
+  const chapters: NovelChapter[] = [];
+  const greeting = includeGreeting
+    ? cleanProseForNovel(
+        stripGreetingLegacyOptions(
+          replaceBasicMacros(resolveOpeningGreeting(card, campaign.greetingIndex), {
+            user: userName,
+            char: charName,
+          }),
+        ),
+      )
+    : '';
+  if (greeting) {
+    chapters.push({ index: 0, title: '序幕', paragraphs: greeting.split(/\n{2,}/).filter(Boolean) });
+  }
+
+  for (let i = 0; i < theaterTurns.length; i += chapterSize) {
+    const slice = theaterTurns.slice(i, i + chapterSize);
+    const chIdx = Math.floor(i / chapterSize) + 1;
+    const hint = slice.find((t) => t.status?.location || t.status?.summary);
+    const chSub = hint?.status?.location || hint?.status?.summary || '';
+    const chTitle = chSub ? `第 ${chIdx} 章　${chSub.slice(0, 24)}` : `第 ${chIdx} 章`;
+    const paragraphs: string[] = [];
+
+    for (const t of slice) {
+      if (includeUserActions && t.userMessage?.trim()) {
+        paragraphs.push(`【${userName}】${t.userMessage.trim()}`);
+      }
+      const clean = cleanProseForNovel(t.game || '');
+      if (clean) {
+        paragraphs.push(...clean.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean));
+      }
+    }
+    if (paragraphs.length > 0) {
+      chapters.push({ index: chIdx, title: chTitle, paragraphs });
+    }
+  }
+
+  if (format === 'txt') {
+    const out: string[] = [title, `角色：${charName} · 玩家：${userName}`, '========================================', ''];
+    for (const ch of chapters) {
+      out.push(ch.title, '', ...ch.paragraphs.map((p) => `　　${p}`), '', '');
+    }
+    return {
+      filename: `${safeBase}_novel.txt`,
+      mimeType: 'text/plain;charset=utf-8',
+      content: out.join('\n').trim() + '\n',
+    };
+  }
+
+  if (format === 'md') {
+    const out: string[] = [`# ${title}`, '', `> 角色：${charName} · 玩家：${userName} · 共 ${chapters.length} 节`, ''];
+    if (chapters.length > 1) {
+      out.push('## 目录', '');
+      for (const ch of chapters) {
+        out.push(`- ${ch.title}`);
+      }
+      out.push('', '---', '');
+    }
+    for (const ch of chapters) {
+      out.push(`## ${ch.title}`, '');
+      for (const p of ch.paragraphs) {
+        out.push(p, '');
+      }
+      out.push('---', '');
+    }
+    return {
+      filename: `${safeBase}_novel.md`,
+      mimeType: 'text/markdown;charset=utf-8',
+      content: out.join('\n').trim() + '\n',
+    };
+  }
+
+  // Standalone single-file HTML e-book with built-in TOC & Warm-Paper / Ink-Dark reader toggle
+  const tocHtml = chapters
+    .map((ch, i) => `<a href="#ch-${i}">${escapeHtml(ch.title)}</a>`)
+    .join('\n');
+  const bodyHtml = chapters
+    .map(
+      (ch, i) =>
+        `<section id="ch-${i}" class="chapter"><h2>${escapeHtml(ch.title)}</h2>\n${ch.paragraphs
+          .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br/>')}</p>`)
+          .join('\n')}</section>`,
+    )
+    .join('\n');
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${escapeHtml(title)}</title>
+<style>
+  :root { --bg: #f6f1e7; --card: #fbf8f1; --fg: #2b241d; --muted: #746758; --accent: #9a6523; --border: #e4d9c8; }
+  [data-theme="dark"] { --bg: #171513; --card: #211e1b; --fg: #e7dfd4; --muted: #a3998c; --accent: #d9a86c; --border: rgba(217,168,108,0.22); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font-family: "Noto Serif SC", "Songti SC", Georgia, serif; line-height: 1.9; font-size: 17px; }
+  .bar { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--border); font-family: system-ui, sans-serif; font-size: 13px; }
+  .bar button { border: 1px solid var(--border); background: transparent; color: var(--fg); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  .wrap { max-width: 760px; margin: 28px auto 72px; padding: 0 22px; }
+  header h1 { margin: 0 0 6px; font-size: 28px; }
+  header .meta { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  nav.toc { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; margin-bottom: 32px; display: flex; flex-wrap: wrap; gap: 8px 16px; font-family: system-ui, sans-serif; font-size: 13px; }
+  nav.toc a { color: var(--accent); text-decoration: none; }
+  .chapter { margin-bottom: 44px; }
+  .chapter h2 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin: 0 0 16px; color: var(--accent); }
+  .chapter p { text-indent: 2em; margin: 0 0 14px; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <strong>${escapeHtml(title)}</strong>
+  <div>
+    <button onclick="document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'dark' ? 'paper' : 'dark'">昼/夜切换</button>
+    <button onclick="document.body.style.fontSize = Math.max(14, parseFloat(getComputedStyle(document.body).fontSize) - 1) + 'px'">A-</button>
+    <button onclick="document.body.style.fontSize = Math.min(24, parseFloat(getComputedStyle(document.body).fontSize) + 1) + 'px'">A+</button>
+  </div>
+</div>
+<main class="wrap">
+  <header>
+    <h1>${escapeHtml(title)}</h1>
+    <div class="meta">角色：${escapeHtml(charName)} · 玩家：${escapeHtml(userName)} · 共 ${chapters.length} 节</div>
+  </header>
+  ${chapters.length > 1 ? `<nav class="toc">${tocHtml}</nav>` : ''}
+  ${bodyHtml}
+</main>
+</body>
+</html>`;
+
+  return {
+    filename: `${safeBase}_novel.html`,
+    mimeType: 'text/html;charset=utf-8',
+    content: html,
+  };
+}
+
 /**
  * Export a campaign's story turns (and optional opening greeting, panels,
- * director comments, OOC chat turns, and 6-dim archive appendix) to Markdown.
+ * director comments, OOC chat turns, and archive appendix) to Markdown.
  */
 export function exportCampaignToMarkdown(params: {
   campaign: CampaignMeta;
@@ -899,156 +1418,126 @@ export function exportCampaignToMarkdown(params: {
   includeComments?: boolean;
   includeOoc?: boolean;
   includeArchive?: boolean;
+  branchLabel?: string;
 }): { filename: string; markdown: string } {
-  const { campaign, card } = params;
-  const includeComments = params.includeComments ?? true;
-  const includeOoc = params.includeOoc ?? false;
-  const includeArchive = params.includeArchive ?? Boolean(params.archive && params.archive.trim());
+  const {
+    campaign,
+    card,
+    turns,
+    archive = '',
+    includeComments = true,
+    includeOoc = false,
+    includeArchive = true,
+    branchLabel,
+  } = params;
 
-  const title = (campaign.name || card?.name || '未命名剧目').trim();
-  const charName = (card?.name || campaign.cardId || '角色').trim();
-  const userName = (campaign.userName || 'User').trim();
-  const filename = `${sanitizeId(title, 'story')}.md`;
+  const vars = {
+    user: campaign.userName || 'User',
+    char: card?.name || campaign.name || 'Character',
+  };
 
-  const filteredTurns = [...params.turns]
+  const filteredTurns = [...turns]
     .filter((t) => includeOoc || t.mode !== 'chat')
-    .sort((a, b) => (a.arc !== b.arc ? a.arc - b.arc : a.floor - b.floor));
+    .sort((a, b) => a.arc - b.arc || a.floor - b.floor || a.timestamp.localeCompare(b.timestamp));
 
   const lines: string[] = [];
-  lines.push(`# ${title}`);
+  lines.push(`# ${campaign.name}`);
   lines.push('');
+  lines.push(`- **角色**：${vars.char}`);
+  lines.push(`- **玩家**：${vars.user}`);
+  if (branchLabel) lines.push(`- **分支**：${branchLabel}`);
+  lines.push(`- **导出楼层数**：${filteredTurns.length}`);
+  lines.push(`- **导出时间**：${new Date().toISOString()}`);
 
-  // Metadata header
-  const metaLines: string[] = [
-    `- **角色卡**：${card ? card.name : campaign.cardId || '未绑定'}`,
-    `- **玩家视角**：${userName}`,
-    `- **当前段落**：第 ${campaign.arcNumber} 段`,
-    `- **收录楼层**：${filteredTurns.length} 层`,
-  ];
-  if (card?.tags && card.tags.length > 0) {
-    metaLines.push(`- **标签**：${card.tags.join(' / ')}`);
-  }
-  if (campaign.updatedAt) {
-    metaLines.push(`- **更新时间**：${campaign.updatedAt}`);
-  }
-  lines.push(...metaLines);
-  lines.push('');
-  lines.push('---');
-  lines.push('');
-
-  // Optional #0 Opening Greeting
-  const rawGreeting = resolveOpeningGreeting(card, campaign.greetingIndex || 0);
+  const rawGreeting = resolveOpeningGreeting(card, campaign.greetingIndex);
   if (rawGreeting) {
-    const resolvedGreeting = replaceBasicMacros(rawGreeting, {
-      user: userName,
-      char: charName,
-    });
-    lines.push('## #0 开场白');
-    lines.push('');
-    lines.push(resolvedGreeting);
     lines.push('');
     lines.push('---');
     lines.push('');
-  }
-
-  // Group turns by Arc ("第 N 段")
-  const arcGroups = new Map<number, StoryTurn[]>();
-  for (const turn of filteredTurns) {
-    const arcNum = Number.isFinite(turn.arc) ? turn.arc : 1;
-    const bucket = arcGroups.get(arcNum);
-    if (bucket) bucket.push(turn);
-    else arcGroups.set(arcNum, [turn]);
-  }
-
-  const sortedArcs = [...arcGroups.keys()].sort((a, b) => a - b);
-  for (const arcNum of sortedArcs) {
-    lines.push(`## 第 ${arcNum} 段`);
+    lines.push('## #0 开场白');
     lines.push('');
+    lines.push(stripGreetingLegacyOptions(replaceBasicMacros(rawGreeting, vars)));
+  }
 
-    const arcTurns = arcGroups.get(arcNum) || [];
-    for (const turn of arcTurns) {
-      const headingParts: string[] = [`### #${turn.floor}`];
-      if (turn.mode === 'chat') {
-        headingParts.push('[OOC]');
-      }
-      if (turn.starred) {
-        headingParts.push(turn.starNote ? `⭐（${turn.starNote}）` : '⭐');
-      }
-      lines.push(headingParts.join(' '));
+  let currentArc: number | null = null;
+  for (const turn of filteredTurns) {
+    if (turn.arc !== currentArc) {
+      currentArc = turn.arc;
       lines.push('');
+      lines.push('---');
+      lines.push('');
+      lines.push(`## 第 ${currentArc} 段`);
+    }
 
-      // Compact tag / status badges
-      const badges: string[] = [];
-      if (turn.tags && typeof turn.tags === 'object') {
-        for (const [k, v] of Object.entries(turn.tags)) {
-          if (v && String(v).trim()) {
-            badges.push(`\`${k}: ${String(v).trim()}\``);
-          }
+    lines.push('');
+    const oocBadge = turn.mode === 'chat' ? ' [OOC]' : '';
+    const starBadge = turn.starred
+      ? turn.starNote?.trim()
+        ? ` ⭐（${turn.starNote.trim()}）`
+        : ' ⭐'
+      : '';
+    lines.push(`### #${turn.floor}${oocBadge}${starBadge}`);
+
+    const metaBadges: string[] = [];
+    if (turn.status?.timeOfDay) metaBadges.push(`时间：${turn.status.timeOfDay}`);
+    if (turn.status?.location) metaBadges.push(`地点：${turn.status.location}`);
+    if (turn.status?.mood) metaBadges.push(`情绪：${turn.status.mood}`);
+    if (turn.status?.outfit) metaBadges.push(`衣着：${turn.status.outfit}`);
+    if (turn.tags && typeof turn.tags === 'object') {
+      for (const [k, v] of Object.entries(turn.tags)) {
+        if (v !== undefined && String(v).trim()) {
+          metaBadges.push(`${k}：${String(v).trim()}`);
         }
       }
-      if (badges.length === 0 && turn.status) {
-        if (turn.status.location) badges.push(`\`地点: ${turn.status.location}\``);
-        if (turn.status.timeOfDay) badges.push(`\`时间: ${turn.status.timeOfDay}\``);
-        if (turn.status.mood) badges.push(`\`氛围: ${turn.status.mood}\``);
-      }
-      if (badges.length > 0) {
-        lines.push(badges.join(' · '));
-        lines.push('');
-      }
+    }
+    if (metaBadges.length > 0) {
+      lines.push('');
+      lines.push(metaBadges.map((b) => `\`${b}\``).join(' · '));
+    }
 
-      // User quote
-      if (turn.userMessage && turn.userMessage.trim()) {
-        lines.push(formatBlockquote(turn.userMessage, userName));
-        lines.push('');
-      }
+    if (turn.userMessage?.trim()) {
+      lines.push('');
+      lines.push(formatBlockquote(turn.userMessage, vars.user));
+    }
 
-      // Narrative prose
-      if (turn.game && turn.game.trim()) {
-        lines.push(turn.game.trim());
-        lines.push('');
-      }
+    if (turn.game?.trim()) {
+      lines.push('');
+      lines.push(turn.game.trim());
+    }
 
-      // Collapsible or flat panels
-      if (turn.panels && turn.panels.length > 0) {
-        for (const panel of turn.panels) {
-          if (!panel.content || !panel.content.trim()) continue;
-          const isCollapsible = panel.collapsible !== false;
-          if (isCollapsible) {
-            lines.push('<details>');
-            lines.push(`<summary>${escapeHtmlSummary(panel.title)}</summary>`);
-            lines.push('');
-            lines.push(panel.content.trim());
-            lines.push('');
-            lines.push('</details>');
-            lines.push('');
-          } else {
-            lines.push(`#### ${panel.title}`);
-            lines.push('');
-            lines.push(panel.content.trim());
-            lines.push('');
-          }
-        }
-      }
-
-      // Optional director comment
-      if (includeComments && turn.comment && turn.comment.trim()) {
-        const label = (turn.commentLabel || '💬 导演备注').trim();
-        lines.push(formatBlockquote(turn.comment, label));
+    if (Array.isArray(turn.panels) && turn.panels.length > 0) {
+      for (const panel of turn.panels) {
+        if (!panel?.content?.trim()) continue;
         lines.push('');
+        lines.push('<details>');
+        lines.push(`<summary>${escapeHtmlSummary(panel.title)}</summary>`);
+        lines.push('');
+        lines.push(panel.content.trim());
+        lines.push('');
+        lines.push('</details>');
       }
+    }
+
+    if (includeComments && turn.comment?.trim()) {
+      lines.push('');
+      const label = (turn.commentLabel || '💬 导演备注').trim();
+      lines.push(formatBlockquote(turn.comment, label));
     }
   }
 
-  // Optional Appendix: 6-Dim Live Director Archive
-  if (includeArchive && params.archive && params.archive.trim()) {
+  if (includeArchive && archive.trim()) {
+    lines.push('');
     lines.push('---');
     lines.push('');
     lines.push('## 附录：活态导演档案');
     lines.push('');
-    lines.push(params.archive.trim());
-    lines.push('');
+    lines.push(archive.trim());
   }
 
-  const markdown = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
-  return { filename, markdown };
+  lines.push('');
+  const safeName = (campaign.name || 'campaign').replace(/[\\/:*?"<>|]/g, '_').trim() || 'campaign';
+  return {
+    filename: `${safeName}.md`,
+    markdown: lines.join('\n'),
+  };
 }

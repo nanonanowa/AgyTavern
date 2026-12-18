@@ -1,6 +1,19 @@
+export const AGY_TAVERN_VERSION = '0.2.0';
+
 export type RpMode = 'theater' | 'chat';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
+
+export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
+
+export interface CustomCssBundle {
+  /** Shared CSS variables or rules injected into BOTH sidebar reader and inline turn-bar */
+  shared?: string;
+  /** Sidebar webview (reader.html) specific CSS */
+  sidebar?: string;
+  /** Inline post-turn bar (turn-bar.html) specific CSS */
+  turnBar?: string;
+}
 
 export interface LorebookEntry {
   uid: string;
@@ -25,14 +38,19 @@ export interface LorebookEntry {
   position: 'before_char' | 'after_char' | 'in_chat';
   depth: number;
   useRegex: boolean;
+  /** Opaque SillyTavern fields preserved losslessly across import/export */
+  stExtra?: Record<string, unknown>;
 }
 
 export interface WorldbookData {
   id: string;
   name: string;
+  description?: string;
   sourcePath?: string;
   importedAt: string;
   entries: LorebookEntry[];
+  /** Book-level SillyTavern metadata preserved across export */
+  stMeta?: Record<string, unknown>;
 }
 
 export interface CharacterCardData {
@@ -49,6 +67,12 @@ export interface CharacterCardData {
   creatorNotes: string;
   tags: string[];
   embeddedLorebook?: LorebookEntry[];
+  /** Card-scoped display regex cleaners (imported from ST extensions.regex_scripts or authored) */
+  postRegex?: PostRegexRule[];
+  /** Optional card-scoped custom CSS bundle (exported in V2/V3 extensions.agytavern.customCss) */
+  customCss?: CustomCssBundle;
+  /** Opaque SillyTavern V2/V3 metadata (creator, character_version, extensions, assets, characterBookMeta) */
+  stMeta?: Record<string, unknown>;
   /** Relative filename of preserved PNG portrait inside data/cards/ (e.g. "<id>.png") */
   avatarFile?: string;
   sourcePath?: string;
@@ -166,6 +190,10 @@ export interface PresetProfile {
   postRegex?: PostRegexRule[];
   /** Optional companion JS processor file inside data/presets/ (e.g. "my-preset.processor.mjs") */
   processorFile?: string;
+  /** Optional preset-scoped custom CSS bundle */
+  customCss?: CustomCssBundle;
+  /** Opaque SillyTavern preset metadata preserved for inspection/export */
+  stMeta?: Record<string, unknown>;
 }
 
 export interface StoryPanel {
@@ -335,8 +363,20 @@ export interface GlobalConfig {
   branchSortOrder?: BranchSortOrder;
   /** Preferred ordering for character cards in UI (default: 'recent') */
   cardSortOrder?: CardSortOrder;
-  /** Opt-in toggle to show legacy manual `/rp-compact` hints, buttons, and archive editor (default: false) */
-  enableLegacyManualCompact?: boolean;
+  /** Built-in visual theme preset (default: 'auto') */
+  themePreset?: BuiltinThemeId;
+  /** Global user custom CSS applied to sidebar & turn-bar */
+  customCss?: CustomCssBundle;
+  /** Master toggle for custom CSS (Safe Mode disables all custom CSS layers immediately) */
+  customCssSafeMode?: boolean;
+  /** Allow preset-bundled CSS (default: true) */
+  allowPresetCss?: boolean;
+  /** Allow character-card-bundled CSS (default: true) */
+  allowCardCss?: boolean;
+  /** Additional user-configured external image/font CDN origins allowed in MCP App CSP */
+  allowedImageDomains?: string[];
+  /** Non-blocking startup update check against GitHub Releases (default: true) */
+  autoCheckUpdates?: boolean;
 }
 
 export interface HookRuntimeState {

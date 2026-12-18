@@ -28,5 +28,5 @@ services:
       - ${HOST_SSH_AUTHORIZED_KEYS:-~/.ssh/authorized_keys}:/etc/rp-ssh/authorized_keys:ro
       # AgyTavern project workspace (rw, UID 1000 matches host user)
       - ..:/workspace/AgyTavern
-      # SillyTavern user data mounted READ-ONLY for safe card/worldbook/preset importing
-      - ${ST_DATA_DIR:-../../SillyTavern/data/default-user}:/mnt/st-data:ro
+      # Optional: mount SillyTavern user data READ-ONLY via gitignored docker-compose.override.yml:
+      # - /path/to/SillyTavern/data/default-user:/mnt/st-data:ro

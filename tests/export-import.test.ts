@@ -1,13 +1,28 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   createPlaceholderPngBuffer,
   embedCardJsonIntoPng,
+  exportCampaignBundle,
   exportCampaignToMarkdown,
+  exportCampaignToNovel,
+  exportCampaignToStChatJsonl,
+  exportPresetToNativeJson,
+  exportPresetToStJson,
+  exportWorldbookToStJson,
+  importCampaignBundle,
+  importParsedStChatIntoStore,
+  parseStChatJsonl,
   parseUploadedBase64Asset,
   toStV2CardPayload,
 } from '../src/shared/export-import.js';
-import { extractCardJsonFromPng } from '../src/shared/st-importer.js';
+import { extractCardJsonFromPng, stripPngMetadataChunks } from '../src/shared/st-importer.js';
+import { runPostCommitProcessor } from '../src/shared/processor.js';
+import { TavernStore } from '../src/shared/storage.js';
 import type {
   CampaignMeta,
   CharacterCardData,
@@ -401,14 +416,14 @@ describe('AgyTavern Export & Import', () => {
     }
   });
 
-  it('rejects oversized uploads above 12MB cleanly', () => {
-    const fakeHugeB64 = 'A'.repeat(17 * 1024 * 1024);
+  it('rejects oversized uploads above 16MB cleanly', () => {
+    const fakeHugeB64 = 'A'.repeat(23 * 1024 * 1024);
     expect(() =>
       parseUploadedBase64Asset({
         filename: 'too-big.json',
         base64Content: fakeHugeB64,
       }),
-    ).toThrow(/12MB/i);
+    ).toThrow(/16MB/i);
   });
 
   it('exports campaign story to Markdown respecting includeOoc, includeComments, and includeArchive flags', () => {
@@ -515,5 +530,254 @@ describe('AgyTavern Export & Import', () => {
     expect(emptyExport.filename).toBe('空剧目.md');
     expect(emptyExport.markdown).toContain('# 空剧目');
     expect(emptyExport.markdown).not.toContain('## #0 开场白');
+  });
+
+  it('decodes zTXt and iTXt PNG character cards and strips metadata chunks cleanly for avatars', () => {
+    const basePng = createPlaceholderPngBuffer();
+    const baseChunks = readPngChunks(basePng);
+    const makeRawChunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, 'latin1');
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(computeCrc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+
+    const cardPayload = toStV2CardPayload(makeSyntheticCard({ name: '星象观测员' }));
+    const b64 = Buffer.from(JSON.stringify(cardPayload), 'utf8').toString('base64');
+
+    // zTXt: keyword \0 compressionMethod(0) zlib(b64)
+    const ztxtData = Buffer.concat([
+      Buffer.from('chara', 'latin1'),
+      Buffer.from([0, 0]),
+      zlib.deflateSync(Buffer.from(b64, 'utf8')),
+    ]);
+    const ztxtPng = Buffer.concat([
+      PNG_SIG,
+      ...baseChunks.filter((c) => c.type !== 'IEND').map((c) => makeRawChunk(c.type, c.data)),
+      makeRawChunk('zTXt', ztxtData),
+      makeRawChunk('IEND', Buffer.alloc(0)),
+    ]);
+    const fromZtxt = extractCardJsonFromPng(ztxtPng);
+    expect((fromZtxt.data as Record<string, unknown>).name).toBe('星象观测员');
+
+    // iTXt (compressed): keyword \0 compFlag(1) compMethod(0) lang \0 trans \0 zlib(b64)
+    const itxtData = Buffer.concat([
+      Buffer.from('ccv3', 'latin1'),
+      Buffer.from([0, 1, 0, 0, 0]),
+      zlib.deflateSync(Buffer.from(b64, 'utf8')),
+    ]);
+    const itxtPng = Buffer.concat([
+      PNG_SIG,
+      ...baseChunks.filter((c) => c.type !== 'IEND').map((c) => makeRawChunk(c.type, c.data)),
+      makeRawChunk('iTXt', itxtData),
+      makeRawChunk('IEND', Buffer.alloc(0)),
+    ]);
+    const fromItxt = extractCardJsonFromPng(itxtPng);
+    expect((fromItxt.data as Record<string, unknown>).name).toBe('星象观测员');
+
+    // stripPngMetadataChunks removes chara/ccv3 while keeping valid PNG structure
+    const stripped = stripPngMetadataChunks(itxtPng);
+    const strippedChunks = readPngChunks(stripped);
+    expect(strippedChunks.map((c) => c.type)).toEqual(['IHDR', 'IDAT', 'IEND']);
+    expect(stripped.length).toBeLessThan(itxtPng.length);
+  });
+
+  it('auto-detects worldbooks with description, preserves stMeta + customCss on PNG round-trip, and exports ST/native presets', () => {
+    const wbWithDesc = {
+      name: '海港百科',
+      description: '旧港区的潮汐与灯塔规则总览',
+      scan_depth: 6,
+      entries: {
+        '0': {
+          uid: 0,
+          comment: '迷雾灯塔',
+          key: ['灯塔'],
+          content: '每晚十点准时点燃煤油灯。',
+          order: 10,
+          position: 1,
+        },
+      },
+    };
+    const parsedWb = parseUploadedBase64Asset({
+      filename: 'harbor.json',
+      base64Content: Buffer.from(JSON.stringify(wbWithDesc), 'utf8').toString('base64'),
+    });
+    expect(parsedWb.kind).toBe('worldbook');
+    if (parsedWb.kind === 'worldbook') {
+      expect(parsedWb.worldbook.description).toBe('旧港区的潮汐与灯塔规则总览');
+      const stWb = exportWorldbookToStJson(parsedWb.worldbook);
+      expect(stWb.description).toBe('旧港区的潮汐与灯塔规则总览');
+      expect(stWb.scan_depth).toBe(6);
+    }
+
+    // Lossless card PNG round-trip with stMeta & customCss
+    const card = makeSyntheticCard({
+      stMeta: {
+        creator: 'ArchivistLab',
+        character_version: '2.4',
+        extensions: { custom_plugin: { flag: true } },
+      },
+      customCss: { sidebar: '.story-prose { letter-spacing: 0.02em; }' },
+    });
+    const png = embedCardJsonIntoPng(null, card);
+    const reimported = parseUploadedBase64Asset({
+      filename: 'roundtrip.png',
+      base64Content: png.toString('base64'),
+    });
+    expect(reimported.kind).toBe('card');
+    if (reimported.kind === 'card') {
+      expect(reimported.card.stMeta?.creator).toBe('ArchivistLab');
+      expect((reimported.card.stMeta?.extensions as Record<string, unknown>)?.custom_plugin).toEqual({
+        flag: true,
+      });
+      expect(reimported.card.customCss?.sidebar).toContain('letter-spacing');
+    }
+
+    // Preset exporters strip sourcePath and produce valid ST OpenAI preset
+    const preset: PresetProfile = {
+      id: 'p1',
+      name: '测试预设',
+      sourcePath: '/secret/local/path.json',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      personaRolePrompt: '你是专业叙事导演。',
+      modules: [
+        {
+          id: 'm1',
+          name: '感官描写',
+          category: '文风',
+          content: '注重声音与光线变化。',
+          enabled: true,
+          placement: 'system',
+        },
+      ],
+      outputContractTheater: '输出纯净正文。',
+      outputContractChat: '自由 OOC。',
+    };
+    const nativeJson = exportPresetToNativeJson(preset);
+    expect('sourcePath' in nativeJson).toBe(false);
+    const stJson = exportPresetToStJson(preset);
+    expect(Array.isArray(stJson.prompts)).toBe(true);
+    expect(Array.isArray(stJson.prompt_order)).toBe(true);
+  });
+
+  it('round-trips SillyTavern .jsonl chats, clean Novel TXT/MD/HTML, and full Campaign Bundles', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-p1-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const defaultPreset = store.ensureDefaultPreset();
+      expect(defaultPreset.id).toBe('agy_default_narrative');
+      expect(defaultPreset.modules.length).toBeGreaterThanOrEqual(4);
+
+      const stJsonl = [
+        JSON.stringify({ user_name: '旅行者', character_name: '雾钟馆主', chat_metadata: {} }),
+        JSON.stringify({ name: '雾钟馆主', is_user: false, mes: '雨夜访客，请进。' }),
+        JSON.stringify({ name: '旅行者', is_user: true, mes: '我推开木门，递上铜钥匙。' }),
+        JSON.stringify({
+          name: '雾钟馆主',
+          is_user: false,
+          swipe_id: 1,
+          swipes: ['旧版回复', '<think>内部推理</think>她接过钥匙，低声道：“你比约定的晚了一刻钟。”'],
+          mes: '旧版回复',
+        }),
+      ].join('\n');
+
+      const uploaded = parseUploadedBase64Asset({
+        filename: 'session.jsonl',
+        base64Content: Buffer.from(stJsonl, 'utf8').toString('base64'),
+      });
+      expect(uploaded.kind).toBe('chat');
+      if (uploaded.kind !== 'chat') return;
+      expect(uploaded.chat.userName).toBe('旅行者');
+      expect(uploaded.chat.characterName).toBe('雾钟馆主');
+      expect(uploaded.chat.turns).toHaveLength(1);
+      expect(uploaded.chat.turns[0].game).toContain('你比约定的晚了一刻钟');
+
+      const imported = importParsedStChatIntoStore(store, uploaded.chat);
+      expect(imported.turnCount).toBe(1);
+      expect(imported.tailCount).toBe(1);
+      expect(store.getHandoffTail(imported.campaign.id, 'main')).toHaveLength(1);
+
+      const turns = store.readAllTurns(imported.campaign.id);
+      const reexportedJsonl = exportCampaignToStChatJsonl({
+        campaign: imported.campaign,
+        card: imported.card,
+        turns,
+      });
+      const reparsed = parseStChatJsonl(reexportedJsonl);
+      expect(reparsed.turns).toHaveLength(1);
+      expect(reparsed.userName).toBe('旅行者');
+
+      // Novel exports (TXT / MD / HTML) strip <think> cleanly
+      const txtNovel = exportCampaignToNovel({
+        campaign: imported.campaign,
+        card: imported.card,
+        turns,
+        format: 'txt',
+      });
+      expect(txtNovel.content).not.toContain('<think>');
+      expect(txtNovel.content).toContain('你比约定的晚了一刻钟');
+
+      const htmlNovel = exportCampaignToNovel({
+        campaign: imported.campaign,
+        card: imported.card,
+        turns,
+        format: 'html',
+        includeUserActions: true,
+      });
+      expect(htmlNovel.content).toContain('<!doctype html>');
+      expect(htmlNovel.content).toContain('【旅行者】我推开木门');
+
+      // Campaign Bundle round-trip into a clean second store
+      const bundle = exportCampaignBundle(store, imported.campaign.id);
+      const tmpRoot2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-p1-b-'));
+      try {
+        const store2 = new TavernStore(tmpRoot2);
+        const restored = importCampaignBundle(store2, bundle);
+        expect(restored.turnCount).toBe(1);
+        expect(store2.getCard(imported.card.id)?.name).toBe('雾钟馆主');
+      } finally {
+        fs.rmSync(tmpRoot2, { recursive: true, force: true });
+      }
+
+      // CoT-safe postRegex on card + preset never wipes prose even with greedy rule
+      const cardWithRegex = makeSyntheticCard({
+        postRegex: [
+          { name: 'replace-marker', pattern: '\\[DEBUG\\]', flags: 'g', replacement: '' },
+          { name: 'destructive-rule', pattern: '[\\s\\S]+', flags: 'g', replacement: '' },
+        ],
+      });
+      const post = await runPostCommitProcessor({
+        store,
+        campaign: imported.campaign,
+        card: cardWithRegex,
+        preset: defaultPreset,
+        draft: {
+          mode: 'theater',
+          userMessage: '测试',
+          game: '<think>思考内容</think>海风吹过港口[DEBUG]，灯光摇曳。',
+          options: [],
+          comment: '',
+        },
+      });
+      expect(post.draft.game).toBe('海风吹过港口，灯光摇曳。');
+
+      // Studio CLI smoke test
+      const cliPath = path.resolve(process.cwd(), 'scripts/studio-cli.mjs');
+      const listOut = execFileSync(process.execPath, [cliPath, 'list', '--workspace', tmpRoot], {
+        encoding: 'utf8',
+      });
+      const listJson = JSON.parse(listOut) as { campaigns: unknown[]; presets: unknown[] };
+      expect(listJson.campaigns.length).toBe(1);
+      expect(listJson.presets.length).toBe(1);
+
+      const valOut = execFileSync(process.execPath, [cliPath, 'validate', '--workspace', tmpRoot], {
+        encoding: 'utf8',
+      });
+      expect(JSON.parse(valOut).ok).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

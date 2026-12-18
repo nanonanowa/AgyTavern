@@ -216,11 +216,12 @@ describe('Native /compact pre-hook & automatic post-CHECKPOINT rehydration', () 
       fs.mkdirSync(transcriptDir, { recursive: true });
       const transcriptFp = path.join(transcriptDir, 'transcript.jsonl');
 
-      // 1. SessionStart opens the conversation
-      const ss = await runSessionStart(
-        { conversationId: convId, transcriptPath: transcriptFp },
+      // 1. /rp-start binds the conversation and injects static bundle
+      const ss = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '/rp-start', transcriptPath: transcriptFp },
         tmpRoot,
       );
+      expect(ss.terminationBehavior).toBe('terminate');
       expect(ss.injectSteps?.length).toBeGreaterThan(0);
       const branch = store.getActiveBranch(camp.id)!;
       store.saveCampaignVars(camp.id, { trust: 82, keyFound: true }, branch.id);

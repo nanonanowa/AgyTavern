@@ -27,6 +27,7 @@ import {
 import {
   discoverAllCampaignSessions,
   extractLatestTurnFromTranscript,
+  extractOocExcerptsFromTranscript,
   sanitizeHostUserMessage,
   stripLegacyStoryWrappers,
   type CampaignTimelineSummary,
@@ -41,7 +42,7 @@ import {
 import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import {
-  buildCompactionAnchorTable,
+  MAX_SAFE_MCP_RECALL_CHARS,
   parseFloorCoordString,
   recallFloorsHybrid,
   type FloorCoord,
@@ -58,25 +59,52 @@ import {
 } from '../shared/data-guard.js';
 import {
   embedCardJsonIntoPng,
+  exportCampaignBundle,
   exportCampaignToMarkdown,
+  exportCampaignToNovel,
+  exportCampaignToStChatJsonl,
+  exportPresetToNativeJson,
+  exportPresetToStJson,
+  exportWorldbookToStJson,
+  importCampaignBundle,
+  importParsedStChatIntoStore,
+  parseStChatJsonl,
   parseUploadedBase64Asset,
+  toStV2CardPayload,
   type UploadedAssetHintKind,
 } from '../shared/export-import.js';
-import type {
-  CampaignBranch,
-  CampaignMeta,
-  CharacterCardData,
-  DataIntegrityIssue,
-  HookRuntimeState,
-  LorebookEntry,
-  PresetModule,
-  PresetProfile,
-  RpMode,
-  SelectiveLogic,
-  StoryPanel,
-  StoryTurn,
-  TriggeredLoreRecord,
-  WorldbookData,
+import {
+  normalizeCustomCssBundleInput,
+  normalizeOriginPattern,
+  normalizeThemePreset,
+  resolveAllowedImageDomains,
+  resolveEffectiveCustomCss,
+} from '../shared/css-engine.js';
+import {
+  applySafeUpdate,
+  checkForUpdates,
+} from '../shared/updater.js';
+import {
+  AGY_TAVERN_VERSION,
+  type CampaignBranch,
+  type CampaignMeta,
+  type CharacterCardData,
+  type CustomCssBundle,
+  type DataIntegrityIssue,
+  type HookRuntimeState,
+  type LorebookEntry,
+  type PostExtractTagRule,
+  type PostRegexRule,
+  type PreRule,
+  type PresetModule,
+  type PresetProfile,
+  type PresetQuickAction,
+  type RpMode,
+  type SelectiveLogic,
+  type StoryPanel,
+  type StoryTurn,
+  type TriggeredLoreRecord,
+  type WorldbookData,
 } from '../shared/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -91,6 +119,79 @@ let cachedCatalog: { at: number; value: ReturnType<typeof scanStCatalog> } | nul
 let cachedDataWarnings: { at: number; value: DataIntegrityIssue[] } | null = null;
 const ST_CATALOG_TTL_MS = 15_000;
 const DATA_WARNINGS_TTL_MS = 5_000;
+const BRAIN_SYNC_TTL_MS = 8_000;
+const CAMPAIGN_SESSIONS_TTL_MS = 10_000;
+const lastBrainSyncByCamp = new Map<string, number>();
+const cachedSessionsByCamp = new Map<string, { at: number; value: ReturnType<typeof discoverAllCampaignSessions> }>();
+const cachedAvatarsByCard = new Map<string, { sig: string; dataUrl: string | null }>();
+let stateMutationNonce = 1;
+
+function bumpStateMutationNonce(): void {
+  stateMutationNonce += 1;
+}
+
+function statMtimeMsSafe(fp: string): number {
+  try {
+    return Math.trunc(fs.statSync(fp).mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
+function getCardAvatarSig(card: CharacterCardData): string {
+  if (!card.avatarFile) return '';
+  const fp = path.join(store.dataDir, 'cards', path.basename(card.avatarFile));
+  const mt = statMtimeMsSafe(fp);
+  return mt > 0 ? `${card.avatarFile}:${mt}` : '';
+}
+
+function getCachedCardAvatarDataUrl(card: CharacterCardData): string | null {
+  const sig = getCardAvatarSig(card);
+  if (!sig) return null;
+  const hit = cachedAvatarsByCard.get(card.id);
+  if (hit && hit.sig === sig) return hit.dataUrl;
+  const dataUrl = store.getCardAvatarDataUrl(card);
+  cachedAvatarsByCard.set(card.id, { sig, dataUrl });
+  return dataUrl;
+}
+
+function computeQuickStateVersion(reqCampId?: string, reqBranchId?: string): string {
+  const cfg = store.getConfig();
+  const effCampId = (reqCampId || cfg.activeCampaignId || '').trim();
+  const dataDir = store.dataDir;
+  const campDir = effCampId ? path.join(dataDir, 'campaigns', effCampId) : '';
+  const parts = [
+    String(stateMutationNonce),
+    effCampId,
+    reqBranchId || '',
+    String(statMtimeMsSafe(path.join(dataDir, 'config.json'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'hook-state.json'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'active-turn.json'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'taste-anchors.md'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'cards'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'worldbooks'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'presets'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'personas'))),
+    String(statMtimeMsSafe(path.join(dataDir, 'campaigns'))),
+    campDir ? String(statMtimeMsSafe(campDir)) : '0',
+    campDir ? String(statMtimeMsSafe(path.join(campDir, 'meta.json'))) : '0',
+    campDir ? String(statMtimeMsSafe(path.join(campDir, 'branches.json'))) : '0',
+    campDir ? String(statMtimeMsSafe(path.join(campDir, 'taste-anchors.md'))) : '0',
+    campDir ? String(statMtimeMsSafe(path.join(campDir, 'vars.json'))) : '0',
+    String(latestFreshForkEvent?.atMs || 0),
+    String(latestTurnBeaconEvent?.atMs || 0),
+    // Periodic 10s tick so live telemetry & brain Fork discovery still refresh cleanly
+    String(Math.floor(Date.now() / BRAIN_SYNC_TTL_MS)),
+  ];
+  if (campDir) {
+    const camp = store.getCampaign(effCampId);
+    if (camp) {
+      const arcFile = path.join(campDir, `arc-${String(camp.arcNumber || 1).padStart(3, '0')}.jsonl`);
+      parts.push(String(statMtimeMsSafe(arcFile)));
+    }
+  }
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
 // Short-lived in-memory guard so a turn committed milliseconds ago shows before transcript.jsonl flushes
 const PENDING_COMMIT_TTL_MS = 8_000;
 const pendingCommitsByConv = new Map<string, Array<{ turnId: string; at: number }>>();
@@ -135,6 +236,8 @@ const DEFAULT_CHAT_CONTRACT = [
 
 function invalidateDataWarningsCache(): void {
   cachedDataWarnings = null;
+  cachedSessionsByCamp.clear();
+  bumpStateMutationNonce();
 }
 
 function getDataWarnings(forceRefresh = false): DataIntegrityIssue[] {
@@ -371,6 +474,7 @@ function buildStatePayload(
     extraPendingTurnId?: string;
     campaignId?: string;
     branchId?: string;
+    omitCardListAvatars?: boolean;
   } = {},
 ) {
   const config = store.getConfig();
@@ -418,7 +522,11 @@ function buildStatePayload(
 
   const cards = store.listCards();
   const worldbooks = store.listWorldbooks();
-  const presets = store.listPresets();
+  let presets = store.listPresets();
+  if (presets.length === 0) {
+    store.ensureDefaultPreset();
+    presets = store.listPresets();
+  }
   const activeCard = activeCampaign?.cardId ? store.getCard(activeCampaign.cardId) : null;
   const activePreset =
     (activeCampaign?.presetId ? store.getPreset(activeCampaign.presetId) : null) ||
@@ -429,30 +537,36 @@ function buildStatePayload(
   const hookState = store.getHookState();
   const arcNumbers = activeCampaign ? store.listArcNumbers(activeCampaign.id) : [];
 
-  // Ensure branch DAG exists & sync any freshly Forked conversations from brain/
+  // Ensure branch DAG exists & sync any freshly Forked conversations from brain/ (debounced per campaign)
   if (activeCampaign) {
+    const lastSyncAt = lastBrainSyncByCamp.get(activeCampaign.id) || 0;
+    const shouldSyncBrain =
+      Boolean(opts.forceCatalogRefresh) || nowMs - lastSyncAt >= BRAIN_SYNC_TTL_MS;
     const beforeIds = new Set(store.ensureBranches(activeCampaign.id).map((b) => b.id));
-    const afterBranches = syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
-    const newlyDiscoveredForks = afterBranches.filter(
-      (b) => !beforeIds.has(b.id) && b.kind === 'fork',
-    );
-    activeCampaign = store.getCampaign(activeCampaign.id) || activeCampaign;
-    if (newlyDiscoveredForks.length > 0) {
-      const newestFork = newlyDiscoveredForks[newlyDiscoveredForks.length - 1];
-      const nowIso = new Date().toISOString();
-      latestFreshForkEvent = {
-        campaignId: activeCampaign.id,
-        branchId: newestFork.id,
-        label: newestFork.label,
-        conversationId: newestFork.conversationId,
-        updatedAt: nowIso,
-        atMs: Date.now(),
-      };
-      // Set default activeBranchId for brand-new iframes without disturbing existing mounted iframes
-      activeCampaign = store.saveCampaign({
-        ...activeCampaign,
-        activeBranchId: newestFork.id,
-      });
+    if (shouldSyncBrain) {
+      lastBrainSyncByCamp.set(activeCampaign.id, nowMs);
+      const afterBranches = syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
+      const newlyDiscoveredForks = afterBranches.filter(
+        (b) => !beforeIds.has(b.id) && b.kind === 'fork',
+      );
+      activeCampaign = store.getCampaign(activeCampaign.id) || activeCampaign;
+      if (newlyDiscoveredForks.length > 0) {
+        const newestFork = newlyDiscoveredForks[newlyDiscoveredForks.length - 1];
+        const nowIso = new Date().toISOString();
+        latestFreshForkEvent = {
+          campaignId: activeCampaign.id,
+          branchId: newestFork.id,
+          label: newestFork.label,
+          conversationId: newestFork.conversationId,
+          updatedAt: nowIso,
+          atMs: Date.now(),
+        };
+        // Set default activeBranchId for brand-new iframes without disturbing existing mounted iframes
+        activeCampaign = store.saveCampaign({
+          ...activeCampaign,
+          activeBranchId: newestFork.id,
+        });
+      }
     }
   }
 
@@ -578,9 +692,20 @@ function buildStatePayload(
     activeWorldbooks,
     activeBranch?.arcNumber,
   );
-  const campaignSessions = activeCampaign
-    ? discoverAllCampaignSessions(activeCampaign, store, hookState)
-    : [];
+  let campaignSessions: ReturnType<typeof discoverAllCampaignSessions> = [];
+  if (activeCampaign) {
+    const cachedSess = cachedSessionsByCamp.get(activeCampaign.id);
+    if (
+      !opts.forceCatalogRefresh &&
+      cachedSess &&
+      nowMs - cachedSess.at < CAMPAIGN_SESSIONS_TTL_MS
+    ) {
+      campaignSessions = cachedSess.value;
+    } else {
+      campaignSessions = discoverAllCampaignSessions(activeCampaign, store, hookState);
+      cachedSessionsByCamp.set(activeCampaign.id, { at: nowMs, value: campaignSessions });
+    }
+  }
   const timelines: CampaignTimelineSummary[] = activeBranch
     ? branches
         .filter((b) => b.arcNumber === activeBranch.arcNumber && b.conversationId)
@@ -682,7 +807,7 @@ function buildStatePayload(
         }
       : null,
     activeCard: activeCard
-      ? { ...activeCard, avatarDataUrl: store.getCardAvatarDataUrl(activeCard) }
+      ? { ...activeCard, avatarDataUrl: getCachedCardAvatarDataUrl(activeCard) }
       : null,
     activePreset,
     cards: cards.map((c) => ({
@@ -691,7 +816,8 @@ function buildStatePayload(
       tags: c.tags,
       embeddedLoreCount: c.embeddedLorebook?.length || 0,
       greetingsCount: 1 + (c.alternateGreetings?.length || 0),
-      avatarDataUrl: store.getCardAvatarDataUrl(c),
+      avatarKey: getCardAvatarSig(c),
+      avatarDataUrl: opts.omitCardListAvatars ? undefined : getCachedCardAvatarDataUrl(c),
       importedAt: c.importedAt,
     })),
     worldbooks: worldbooks.map((w) => ({
@@ -723,6 +849,15 @@ function buildStatePayload(
     campaignVars: activeCampaign ? store.getCampaignVars(activeCampaign.id, activeBranch?.id) : {},
     sixDimTemplate: activePreset?.compactionTemplate?.trim() || SIX_DIM_ARCHIVE_TEMPLATE,
     stCatalog: getStCatalog(Boolean(opts.forceCatalogRefresh)),
+    serverVersion: AGY_TAVERN_VERSION,
+    stateVersion: computeQuickStateVersion(activeCampaign?.id, activeBranch?.id),
+    resolvedCss: resolveEffectiveCustomCss({
+      config,
+      preset: activePreset,
+      card: activeCard,
+      target: 'sidebar',
+    }),
+    effectiveAllowedImageDomains: resolveAllowedImageDomains(config.allowedImageDomains),
   };
 }
 
@@ -771,7 +906,7 @@ function resolveBranchForModelTool(fallbackCampaignId?: string): {
 }
 
 const server = new Server(
-  { name: 'agy-tavern', version: '0.1.0' },
+  { name: 'agy-tavern', version: AGY_TAVERN_VERSION },
   {
     capabilities: {
       tools: {},
@@ -781,37 +916,52 @@ const server = new Server(
 );
 
 // ---- Resources (MCP App single-file HTML) ----
-server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-  resources: [
-    {
-      uri: APP_URI,
-      name: 'AgyTavern Side Panel Reader & Studio',
-      description: 'Interactive RP floor reader, 6-dim archive editor, ST importer, and preset module controls.',
-      mimeType: 'text/html;profile=mcp-app',
-      _meta: {
-        ui: {
-          prefersBorder: false,
+function buildUiResourceCspMeta() {
+  const cfg = store.getConfig();
+  return {
+    csp: {
+      resourceDomains: resolveAllowedImageDomains(cfg.allowedImageDomains),
+    },
+  };
+}
+
+server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  const cspMeta = buildUiResourceCspMeta();
+  return {
+    resources: [
+      {
+        uri: APP_URI,
+        name: 'AgyTavern Side Panel Reader & Studio',
+        description: 'Interactive RP floor reader, 6-dim archive editor, ST importer, and preset module controls.',
+        mimeType: 'text/html;profile=mcp-app',
+        _meta: {
+          ui: {
+            prefersBorder: false,
+            ...cspMeta,
+          },
         },
       },
-    },
-    {
-      uri: TURN_BAR_URI,
-      name: 'AgyTavern Inline Turn Control Bar',
-      description: 'Lightweight inline floor controls rendered directly beneath streamed story turns in chat.',
-      mimeType: 'text/html;profile=mcp-app',
-      _meta: {
-        ui: {
-          prefersBorder: false,
-        },
-        'com.google.antigravity/ui': {
-          scrollable: false,
+      {
+        uri: TURN_BAR_URI,
+        name: 'AgyTavern Inline Turn Control Bar',
+        description: 'Lightweight inline floor controls rendered directly beneath streamed story turns in chat.',
+        mimeType: 'text/html;profile=mcp-app',
+        _meta: {
+          ui: {
+            prefersBorder: false,
+            ...cspMeta,
+          },
+          'com.google.antigravity/ui': {
+            scrollable: false,
+          },
         },
       },
-    },
-  ],
-}));
+    ],
+  };
+});
 
 server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
+  const cspMeta = buildUiResourceCspMeta();
   if (req.params.uri === APP_URI) {
     return {
       contents: [
@@ -819,6 +969,12 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
           uri: APP_URI,
           mimeType: 'text/html;profile=mcp-app',
           text: readReaderHtmlCached(),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+              ...cspMeta,
+            },
+          },
         },
       ],
     };
@@ -830,6 +986,15 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
           uri: TURN_BAR_URI,
           mimeType: 'text/html;profile=mcp-app',
           text: readTurnBarHtmlCached(),
+          _meta: {
+            ui: {
+              prefersBorder: false,
+              ...cspMeta,
+            },
+            'com.google.antigravity/ui': {
+              scrollable: false,
+            },
+          },
         },
       ],
     };
@@ -848,7 +1013,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           tab: {
             type: 'string',
-            enum: ['reader', 'archive', 'setup', 'logs'],
+            enum: ['reader', 'setup', 'logs'],
             description: 'Optional tab to focus in the UI.',
           },
         },
@@ -969,7 +1134,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description: 'Number of neighboring floors (±N) to include around matches (default 1 for query, 0 for explicit coordinates).',
           },
           limit: { type: 'number', description: 'Max primary matches to return (default 12).' },
-          maxChars: { type: 'number', description: 'Strict output character budget (default 12000).' },
+          offset: {
+            type: 'number',
+            description: 'Zero-based pagination offset for reading subsequent pages when results exceed single-call budget (default 0).',
+          },
+          summaryOnly: {
+            type: 'boolean',
+            description: 'When true, returns compact 1-line summaries + short excerpts so many floors fit in one call.',
+          },
+          maxChars: {
+            type: 'number',
+            description: `Strict output character budget (default & hard cap ${MAX_SAFE_MCP_RECALL_CHARS} to avoid host truncation).`,
+          },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -988,16 +1164,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       _meta: { 'antigravity/alwaysLoad': true },
     },
     {
-      name: 'rp_get_compaction_context',
-      description:
-        'Fetch the current arc floor anchor table (floor range, all starred bookmarks & notes, OOC consensus turns, segment milestones), existing archive, and active compaction template before running /rp-compact.',
-      inputSchema: {
-        type: 'object',
-        properties: {},
-      },
-      _meta: { 'antigravity/alwaysLoad': true },
-    },
-    {
       name: 'rp_list_sessions',
       description:
         'List all Antigravity conversations linked to the active campaign (or all campaigns) grouped by compaction arc and Fork branches, returning clickable conversation:// jump links.',
@@ -1006,19 +1172,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           campaignId: { type: 'string', description: 'Optional specific campaign ID (defaults to active campaign).' },
           allCampaigns: { type: 'boolean', description: 'If true, list sessions across every saved campaign.' },
-        },
-      },
-      _meta: { 'antigravity/alwaysLoad': true },
-    },
-    {
-      name: 'rp_save_archive_draft',
-      description:
-        'Save a 6-dimensional live director archive draft generated during /rp-compact so the user can review and commit it in the AgyTavern side panel.',
-      inputSchema: {
-        type: 'object',
-        required: ['draftMarkdown'],
-        properties: {
-          draftMarkdown: { type: 'string', description: 'Full updated 6-dimensional archive Markdown.' },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -1060,7 +1213,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           chapterIndex: { type: 'number', description: '0-based chapter index when mode is "chapter".' },
           startChar: { type: 'number', description: '0-based starting character offset when mode is "excerpt".' },
-          maxChars: { type: 'number', description: 'Maximum characters to return (default 6000).' },
+          maxChars: { type: 'number', description: 'Maximum characters to return (default 3400).' },
           query: { type: 'string', description: 'Substring query when mode is "search".' },
         },
       },
@@ -1074,257 +1227,38 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {},
       },
     },
-    // ---- App-only tools (invisible to the model) ----
+    // ---- Multiplexed App-only dispatcher (keeps total MCP tools strictly <= 9, well under AGY's 20-tool cap) ----
     {
-      name: 'rp_app_get_state',
-      description: 'Return full AgyTavern state for the MCP App UI (supports per-view campaignId & branchId isolation).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          forceRefresh: { type: 'boolean' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_focus_from_turn',
-      description: 'Lightweight mount beacon fired by inline turn-bar cards so the side panel automatically follows the opened conversation even after restart.',
-      inputSchema: {
-        type: 'object',
-        required: ['turnId'],
-        properties: {
-          turnId: { type: 'string' },
-          floor: { type: 'number' },
-          arc: { type: 'number' },
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          conversationId: { type: 'string' },
-          reason: { type: 'string' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_update_campaign',
-      description: 'Update active campaign settings, mode, authorsNote, or switch/create campaign.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: [
-              'update',
-              'switch',
-              'create',
-              'new_run',
-              'delete_campaign',
-              'switch_timeline',
-              'switch_branch',
-              'rename_branch',
-              'switch_preset',
-              'delete_preset',
-              'toggle_module',
-              'toggle_lore_entry',
-              'toggle_worldbook',
-              'delete_worldbook',
-              'update_vars',
-              'update_ui_config',
-              'apply_persona',
-            ],
-          },
-          campaignId: { type: 'string' },
-          timelineId: { type: 'string' },
-          branchId: { type: 'string' },
-          label: { type: 'string' },
-          name: { type: 'string' },
-          cardId: { type: 'string' },
-          presetId: { type: 'string' },
-          worldbookId: { type: 'string' },
-          personaId: { type: 'string' },
-          attached: { type: 'boolean' },
-          vars: { type: 'object', additionalProperties: true },
-          activeWorldbookIds: { type: 'array', items: { type: 'string' } },
-          mode: { type: 'string', enum: ['theater', 'chat'] },
-          userName: { type: 'string' },
-          userPersona: { type: 'string' },
-          greetingIndex: { type: 'number' },
-          keepTailTurns: { type: 'number' },
-          warnTokenK: { type: 'number' },
-          loreScanDepth: { type: 'number' },
-          loreMaxRecursion: { type: 'number' },
-          injectTasteAnchors: { type: 'boolean' },
-          authorsNote: { type: 'string' },
-          moduleId: { type: 'string' },
-          moduleEnabled: { type: 'boolean' },
-          targetKind: { type: 'string', enum: ['card', 'worldbook'] },
-          targetId: { type: 'string' },
-          uid: { type: 'string' },
-          enabled: { type: 'boolean' },
-          fontSizePx: { type: 'number' },
-          lineHeight: { type: 'number' },
-          readerWidthPx: { type: 'number' },
-          showCommentByDefault: { type: 'boolean' },
-          showStatusBadge: { type: 'boolean' },
-          outputMode: { type: 'string', enum: ['chat_inline', 'side_panel'] },
-          showLoreTriggerNotice: { type: 'boolean' },
-          branchSortOrder: { type: 'string', enum: ['recent', 'tree', 'floors'] },
-          cardSortOrder: { type: 'string', enum: ['recent', 'name', 'imported'] },
-          enableLegacyManualCompact: { type: 'boolean' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_import_st',
-      description: 'Import a SillyTavern character card, worldbook, or OpenAI preset from mounted read-only ST data.',
-      inputSchema: {
-        type: 'object',
-        required: ['kind', 'relPath'],
-        properties: {
-          kind: { type: 'string', enum: ['card', 'worldbook', 'preset'] },
-          relPath: { type: 'string' },
-          createCampaignIfCard: { type: 'boolean' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_toggle_floor_meta',
-      description: 'Toggle star bookmark, star note, or OOC visual fold on a floor.',
-      inputSchema: {
-        type: 'object',
-        required: ['floor'],
-        properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          floor: { type: 'number' },
-          turnId: { type: 'string' },
-          starred: { type: 'boolean' },
-          starNote: { type: 'string' },
-          folded: { type: 'boolean' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_commit_archive',
-      description: 'Approve and save the archive, snapshot previous archive, prepare handoff tail, and advance segment.',
-      inputSchema: {
-        type: 'object',
-        required: ['archiveMarkdown'],
-        properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          archiveMarkdown: { type: 'string' },
-          advanceArc: { type: 'boolean' },
-          keepTailTurns: { type: 'number' },
-          warnTokenK: { type: 'number' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_inspect_asset',
-      description: 'Read full contents of a character card, worldbook, or preset for inspection in the AgyTavern UI.',
-      inputSchema: {
-        type: 'object',
-        required: ['kind'],
-        properties: {
-          kind: { type: 'string', enum: ['card', 'worldbook', 'preset'] },
-          id: { type: 'string' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_archive_ops',
-      description: 'Discard archive draft, read/restore historical archive snapshots, or save campaign/global taste anchors.',
+      name: 'rp_app_dispatch',
+      description: 'Unified AgyTavern MCP App UI dispatcher (invisible to the model).',
       inputSchema: {
         type: 'object',
         required: ['action'],
         properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
           action: {
             type: 'string',
-            enum: ['discard_draft', 'read_snapshot', 'restore_snapshot', 'save_taste'],
+            enum: [
+              'get_state',
+              'get_avatars',
+              'focus_from_turn',
+              'update_campaign',
+              'import_st',
+              'toggle_floor_meta',
+              'inspect_asset',
+              'save_taste',
+              'search_floors',
+              'manage_asset',
+              'upload_asset',
+              'export_asset',
+              'check_update',
+              'apply_update',
+            ],
           },
-          filename: { type: 'string' },
-          scope: { type: 'string', enum: ['campaign', 'global'] },
-          markdown: { type: 'string' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_search_floors',
-      description: 'Search, coordinate-filter, and paginate archived (and optional current-arc) floors for the Logs tab.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          query: { type: 'string' },
-          arc: { type: 'number' },
-          starredOnly: { type: 'boolean' },
-          includeCurrentArc: { type: 'boolean' },
-          limit: { type: 'number' },
-          offset: { type: 'number' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_manage_asset',
-      description: 'Create, update, or delete character cards, worldbooks, lore entries, presets, preset modules, and user personas.',
-      inputSchema: {
-        type: 'object',
-        required: ['kind', 'op'],
-        properties: {
-          kind: {
-            type: 'string',
-            enum: ['card', 'worldbook', 'lore_entry', 'preset', 'preset_module', 'persona'],
+          payload: {
+            type: 'object',
+            additionalProperties: true,
+            description: 'Action-specific parameters for the UI dispatcher.',
           },
-          op: { type: 'string', enum: ['save', 'delete'] },
-          id: { type: 'string' },
-          targetKind: { type: 'string', enum: ['card', 'worldbook'] },
-          targetId: { type: 'string' },
-          data: { type: 'object', additionalProperties: true },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_upload_asset',
-      description: 'Upload and import a base64-encoded PNG character card, JSON character card, worldbook, or preset from the UI.',
-      inputSchema: {
-        type: 'object',
-        required: ['filename', 'base64Content'],
-        properties: {
-          filename: { type: 'string' },
-          base64Content: { type: 'string' },
-          hintKind: { type: 'string', enum: ['auto', 'card', 'worldbook', 'preset'] },
-          createCampaignIfCard: { type: 'boolean' },
-        },
-      },
-      _meta: { ui: { visibility: ['app'] } },
-    },
-    {
-      name: 'rp_app_export_asset',
-      description: 'Export the active campaign story to Markdown or a character card to a SillyTavern V2/V3 PNG.',
-      inputSchema: {
-        type: 'object',
-        required: ['kind'],
-        properties: {
-          campaignId: { type: 'string' },
-          branchId: { type: 'string' },
-          kind: { type: 'string', enum: ['campaign_markdown', 'card_png'] },
-          cardId: { type: 'string' },
-          includeComments: { type: 'boolean' },
-          includeOoc: { type: 'boolean' },
-          includeArchive: { type: 'boolean' },
         },
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -1334,10 +1268,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: rawArgs } = req.params;
-  const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
+  const topArgs = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
+  const isDispatch = name === 'rp_app_dispatch';
+  const dispatchAction = isDispatch ? String(topArgs.action || '').trim() : '';
+  const effectiveName = isDispatch
+    ? dispatchAction === 'save_taste'
+      ? 'rp_app_save_taste'
+      : `rp_app_${dispatchAction}`
+    : name;
+  const args = (
+    isDispatch && topArgs.payload && typeof topArgs.payload === 'object' && !Array.isArray(topArgs.payload)
+      ? topArgs.payload
+      : topArgs
+  ) as Record<string, unknown>;
 
   try {
-    switch (name) {
+    switch (effectiveName) {
       case 'rp_open_reader': {
         const state = buildStatePayload();
         const tab = typeof args.tab === 'string' ? args.tab : 'reader';
@@ -1626,6 +1572,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           : '已归档';
         const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
 
+        bumpStateMutationNonce();
         return {
           content: [{ type: 'text', text: commitText }],
           structuredContent: {
@@ -1646,6 +1593,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               showCommentByDefault: cfg.showCommentByDefault,
               showStatusBadge: cfg.showStatusBadge,
               commentLabel: turn.commentLabel || preset?.commentLabel || '💬 导演备注',
+              resolvedCss: resolveEffectiveCustomCss({
+                config: cfg,
+                preset,
+                card,
+                target: 'turnBar',
+              }),
             },
             lastCommittedFloor: turn.floor,
           },
@@ -1670,11 +1623,54 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const rawLimit = toFiniteNumber(args.limit);
         const limit =
           rawLimit !== undefined ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : undefined;
+        const rawOffset = toFiniteNumber(args.offset);
+        const offset =
+          rawOffset !== undefined ? Math.max(0, Math.floor(rawOffset)) : 0;
+        const summaryOnly = args.summaryOnly === true;
         const rawMaxChars = toFiniteNumber(args.maxChars);
+        // Hard-cap output to <= MAX_SAFE_MCP_RECALL_CHARS (3400) so Antigravity never truncates
+        // the MCP response into an unreadable file:// path for `rp-director` (`tools: []`).
         const maxChars =
           rawMaxChars !== undefined
-            ? Math.max(200, Math.min(60_000, Math.floor(rawMaxChars)))
+            ? Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(rawMaxChars)))
+            : MAX_SAFE_MCP_RECALL_CHARS;
+
+        // Synthesize transcript `/ooc` exchanges when searching OOC (`mode === 'chat'`) or keyword queries
+        let recallPool = allAncestryTurns;
+        if (mode === 'chat' || (!mode && query)) {
+          const hookState = store.getHookState();
+          const convState = branch.conversationId
+            ? hookState.conversations[branch.conversationId]
             : undefined;
+          const oocExcerpts = extractOocExcerptsFromTranscript(
+            branch.transcriptPath || convState?.transcriptPath,
+            branch.conversationId,
+            40,
+          );
+          if (oocExcerpts.length > 0) {
+            const existingChatUsers = new Set(
+              allAncestryTurns
+                .filter((t) => t.mode === 'chat')
+                .map((t) => (t.userMessage || '').trim()),
+            );
+            const syntheticOoc: StoryTurn[] = oocExcerpts
+              .filter((ex) => !existingChatUsers.has(ex.userMessage.trim()))
+              .map((ex) => ({
+                id: `ooc_transcript_${ex.index}`,
+                floor: ex.index,
+                arc: branch.arcNumber,
+                timestamp: branch.updatedAt || new Date().toISOString(),
+                mode: 'chat',
+                userMessage: ex.userMessage,
+                game: ex.assistantReply,
+                options: [],
+                comment: '来自本对话 /ooc 讨论记录',
+              }));
+            if (syntheticOoc.length > 0) {
+              recallPool = [...allAncestryTurns, ...syntheticOoc];
+            }
+          }
+        }
 
         const opts: RecallOptions = {
           ...(parsedFloors.length > 0 ? { floors: parsedFloors } : {}),
@@ -1686,15 +1682,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           ...(mode ? { mode } : {}),
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(limit !== undefined ? { limit } : {}),
-          ...(maxChars !== undefined ? { maxChars } : {}),
+          offset,
+          summaryOnly,
+          maxChars,
         };
 
-        const res = recallFloorsHybrid(allAncestryTurns, opts);
+        const res = recallFloorsHybrid(recallPool, opts);
         return {
           content: [
             {
               type: 'text',
-              text: res.formattedText || '未检索到匹配的楼层记录。',
+              text: res.formattedText || '未检索到匹配的楼层或 OOC 记录。',
             },
           ],
         };
@@ -1720,49 +1718,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         if (hits.length === 0) {
           return { content: [{ type: 'text', text: `未找到包含「${args.query}」的世界书词条。` }] };
         }
-        const text = hits
+        let text = hits
           .map(
             (h) =>
               `### ${h.entry.comment} (keys: ${h.entry.keys.join(', ') || '常驻'})\n${h.entry.content}`,
           )
           .join('\n\n---\n\n');
+        if (text.length > MAX_SAFE_MCP_RECALL_CHARS) {
+          text = text.slice(0, MAX_SAFE_MCP_RECALL_CHARS - 36) + '\n…[结果较长，请缩小关键词范围重试]';
+        }
         return { content: [{ type: 'text', text }] };
-      }
-
-      case 'rp_get_compaction_context': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
-        const cfg = store.getConfig();
-        const activePreset =
-          (camp.presetId ? store.getPreset(camp.presetId) : null) ||
-          (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null) ||
-          store.listPresets()[0] ||
-          null;
-        const { currentArcTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
-        const anchorTable = buildCompactionAnchorTable(currentArcTurns);
-        const existingArchive = store.getArchive(camp.id, branch.id).trim();
-        const customTemplate = activePreset?.compactionTemplate?.trim();
-        const templateText = customTemplate || SIX_DIM_ARCHIVE_TEMPLATE;
-        const templateLabel = customTemplate
-          ? `当前预设专属压缩模板（${activePreset?.name}）`
-          : '默认 6 维活态导演档案模板';
-
-        const text = [
-          `# Compaction Context — ${camp.name}（${branch.label} · 第 ${branch.arcNumber} 段 · 本支线已完成 ${branch.compactionCount} 次压缩）`,
-          '',
-          anchorTable,
-          '',
-          '## 既有归档档案（本支线旧档基线）',
-          '',
-          existingArchive || '本支线首次压缩，尚无旧档',
-          '',
-          `## 压缩模板指引（${templateLabel}）`,
-          '',
-          templateText,
-        ].join('\n');
-
-        return {
-          content: [{ type: 'text', text }],
-        };
       }
 
       case 'rp_list_sessions': {
@@ -1815,28 +1780,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               branches: e.branches,
             })),
           },
-        };
-      }
-
-      case 'rp_save_archive_draft': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
-        const draft = String(args.draftMarkdown || '').trim();
-        if (!draft) throw new Error('draftMarkdown 不能为空');
-        store.saveArchiveDraft(camp.id, draft, branch.id);
-        // Ensure side panel points to this branch when opening the Archive tab
-        if (camp.activeBranchId !== branch.id) {
-          store.saveCampaign({ ...camp, activeBranchId: branch.id });
-        }
-        invalidateDataWarningsCache();
-        const state = buildStatePayload();
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `已将分支「${branch.label}」的 6 维活态导演档案草案保存至侧边栏「档案 & 压缩」页，请用户在侧边栏审阅并点击「确认压缩并归档（准备新对话续接）」。`,
-            },
-          ],
-          structuredContent: { ...state, focusTab: 'archive' },
         };
       }
 
@@ -1929,14 +1872,41 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_get_state': {
         const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
         const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
+        const forceRefresh = Boolean(args.forceRefresh);
+        const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
+        if (!forceRefresh && sinceVersion) {
+          const curVer = computeQuickStateVersion(reqCampId, reqBranchId);
+          if (curVer === sinceVersion) {
+            return {
+              content: [{ type: 'text', text: 'unchanged' }],
+              structuredContent: { unchanged: true, stateVersion: curVer },
+            };
+          }
+        }
         const state = buildStatePayload({
-          forceCatalogRefresh: Boolean(args.forceRefresh),
+          forceCatalogRefresh: forceRefresh,
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
+          omitCardListAvatars: Boolean(args.omitCardListAvatars),
         });
         return {
           content: [{ type: 'text', text: 'ok' }],
           structuredContent: state,
+        };
+      }
+
+      case 'rp_app_get_avatars': {
+        const requestedIds = Array.isArray(args.cardIds)
+          ? new Set(args.cardIds.map((x) => String(x || '').trim()).filter(Boolean))
+          : null;
+        const avatars: Record<string, string | null> = {};
+        for (const c of store.listCards()) {
+          if (requestedIds && !requestedIds.has(c.id)) continue;
+          avatars[c.id] = getCachedCardAvatarDataUrl(c);
+        }
+        return {
+          content: [{ type: 'text', text: `avatars:${Object.keys(avatars).length}` }],
+          structuredContent: { avatars },
         };
       }
 
@@ -1978,12 +1948,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             atMs: nowMs,
           };
         }
+        const liveCfg = store.getConfig();
+        const resolvedCard = resolved.campaign.cardId
+          ? store.getCard(resolved.campaign.cardId)
+          : null;
+        const resolvedPreset =
+          (resolved.campaign.presetId ? store.getPreset(resolved.campaign.presetId) : null) ||
+          (liveCfg.activePresetId ? store.getPreset(liveCfg.activePresetId) : null);
         return {
           content: [{ type: 'text', text: `focused:${resolved.branch.id}` }],
           structuredContent: {
             campaignId: resolved.campaign.id,
             branchId: resolved.branch.id,
             floor,
+            resolvedCss: resolveEffectiveCustomCss({
+              config: liveCfg,
+              preset: resolvedPreset,
+              card: resolvedCard,
+              target: 'turnBar',
+            }),
           },
         };
       }
@@ -2024,8 +2007,34 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             args.cardSortOrder === 'imported'
               ? { cardSortOrder: args.cardSortOrder }
               : {}),
-            ...(typeof args.enableLegacyManualCompact === 'boolean'
-              ? { enableLegacyManualCompact: args.enableLegacyManualCompact }
+            ...('themePreset' in args
+              ? { themePreset: normalizeThemePreset(args.themePreset) }
+              : {}),
+            ...('customCss' in args
+              ? { customCss: normalizeCustomCssBundleInput(args.customCss) }
+              : {}),
+            ...(typeof args.customCssSafeMode === 'boolean'
+              ? { customCssSafeMode: args.customCssSafeMode }
+              : {}),
+            ...(typeof args.allowPresetCss === 'boolean'
+              ? { allowPresetCss: args.allowPresetCss }
+              : {}),
+            ...(typeof args.allowCardCss === 'boolean'
+              ? { allowCardCss: args.allowCardCss }
+              : {}),
+            ...('allowedImageDomains' in args && Array.isArray(args.allowedImageDomains)
+              ? {
+                  allowedImageDomains: Array.from(
+                    new Set(
+                      args.allowedImageDomains
+                        .map((x) => normalizeOriginPattern(String(x || '')))
+                        .filter((x): x is string => Boolean(x)),
+                    ),
+                  ),
+                }
+              : {}),
+            ...(typeof args.autoCheckUpdates === 'boolean'
+              ? { autoCheckUpdates: args.autoCheckUpdates }
               : {}),
           });
         } else if (action === 'switch' && typeof args.campaignId === 'string') {
@@ -2126,6 +2135,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (!targetId) throw new Error('campaignId 不能为空');
           store.deleteCampaign(targetId);
           latestTurnBeaconEvent = null;
+        } else if (action === 'rename_campaign') {
+          const targetId =
+            (typeof args.campaignId === 'string' && args.campaignId.trim()) ||
+            store.getConfig().activeCampaignId ||
+            '';
+          const nextName = typeof args.name === 'string' ? args.name.trim() : '';
+          if (!targetId) throw new Error('campaignId 不能为空');
+          if (!nextName) throw new Error('剧目名称不能为空');
+          const target = store.getCampaign(targetId);
+          if (!target) throw new Error(`未找到剧目：${targetId}`);
+          store.saveCampaign({ ...target, name: nextName });
+          invalidateDataWarningsCache();
+          const state = buildStatePayload({ campaignId: target.id });
+          return {
+            content: [{ type: 'text', text: `renamed_campaign:${target.id}` }],
+            structuredContent: { ...state, toast: `已重命名剧目为「${nextName}」` },
+          };
         } else if (action === 'switch_timeline') {
           const camp = getActiveCampaignOrThrow();
           const timelineId = typeof args.timelineId === 'string' ? args.timelineId.trim() : '';
@@ -2330,10 +2356,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const relPath = String(args.relPath || '');
         const fullPath = resolveSafeStFile(relPath);
         let importedMessage = '';
+        let focusTab: 'reader' | undefined;
         if (kind === 'card') {
-          const card = store.saveCard(parseCharacterCardFile(fullPath));
+          const parsedCard = parseCharacterCardFile(fullPath);
+          const existingSameId = store.getCard(parsedCard.id);
+          if (existingSameId && existingSameId.sourcePath && existingSameId.sourcePath !== fullPath && existingSameId.name !== parsedCard.name) {
+            parsedCard.id = store.ensureUniqueCardId(parsedCard.name);
+          }
+          const card = store.saveCard(parsedCard);
           if (fullPath.toLowerCase().endsWith('.png')) {
             store.saveCardAvatar(card.id, fs.readFileSync(fullPath));
+            cachedAvatarsByCard.delete(card.id);
           }
           importedMessage = `已导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
@@ -2361,6 +2394,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             store.saveCampaign({ ...camp, presetId: preset.id });
           }
           importedMessage = `已导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块）`;
+        } else if (kind === 'chat') {
+          const rawText = fs.readFileSync(fullPath, 'utf8');
+          const parsedChat = parseStChatJsonl(rawText, path.basename(fullPath, path.extname(fullPath)));
+          const res = importParsedStChatIntoStore(store, parsedChat);
+          latestTurnBeaconEvent = null;
+          focusTab = 'reader';
+          importedMessage = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮上下文）`;
         } else {
           throw new Error(`Unsupported import kind: ${kind}`);
         }
@@ -2368,7 +2408,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const state = buildStatePayload({ forceCatalogRefresh: true });
         return {
           content: [{ type: 'text', text: importedMessage }],
-          structuredContent: { ...state, toast: importedMessage },
+          structuredContent: {
+            ...state,
+            ...(focusTab ? { focusTab } : {}),
+            toast: importedMessage,
+          },
         };
       }
 
@@ -2389,44 +2433,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         invalidateDataWarningsCache();
         const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
         return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
-      }
-
-      case 'rp_app_commit_archive': {
-        const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
-        const markdown = String(args.archiveMarkdown || '').trim();
-        if (!markdown) throw new Error('档案内容不能为空');
-        if (typeof args.warnTokenK === 'number' && Number.isFinite(args.warnTokenK)) {
-          store.saveCampaign({ ...camp, warnTokenK: args.warnTokenK });
-        }
-        const ancestry = activeBranch
-          ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
-          : null;
-        const res = store.commitArchiveAndAdvanceArc(camp.id, markdown, {
-          advanceArc: args.advanceArc !== false,
-          keepTailTurns: typeof args.keepTailTurns === 'number' ? args.keepTailTurns : undefined,
-          turnsOverride: ancestry?.currentArcTurns,
-          branchId: activeBranch?.id,
-        });
-        invalidateDataWarningsCache();
-        const state = buildStatePayload({ campaignId: camp.id, branchId: res.branch.id });
-        return {
-          content: [
-            {
-              type: 'text',
-              text:
-                args.advanceArc !== false
-                  ? `分支「${activeBranch?.label || '主线'}」上下文已压缩归档！已保留尾部 ${res.tailCount} 轮衔接原文，生成续接分支「${res.branch.label}」。在左侧新建一条对话（选 rp-director）即可无缝续写。`
-                  : `分支「${res.branch.label}」的 6 维活态导演档案已保存（继续留在当前对话）。`,
-            },
-          ],
-          structuredContent: {
-            ...state,
-            toast:
-              args.advanceArc !== false
-                ? `压缩归档完成（已创建「${res.branch.label}」并保留最近 ${res.tailCount} 轮原文），新开对话选 rp-director 即可无缝续写！`
-                : `已保存分支「${res.branch.label}」档案（未切新对话）。`,
-          },
-        };
       }
 
       case 'rp_app_inspect_asset': {
@@ -2469,66 +2475,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         throw new Error(`Unsupported inspect kind: ${kind}`);
       }
 
-      case 'rp_app_archive_ops': {
-        const action = String(args.action || '');
-        if (action === 'discard_draft') {
-          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
-          store.clearArchiveDraft(camp.id, activeBranch?.id);
-          invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
-          return {
-            content: [{ type: 'text', text: 'discarded' }],
-            structuredContent: { ...state, toast: '已放弃待审阅的压缩草案' },
-          };
+      case 'rp_app_save_taste': {
+        const scope = args.scope === 'global' ? 'global' : 'campaign';
+        const markdown = String(args.markdown ?? '');
+        const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
+        if (scope === 'global') {
+          store.saveGlobalTasteAnchors(markdown);
+        } else {
+          if (!camp) throw new Error('尚无激活剧目');
+          store.saveCampaignTasteAnchors(camp.id, markdown);
         }
-        if (action === 'read_snapshot') {
-          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
-          const filename = String(args.filename || '').trim();
-          if (!filename) throw new Error('filename 不能为空');
-          const snapshotContent = store.readArchiveSnapshot(camp.id, filename, activeBranch?.id);
-          return {
-            content: [{ type: 'text', text: snapshotContent }],
-            structuredContent: {
-              snapshotFilename: filename,
-              snapshotContent,
-            },
-          };
-        }
-        if (action === 'restore_snapshot') {
-          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
-          const filename = String(args.filename || '').trim();
-          if (!filename) throw new Error('filename 不能为空');
-          store.restoreArchiveSnapshot(camp.id, filename, activeBranch?.id);
-          invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
-          return {
-            content: [{ type: 'text', text: `restored:${filename}` }],
-            structuredContent: {
-              ...state,
-              toast: '已回滚当前分支档案至所选历史快照（原档案已自动备份）',
-            },
-          };
-        }
-        if (action === 'save_taste') {
-          const scope = args.scope === 'global' ? 'global' : 'campaign';
-          const markdown = String(args.markdown ?? '');
-          const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
-          if (scope === 'global') {
-            store.saveGlobalTasteAnchors(markdown);
-          } else {
-            if (!camp) throw new Error('尚无激活剧目');
-            store.saveCampaignTasteAnchors(camp.id, markdown);
-          }
-          invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: camp?.id, branchId: activeBranch?.id });
-          const toast =
-            scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
-          return {
-            content: [{ type: 'text', text: `saved_taste:${scope}` }],
-            structuredContent: { ...state, toast },
-          };
-        }
-        throw new Error(`Unsupported archive_ops action: ${action}`);
+        invalidateDataWarningsCache();
+        const state = buildStatePayload({ campaignId: camp?.id, branchId: activeBranch?.id });
+        const toast = scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
+        return {
+          content: [{ type: 'text', text: `saved_taste:${scope}` }],
+          structuredContent: { ...state, toast },
+        };
       }
 
       case 'rp_app_search_floors': {
@@ -2667,10 +2630,48 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 : {}),
               ...(existing?.avatarFile ? { avatarFile: existing.avatarFile } : {}),
               ...(existing?.sourcePath ? { sourcePath: existing.sourcePath } : {}),
+              ...(existing?.stMeta ? { stMeta: existing.stMeta } : {}),
+              ...('postRegex' in data && Array.isArray(data.postRegex)
+                ? { postRegex: data.postRegex as PostRegexRule[] }
+                : existing?.postRegex
+                  ? { postRegex: existing.postRegex }
+                  : {}),
+              ...('customCss' in data
+                ? data.customCss && typeof data.customCss === 'object' && !Array.isArray(data.customCss)
+                  ? { customCss: data.customCss as CustomCssBundle }
+                  : {}
+                : existing?.customCss
+                  ? { customCss: existing.customCss }
+                  : {}),
               importedAt: existing?.importedAt || new Date().toISOString(),
             };
             const saved = store.saveCard(nextCard);
+            if (typeof data.avatarBase64 === 'string' && data.avatarBase64.trim()) {
+              const cleanB64 = data.avatarBase64
+                .trim()
+                .replace(/^data:[^,]*;base64,/i, '')
+                .replace(/\s+/g, '');
+              const avatarBuf = Buffer.from(cleanB64, 'base64');
+              if (avatarBuf.length > 0 && avatarBuf.length <= 16 * 1024 * 1024) {
+                store.saveCardAvatar(saved.id, avatarBuf);
+                cachedAvatarsByCard.delete(saved.id);
+              }
+            }
             toast = existing ? `已保存角色卡「${saved.name}」` : `已新建角色卡「${saved.name}」`;
+            if (!existing && data.createCampaign === true) {
+              const newCamp = store.createCampaign({ name: saved.name, cardId: saved.id });
+              latestTurnBeaconEvent = null;
+              invalidateDataWarningsCache();
+              const state = buildStatePayload({ campaignId: newCamp.id });
+              return {
+                content: [{ type: 'text', text: `created_card_and_campaign:${newCamp.id}` }],
+                structuredContent: {
+                  ...state,
+                  focusTab: 'reader',
+                  toast: `已新建角色卡「${saved.name}」并创建激活剧目`,
+                },
+              };
+            }
           } else if (op === 'delete') {
             const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
             if (!targetId) throw new Error('删除角色卡时 id 不能为空');
@@ -2690,6 +2691,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             const saved = store.saveWorldbook({
               id: existing ? existing.id : wbId || sanitizeId(name, 'wb'),
               name,
+              ...('description' in data
+                ? typeof data.description === 'string' && data.description.trim()
+                  ? { description: data.description.trim() }
+                  : {}
+                : existing?.description
+                  ? { description: existing.description }
+                  : {}),
+              ...(existing?.stMeta ? { stMeta: existing.stMeta } : {}),
               ...(existing?.sourcePath ? { sourcePath: existing.sourcePath } : {}),
               importedAt: existing?.importedAt || new Date().toISOString(),
               entries: existing ? existing.entries : [],
@@ -2820,6 +2829,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 typeof data.useRegex === 'boolean'
                   ? data.useRegex
                   : existing?.useRegex ?? false,
+              ...(existing?.stExtra ? { stExtra: existing.stExtra } : {}),
             };
 
             if (existingIdx >= 0) {
@@ -2866,11 +2876,40 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 typeof data.outputContractChat === 'string'
                   ? data.outputContractChat
                   : existing?.outputContractChat ?? DEFAULT_CHAT_CONTRACT,
-              ...(existing?.quickActions ? { quickActions: existing.quickActions } : {}),
-              ...(existing?.preRules ? { preRules: existing.preRules } : {}),
-              ...(existing?.postExtractTags ? { postExtractTags: existing.postExtractTags } : {}),
-              ...(existing?.postRegex ? { postRegex: existing.postRegex } : {}),
-              ...(existing?.processorFile ? { processorFile: existing.processorFile } : {}),
+              ...('quickActions' in data && Array.isArray(data.quickActions)
+                ? { quickActions: data.quickActions as PresetQuickAction[] }
+                : existing?.quickActions
+                  ? { quickActions: existing.quickActions }
+                  : {}),
+              ...('preRules' in data && Array.isArray(data.preRules)
+                ? { preRules: data.preRules as PreRule[] }
+                : existing?.preRules
+                  ? { preRules: existing.preRules }
+                  : {}),
+              ...('postExtractTags' in data && Array.isArray(data.postExtractTags)
+                ? { postExtractTags: data.postExtractTags as PostExtractTagRule[] }
+                : existing?.postExtractTags
+                  ? { postExtractTags: existing.postExtractTags }
+                  : {}),
+              ...('postRegex' in data && Array.isArray(data.postRegex)
+                ? { postRegex: data.postRegex as PostRegexRule[] }
+                : existing?.postRegex
+                  ? { postRegex: existing.postRegex }
+                  : {}),
+              ...('processorFile' in data
+                ? typeof data.processorFile === 'string' && data.processorFile.trim()
+                  ? { processorFile: path.basename(data.processorFile.trim()) }
+                  : {}
+                : existing?.processorFile
+                  ? { processorFile: existing.processorFile }
+                  : {}),
+              ...('customCss' in data
+                ? data.customCss && typeof data.customCss === 'object' && !Array.isArray(data.customCss)
+                  ? { customCss: data.customCss as CustomCssBundle }
+                  : {}
+                : existing?.customCss
+                  ? { customCss: existing.customCss }
+                  : {}),
             };
 
             if ('commentLabel' in data) {
@@ -3026,17 +3065,27 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const base64Content = String(args.base64Content || '');
         const rawHint = typeof args.hintKind === 'string' ? args.hintKind : 'auto';
         const hintKind: UploadedAssetHintKind =
-          rawHint === 'card' || rawHint === 'worldbook' || rawHint === 'preset'
+          rawHint === 'card' ||
+          rawHint === 'worldbook' ||
+          rawHint === 'preset' ||
+          rawHint === 'chat' ||
+          rawHint === 'bundle'
             ? rawHint
             : 'auto';
 
         const parsed = parseUploadedBase64Asset({ filename, base64Content, hintKind });
         let toast = '';
+        let focusTab: 'reader' | undefined;
 
         if (parsed.kind === 'card') {
+          const existingSameId = store.getCard(parsed.card.id);
+          if (existingSameId && existingSameId.name !== parsed.card.name) {
+            parsed.card.id = store.ensureUniqueCardId(parsed.card.name);
+          }
           const card = store.saveCard(parsed.card);
           if (parsed.pngBuffer) {
             store.saveCardAvatar(card.id, parsed.pngBuffer);
+            cachedAvatarsByCard.delete(card.id);
           }
           toast = `已上传导入角色卡：${card.name}`;
           if (args.createCampaignIfCard !== false) {
@@ -3055,6 +3104,20 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
             });
           }
+        } else if (parsed.kind === 'chat') {
+          const res = importParsedStChatIntoStore(store, parsed.chat, {
+            ...(typeof args.cardId === 'string' && args.cardId.trim()
+              ? { cardId: args.cardId.trim() }
+              : {}),
+          });
+          latestTurnBeaconEvent = null;
+          focusTab = 'reader';
+          toast = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮续写上下文）`;
+        } else if (parsed.kind === 'bundle') {
+          const res = importCampaignBundle(store, parsed.bundle);
+          latestTurnBeaconEvent = null;
+          focusTab = 'reader';
+          toast = `已导入剧目备份包「${res.campaign.name}」（共 ${res.turnCount} 楼）`;
         } else {
           const preset = store.savePreset(parsed.preset);
           store.saveConfig({ activePresetId: preset.id });
@@ -3070,7 +3133,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const state = buildStatePayload({ forceCatalogRefresh: true });
         return {
           content: [{ type: 'text', text: toast }],
-          structuredContent: { ...state, toast },
+          structuredContent: {
+            ...state,
+            ...(focusTab ? { focusTab } : {}),
+            toast,
+          },
         };
       }
 
@@ -3078,19 +3145,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const kind = String(args.kind || '');
         const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
 
-        if (kind === 'campaign_markdown') {
+        const getCampaignTurns = () => {
           if (!camp) throw new Error('尚无激活的剧目可导出');
-          const card = camp.cardId ? store.getCard(camp.cardId) : null;
           const ancestry = activeBranch
             ? getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch })
             : null;
-          const turns = ancestry?.allAncestryTurns || [];
+          return ancestry?.allAncestryTurns || [];
+        };
+
+        if (kind === 'campaign_markdown') {
+          if (!camp) throw new Error('尚无激活的剧目可导出');
+          const card = camp.cardId ? store.getCard(camp.cardId) : null;
+          const turns = getCampaignTurns();
           const archive = store.getArchive(camp.id, activeBranch?.id);
           const { filename, markdown } = exportCampaignToMarkdown({
             campaign: camp,
             card,
             turns,
             archive,
+            branchLabel: activeBranch?.label,
             ...(typeof args.includeComments === 'boolean'
               ? { includeComments: args.includeComments }
               : {}),
@@ -3110,11 +3183,88 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
 
-        if (kind === 'card_png') {
+        if (kind === 'novel_txt' || kind === 'novel_md' || kind === 'novel_html') {
+          if (!camp) throw new Error('尚无激活的剧目可导出');
+          const card = camp.cardId ? store.getCard(camp.cardId) : null;
+          const turns = getCampaignTurns();
+          const format = kind === 'novel_txt' ? 'txt' : kind === 'novel_md' ? 'md' : 'html';
+          const chapterSize = toFiniteNumber(args.chapterSize);
+          const novel = exportCampaignToNovel({
+            campaign: camp,
+            card,
+            turns,
+            format,
+            includeUserActions: args.includeUserActions === true,
+            includeGreeting: args.includeGreeting !== false,
+            ...(chapterSize !== undefined ? { chapterSize } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: `exported:${novel.filename}` }],
+            structuredContent: {
+              kind,
+              filename: novel.filename,
+              mimeType: novel.mimeType,
+              content: novel.content,
+            },
+          };
+        }
+
+        if (kind === 'st_chat_jsonl') {
+          if (!camp) throw new Error('尚无激活的剧目可导出');
+          const card = camp.cardId ? store.getCard(camp.cardId) : null;
+          const turns = getCampaignTurns();
+          const jsonl = exportCampaignToStChatJsonl({
+            campaign: camp,
+            card,
+            turns,
+            includeOoc: args.includeOoc === true,
+          });
+          const safeName = (camp.name || 'chat').replace(/[\\/:*?"<>|]/g, '_').trim() || 'chat';
+          const filename = `${safeName}.jsonl`;
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind: 'st_chat_jsonl',
+              filename,
+              mimeType: 'application/x-ndjson;charset=utf-8',
+              content: jsonl,
+            },
+          };
+        }
+
+        if (kind === 'campaign_bundle') {
+          if (!camp) throw new Error('尚无激活的剧目可导出');
+          const bundle = exportCampaignBundle(store, camp.id);
+          const safeName = (camp.name || 'campaign').replace(/[\\/:*?"<>|]/g, '_').trim() || 'campaign';
+          const filename = `${safeName}.agytavern-bundle.json`;
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind: 'campaign_bundle',
+              filename,
+              mimeType: 'application/json;charset=utf-8',
+              content: JSON.stringify(bundle, null, 2) + '\n',
+            },
+          };
+        }
+
+        if (kind === 'card_png' || kind === 'card_json') {
           const targetCardId =
             (typeof args.cardId === 'string' && args.cardId.trim()) || camp?.cardId || '';
           const card = targetCardId ? store.getCard(targetCardId) : null;
           if (!card) throw new Error('未找到可导出的角色卡');
+          if (kind === 'card_json') {
+            const filename = `${sanitizeId(card.name, 'card')}.card.json`;
+            return {
+              content: [{ type: 'text', text: `exported:${filename}` }],
+              structuredContent: {
+                kind: 'card_json',
+                filename,
+                mimeType: 'application/json;charset=utf-8',
+                content: JSON.stringify(toStV2CardPayload(card), null, 2) + '\n',
+              },
+            };
+          }
           const basePng = store.getCardAvatarBuffer(card);
           const pngBuf = embedCardJsonIntoPng(basePng, card);
           const filename = `${sanitizeId(card.name, 'card')}.png`;
@@ -3129,7 +3279,75 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         }
 
+        if (kind === 'worldbook_json') {
+          const targetWbId = typeof args.worldbookId === 'string' ? args.worldbookId.trim() : '';
+          const wb = targetWbId ? store.getWorldbook(targetWbId) : null;
+          if (!wb) throw new Error('未找到可导出的世界书');
+          const filename = `${sanitizeId(wb.name, 'worldbook')}.worldbook.json`;
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind: 'worldbook_json',
+              filename,
+              mimeType: 'application/json;charset=utf-8',
+              content: JSON.stringify(exportWorldbookToStJson(wb), null, 2) + '\n',
+            },
+          };
+        }
+
+        if (kind === 'preset_native_json' || kind === 'preset_st_json') {
+          const cfg = store.getConfig();
+          const targetPresetId =
+            (typeof args.presetId === 'string' && args.presetId.trim()) ||
+            camp?.presetId ||
+            cfg.activePresetId ||
+            '';
+          const preset = targetPresetId ? store.getPreset(targetPresetId) : null;
+          if (!preset) throw new Error('未找到可导出的预设');
+          const obj =
+            kind === 'preset_st_json'
+              ? exportPresetToStJson(preset)
+              : exportPresetToNativeJson(preset);
+          const suffix = kind === 'preset_st_json' ? 'st-preset' : 'agytavern-preset';
+          const filename = `${sanitizeId(preset.name, 'preset')}.${suffix}.json`;
+          return {
+            content: [{ type: 'text', text: `exported:${filename}` }],
+            structuredContent: {
+              kind,
+              filename,
+              mimeType: 'application/json;charset=utf-8',
+              content: JSON.stringify(obj, null, 2) + '\n',
+            },
+          };
+        }
+
         throw new Error(`Unsupported export kind: ${kind}`);
+      }
+
+      case 'rp_app_check_update': {
+        const updateInfo = await checkForUpdates({
+          currentVersion: AGY_TAVERN_VERSION,
+          rootDir: store.rootDir,
+          cacheDir: store.dataDir,
+          force: Boolean(args.force),
+        });
+        return {
+          content: [{ type: 'text', text: `update:${updateInfo.status}:${updateInfo.latestVersion}` }],
+          structuredContent: { updateInfo },
+        };
+      }
+
+      case 'rp_app_apply_update': {
+        const releaseZipUrl =
+          typeof args.downloadZipUrl === 'string' ? args.downloadZipUrl.trim() : undefined;
+        const result = await applySafeUpdate({
+          rootDir: store.rootDir,
+          releaseZipUrl,
+        });
+        return {
+          content: [{ type: 'text', text: result.message }],
+          structuredContent: { updateResult: result },
+        };
       }
 
       default:

@@ -3,6 +3,8 @@ export interface ToastMsg {
   kind: 'info' | 'ok' | 'error';
 }
 
+export const UI_CLIENT_VERSION = '0.2.0';
+
 export type TabKey = 'reader' | 'setup' | 'logs';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
@@ -115,6 +117,37 @@ export interface LorebookEntry {
   useRegex?: boolean;
 }
 
+export interface CustomCssBundle {
+  shared?: string;
+  sidebar?: string;
+  turnBar?: string;
+}
+
+export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
+
+export interface UpdateCheckInfo {
+  status: 'update_available' | 'up_to_date' | 'offline';
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  downloadZipUrl?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  installMode: 'git' | 'prebuilt';
+  error?: string;
+}
+
+export interface ResolvedCustomCssPayload {
+  themePreset: BuiltinThemeId;
+  safeMode: boolean;
+  presetCss: string;
+  cardCss: string;
+  globalCss: string;
+  hasAnyCustomCss: boolean;
+}
+
 export interface FullCardAsset {
   id: string;
   name: string;
@@ -129,6 +162,8 @@ export interface FullCardAsset {
   creatorNotes: string;
   tags: string[];
   embeddedLorebook?: LorebookEntry[];
+  postRegex?: Array<{ name?: string; pattern: string; flags?: string; replacement: string }>;
+  customCss?: CustomCssBundle;
   avatarFile?: string;
   avatarDataUrl?: string | null;
 }
@@ -136,6 +171,7 @@ export interface FullCardAsset {
 export interface FullWorldbookAsset {
   id: string;
   name: string;
+  description?: string;
   entries: LorebookEntry[];
 }
 
@@ -153,6 +189,7 @@ export interface FullPresetAsset {
   postExtractTags?: Array<{ tag: string; title: string; defaultCollapsed?: boolean }>;
   postRegex?: Array<{ name?: string; pattern: string; flags?: string; replacement: string }>;
   processorFile?: string;
+  customCss?: CustomCssBundle;
 }
 
 export type InspectorState =
@@ -251,7 +288,13 @@ export interface StudioState {
     showLoreTriggerNotice?: boolean;
     branchSortOrder?: 'recent' | 'tree' | 'floors';
     cardSortOrder?: 'recent' | 'name' | 'imported';
-    enableLegacyManualCompact?: boolean;
+    themePreset?: BuiltinThemeId;
+    customCss?: CustomCssBundle;
+    customCssSafeMode?: boolean;
+    allowPresetCss?: boolean;
+    allowCardCss?: boolean;
+    allowedImageDomains?: string[];
+    autoCheckUpdates?: boolean;
   };
   campaigns: Array<{
     id: string;
@@ -331,6 +374,7 @@ export interface StudioState {
     tags?: string[];
     embeddedLoreCount: number;
     greetingsCount: number;
+    avatarKey?: string;
     avatarDataUrl?: string | null;
     importedAt?: string;
   }>;
@@ -381,9 +425,14 @@ export interface StudioState {
     cards: Array<{ name: string; relPath: string }>;
     worldbooks: Array<{ name: string; relPath: string }>;
     presets: Array<{ name: string; relPath: string }>;
+    chats?: Array<{ name: string; characterDir: string; relPath: string }>;
   };
   focusTab?: TabKey;
   toast?: string;
+  serverVersion?: string;
+  stateVersion?: string;
+  resolvedCss?: ResolvedCustomCssPayload;
+  effectiveAllowedImageDomains?: string[];
 }
 
 export interface McpToolResult {

@@ -20,6 +20,11 @@ if [[ ! -f /home/rp/.profile ]]; then
   cp /etc/skel/.profile /home/rp/.profile || true
 fi
 
+# Auto-build plugin bundle on first boot if user skipped host-side `npm run build`
+if [[ ! -f /workspace/AgyTavern/.plugin-dist/agy-tavern/plugin.json ]] && [[ -f /workspace/AgyTavern/package.json ]]; then
+  (cd /workspace/AgyTavern && npm install && npm run build) || true
+fi
+
 # Register AgyTavern as a container-global plugin (strictly inside Docker volume,
 # zero impact on host ~/.gemini/config/) so its global sidebar view & MCP server
 # load immediately upon SSH connect without waiting for a conversation to start.

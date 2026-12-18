@@ -593,7 +593,12 @@ describe('Data Guard & Campaign Radar Index', () => {
         { advanceArc: false },
       );
 
-      // Write global and campaign taste-anchors.md
+      // Write global and campaign taste-anchors.md + referenced processor stub
+      fs.writeFileSync(
+        path.join(store.dataDir, 'presets', 'studio.processor.mjs'),
+        'export default {};\n',
+        'utf8',
+      );
       fs.writeFileSync(path.join(store.dataDir, 'taste-anchors.md'), '全局文风锚点：克制留白。', 'utf8');
       fs.writeFileSync(
         path.join(store.dataDir, 'campaigns', camp.id, 'taste-anchors.md'),

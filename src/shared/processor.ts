@@ -118,12 +118,16 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const STRAY_COT_BLOCK_RE = /<(?:think|think_nya|thinking)\b[^>]*>[\s\S]*?<\/(?:think|think_nya|thinking)>/gi;
+
 export function applyPostRegexRules(
   draft: PostCommitDraft,
   rules: PostRegexRule[] | undefined,
 ): PostCommitDraft {
   if (!rules || rules.length === 0) return draft;
-  let game = draft.game;
+  // Strip any stray CoT blocks first so greedy card/preset regexes (e.g. MVU/UpdateVariable)
+  // can never match text inside thinking tags and accidentally swallow story prose.
+  let game = draft.game.replace(STRAY_COT_BLOCK_RE, '');
   let comment = draft.comment;
   for (const rule of rules) {
     if (!rule.pattern) continue;
@@ -131,7 +135,11 @@ export function applyPostRegexRules(
       const re = new RegExp(rule.pattern, rule.flags ?? 'g');
       const target = rule.target || 'game';
       if (target === 'game' || target === 'all') {
-        game = game.replace(re, rule.replacement ?? '');
+        const nextGame = game.replace(re, rule.replacement ?? '');
+        // Never allow a single regex rule to wipe non-empty story prose down to blank
+        if (game.trim().length === 0 || nextGame.trim().length > 0) {
+          game = nextGame;
+        }
       }
       if (target === 'comment' || target === 'all') {
         comment = comment.replace(re, rule.replacement ?? '');
@@ -338,7 +346,8 @@ export async function runPostCommitProcessor(params: {
 }): Promise<{ draft: PostCommitDraft; vars: Record<string, unknown> }> {
   const { store, campaign, card, preset, branchId } = params;
   let vars = store.getCampaignVars(campaign.id, branchId);
-  let draft = applyPostRegexRules(params.draft, preset?.postRegex);
+  const combinedRegex = [...(card?.postRegex || []), ...(preset?.postRegex || [])];
+  let draft = applyPostRegexRules(params.draft, combinedRegex);
   draft = applyPostExtractTagRules(draft, preset?.postExtractTags);
 
   const proc = await loadCompanionProcessor(store, preset);

@@ -157,7 +157,10 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     const camp = store.createCampaign({ name: '雾港夜巡', cardId: card.id });
 
     // 1. Arc 1 plays 3 floors on conv-arc1 with evolving varsSnapshots
-    const s1 = await runSessionStart({ conversationId: 'conv-arc1' }, tmpRoot);
+    const s1 = await runPreInvocation(
+      { conversationId: 'conv-arc1', invocationNum: 0, lastUserInput: '/rp-start' },
+      tmpRoot,
+    );
     const s1Text = (s1.injectSteps || []).map((x) => x.systemMessage.systemMessage).join('\n');
     expect(s1Text).toContain(`id:${camp.id}`);
     expect(s1Text).toContain('分支:main_arc1');
@@ -233,7 +236,10 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     expect(compMain.branch.id).toBe('main_arc2');
     expect(compMain.meta.pendingNextBranchId).toBe('main_arc2');
 
-    const s2 = await runSessionStart({ conversationId: 'conv-arc2' }, tmpRoot);
+    const s2 = await runPreInvocation(
+      { conversationId: 'conv-arc2', invocationNum: 0, lastUserInput: '/rp-start' },
+      tmpRoot,
+    );
     const s2Text = (s2.injectSteps || []).map((x) => x.systemMessage.systemMessage).join('\n');
     expect(s2Text).toContain('MAIN_ARC2_ARCHIVE');
     expect(s2Text).toContain('分支:main_arc2');
@@ -417,8 +423,11 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     expect(store.getArchive(camp.id, 'main_arc2')).toContain('MAIN_ARC2_ARCHIVE');
     expect(store.getArchive(camp.id, fork1Arc2.id)).toContain('FORK1_ARC2_ARCHIVE');
 
-    // Opening a brand-new conversation claims fork1Arc2 and injects FORK1_ARC2_ARCHIVE (not main_arc2!)
-    const sFork1Arc2 = await runSessionStart({ conversationId: 'conv-fork1-arc2' }, tmpRoot);
+    // Opening a brand-new conversation via /rp-start claims fork1Arc2 and injects FORK1_ARC2_ARCHIVE (not main_arc2!)
+    const sFork1Arc2 = await runPreInvocation(
+      { conversationId: 'conv-fork1-arc2', invocationNum: 0, lastUserInput: '/rp-start' },
+      tmpRoot,
+    );
     const sFork1Arc2Text = (sFork1Arc2.injectSteps || [])
       .map((x) => x.systemMessage.systemMessage)
       .join('\n');
@@ -503,7 +512,10 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
       importedAt: new Date().toISOString(),
     });
     const camp = store.createCampaign({ name: '茶馆闲谈', cardId: card.id });
-    await runSessionStart({ conversationId: 'conv-local-1' }, tmpRoot);
+    await runPreInvocation(
+      { conversationId: 'conv-local-1', invocationNum: 0, lastUserInput: '/rp-start' },
+      tmpRoot,
+    );
 
     // 1. /sessions -> local terminate + user_markdown jump link + short sealing systemMessage
     const resSessions = await runPreInvocation(

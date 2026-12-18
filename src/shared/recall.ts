@@ -1,5 +1,7 @@
 import type { RpMode, StoryTurn } from './types.js';
 
+export const MAX_SAFE_MCP_RECALL_CHARS = 3400;
+
 export type FloorCoord = number | [number, number];
 
 export interface RecallOptions {
@@ -14,7 +16,11 @@ export interface RecallOptions {
   contextWindow?: number;
   /** Default 12 */
   limit?: number;
-  /** Default 12000 */
+  /** Zero-based hit offset for paginating large result sets (default 0) */
+  offset?: number;
+  /** When true, render compact 1-line summary + brief excerpt per hit */
+  summaryOnly?: boolean;
+  /** Default 12000 (MCP rp_recall_floors caps at MAX_SAFE_MCP_RECALL_CHARS = 3400) */
   maxChars?: number;
 }
 
@@ -28,6 +34,10 @@ export interface RecallHit {
 export interface RecallResult {
   hits: RecallHit[];
   totalMatched: number;
+  totalCandidates: number;
+  offset: number;
+  hasMore: boolean;
+  nextOffset?: number;
   truncatedByBudget: boolean;
   usedChars: number;
   formattedText: string;
@@ -172,7 +182,7 @@ function compareTurnsChronological(a: StoryTurn, b: StoryTurn): number {
   return a.arc - b.arc || a.floor - b.floor || a.timestamp.localeCompare(b.timestamp);
 }
 
-function formatSingleHit(hit: RecallHit): string {
+function formatSingleHit(hit: RecallHit, summaryOnly = false): string {
   const { turn, score, reason, matchedTerms } = hit;
   const metaBits: string[] = [reason];
   if (reason === 'match') {
@@ -188,6 +198,15 @@ function formatSingleHit(hit: RecallHit): string {
   const starSuffix = turn.starred
     ? ` ⭐${turn.starNote ? ` ${turn.starNote}` : ''}`
     : '';
+
+  if (summaryOnly) {
+    const loc = turn.status?.location ? `[${turn.status.location}] ` : '';
+    const rawExcerpt = (turn.status?.summary || turn.game || turn.userMessage || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const excerpt = rawExcerpt.length > 180 ? `${rawExcerpt.slice(0, 179)}…` : rawExcerpt;
+    return `- **[Arc ${turn.arc} · #${turn.floor}]** (${metaBits.join(' | ')})${starSuffix}: ${loc}${excerpt || '(无文本)'}`;
+  }
 
   const lines: string[] = [
     `### [Arc ${turn.arc} · #${turn.floor}] (${metaBits.join(' | ')})${starSuffix}`,
@@ -243,6 +262,8 @@ export function recallFloorsHybrid(
   opts: RecallOptions = {},
 ): RecallResult {
   const limit = Math.max(1, opts.limit ?? 12);
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const summaryOnly = Boolean(opts.summaryOnly);
   const maxChars = Math.max(1, opts.maxChars ?? 12000);
   const query = (opts.query ?? '').trim();
   const hasQuery = query.length > 0;
@@ -272,6 +293,9 @@ export function recallFloorsHybrid(
     return {
       hits: [],
       totalMatched: 0,
+      totalCandidates: 0,
+      offset,
+      hasMore: false,
       truncatedByBudget: false,
       usedChars: 0,
       formattedText: '',
@@ -436,6 +460,9 @@ export function recallFloorsHybrid(
     return {
       hits: [],
       totalMatched,
+      totalCandidates: 0,
+      offset,
+      hasMore: false,
       truncatedByBudget: false,
       usedChars: 0,
       formattedText: '',
@@ -454,7 +481,7 @@ export function recallFloorsHybrid(
     .map(([scopedIdx, hit]) => ({
       scopedIdx,
       hit,
-      formatted: formatSingleHit(hit),
+      formatted: formatSingleHit(hit, summaryOnly),
     }));
 
   // Prioritize primary hits (match/coord by score desc, then chronological) before window hits
@@ -466,19 +493,25 @@ export function recallFloorsHybrid(
     return a.scopedIdx - b.scopedIdx;
   });
 
+  const totalCandidates = prioritized.length;
+  const pageSlice = offset > 0 ? prioritized.slice(offset) : prioritized;
+
   const admitted: CandidateEntry[] = [];
   let runningChars = 0;
   let truncatedByBudget = false;
+  const sep = summaryOnly ? '\n' : '\n\n';
+  const reserveFooterBudget = maxChars >= 240 ? 110 : 0;
+  const effectiveBudget = Math.max(1, maxChars - reserveFooterBudget);
 
-  for (const entry of prioritized) {
-    const sepCost = admitted.length > 0 ? 2 : 0; // '\n\n'
+  for (const entry of pageSlice) {
+    const sepCost = admitted.length > 0 ? sep.length : 0;
     const needed = sepCost + entry.formatted.length;
-    if (runningChars + needed <= maxChars) {
+    if (runningChars + needed <= effectiveBudget) {
       admitted.push(entry);
       runningChars += needed;
     } else if (admitted.length === 0) {
       // Always keep at least 1 hit, gracefully truncating if needed
-      const truncatedFormatted = truncateTextToBudget(entry.formatted, maxChars);
+      const truncatedFormatted = truncateTextToBudget(entry.formatted, effectiveBudget);
       admitted.push({ ...entry, formatted: truncatedFormatted });
       runningChars = truncatedFormatted.length;
       truncatedByBudget = true;
@@ -487,13 +520,28 @@ export function recallFloorsHybrid(
     }
   }
 
+  const hasMore = offset + admitted.length < totalCandidates;
+  const nextOffset = hasMore ? offset + admitted.length : undefined;
+
   // Restore chronological order (arc, floor)
   admitted.sort((a, b) => a.scopedIdx - b.scopedIdx);
-  const formattedText = admitted.map((e) => e.formatted).join('\n\n');
+  let formattedText = admitted.map((e) => e.formatted).join(sep);
+
+  if (hasMore && reserveFooterBudget > 0) {
+    const remaining = totalCandidates - (offset + admitted.length);
+    const footer = `\n\n[分页提示] 已展示 ${offset + 1}–${offset + admitted.length}/${totalCandidates} 条命中（剩余 ${remaining} 条）；传 offset: ${nextOffset} 查看下一页，或传 summaryOnly: true 浏览概览。`;
+    if (formattedText.length + footer.length <= maxChars) {
+      formattedText += footer;
+    }
+  }
 
   return {
     hits: admitted.map((e) => e.hit),
     totalMatched,
+    totalCandidates,
+    offset,
+    hasMore,
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
     truncatedByBudget,
     usedChars: formattedText.length,
     formattedText,

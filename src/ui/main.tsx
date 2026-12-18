@@ -6,7 +6,8 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
-import { RpMarkdown } from './markdown';
+import { RichPanelContent, RpMarkdown } from './markdown';
+import { applyLayeredCustomCssToDocument } from './html-panel';
 import { SetupTab } from './SetupTab';
 import { LogsTab } from './LogsTab';
 import {
@@ -18,6 +19,7 @@ import {
 import {
   isStudioState,
   substituteGreetingMacros,
+  UI_CLIENT_VERSION,
   type FullCardAsset,
   type FullPresetAsset,
   type FullWorldbookAsset,
@@ -26,7 +28,18 @@ import {
   type StudioState,
   type TabKey,
   type ToastMsg,
+  type UpdateCheckInfo,
 } from './ui-types';
+
+function toDispatchAction(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'rp_app_archive_ops' && args.action === 'save_taste') return 'save_taste';
+  return toolName.startsWith('rp_app_') ? toolName.slice('rp_app_'.length) : toolName;
+}
+
+function isMcpToolMismatchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /MCP error\s*-?7|tool\s+not\s+found|unknown\s+tool|rp_app_dispatch/i.test(msg);
+}
 
 function AgyTavernApp() {
   const appRef = useRef<App | null>(null);
@@ -52,10 +65,24 @@ function AgyTavernApp() {
   const [busy, setBusy] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [mcpMismatchNotice, setMcpMismatchNotice] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const didAutoUpdateCheckRef = useRef(false);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [unreadFloorNum, setUnreadFloorNum] = useState<number | null>(null);
   const [editingNoteTurnId, setEditingNoteTurnId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [amendComposer, setAmendComposer] = useState<{
+    mode: 'replace' | 'splice';
+    floor: number;
+    anchor: string;
+    instruction: string;
+  } | null>(null);
+  const [onboardingDragOver, setOnboardingDragOver] = useState(false);
+  const onboardingFileRef = useRef<HTMLInputElement | null>(null);
   const [userNameDraft, setUserNameDraft] = useState('User');
   const [userPersonaDraft, setUserPersonaDraft] = useState('');
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState('');
@@ -76,6 +103,7 @@ function AgyTavernApp() {
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [lorePopoverOpen, setLorePopoverOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [immersiveMode, setImmersiveMode] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [readerSearch, setReaderSearch] = useState('');
   const [readerStarredOnly, setReaderStarredOnly] = useState(false);
@@ -88,7 +116,16 @@ function AgyTavernApp() {
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
 
   const syncSigRef = useRef('');
+  const stateVersionRef = useRef('');
   const hasStateRef = useRef(false);
+  const avatarCacheRef = useRef<Map<string, { key: string; dataUrl: string | null }>>(new Map());
+  const avatarFetchInFlightRef = useRef(false);
+  const lastDraftSyncRef = useRef({
+    campId: '',
+    userName: 'User',
+    userPersona: '',
+    authorsNote: '',
+  });
   // Per-iframe isolated view context (prevents cross-tab branch clobbering across Antigravity's LRU aux_pane frames)
   const viewCtxRef = useRef<{ campaignId: string; branchId: string }>({
     campaignId: '',
@@ -183,9 +220,76 @@ function AgyTavernApp() {
       if (!isStudioState(next)) return;
       hasStateRef.current = true;
       setLoadPhase('ready');
+      if (next.serverVersion && next.serverVersion !== UI_CLIENT_VERSION) {
+        setMcpMismatchNotice(
+          `界面已更新至 v${UI_CLIENT_VERSION}，但后台 MCP 服务仍停留在 v${next.serverVersion}。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。`,
+        );
+      } else {
+        setMcpMismatchNotice(null);
+      }
 
-      const nextCampId = next.activeCampaign?.id || '';
-      const nextBranchId = next.activeBranch?.id || '';
+      if (next.stateVersion) {
+        stateVersionRef.current = next.stateVersion;
+      }
+
+      // Merge cached card avatars so lightweight polls (`omitCardListAvatars: true`) keep avatars intact
+      // and asynchronously fetch only newly added/changed card avatars.
+      const missingAvatarCardIds: string[] = [];
+      const mergedCards = (next.cards || []).map((c) => {
+        const key = c.avatarKey || '';
+        if (c.avatarDataUrl !== undefined) {
+          avatarCacheRef.current.set(c.id, { key, dataUrl: c.avatarDataUrl ?? null });
+          return c;
+        }
+        const cached = avatarCacheRef.current.get(c.id);
+        if (cached && cached.key === key) {
+          return { ...c, avatarDataUrl: cached.dataUrl };
+        }
+        if (key) {
+          missingAvatarCardIds.push(c.id);
+        }
+        return { ...c, avatarDataUrl: cached?.dataUrl ?? null };
+      });
+      const hydratedNext: StudioState = { ...next, cards: mergedCards };
+
+      if (missingAvatarCardIds.length > 0 && appRef.current && !avatarFetchInFlightRef.current) {
+        avatarFetchInFlightRef.current = true;
+        appRef.current
+          .callServerTool({
+            name: 'rp_app_dispatch',
+            arguments: { action: 'get_avatars', payload: { cardIds: missingAvatarCardIds } },
+          })
+          .then((res) => {
+            const avs = (res as McpToolResult)?.structuredContent?.avatars as
+              | Record<string, string | null>
+              | undefined;
+            if (!avs) return;
+            for (const c of hydratedNext.cards) {
+              if (c.id in avs) {
+                avatarCacheRef.current.set(c.id, { key: c.avatarKey || '', dataUrl: avs[c.id] ?? null });
+              }
+            }
+            setState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    cards: prev.cards.map((c) =>
+                      c.id in avs ? { ...c, avatarDataUrl: avs[c.id] ?? null } : c,
+                    ),
+                  }
+                : prev,
+            );
+          })
+          .catch(() => {
+            // ignore transient avatar fetch errors
+          })
+          .finally(() => {
+            avatarFetchInFlightRef.current = false;
+          });
+      }
+
+      const nextCampId = hydratedNext.activeCampaign?.id || '';
+      const nextBranchId = hydratedNext.activeBranch?.id || '';
 
       // Helper to snap ONLY this currently visible iframe to a newly focused branch
       const snapThisIframeTo = (
@@ -199,10 +303,13 @@ function AgyTavernApp() {
         viewCtxRef.current = { campaignId: targetCampId, branchId: targetBranchId };
         app
           .callServerTool({
-            name: 'rp_app_get_state',
+            name: 'rp_app_dispatch',
             arguments: {
-              ...(targetCampId ? { campaignId: targetCampId } : {}),
-              ...(targetBranchId ? { branchId: targetBranchId } : {}),
+              action: 'get_state',
+              payload: {
+                ...(targetCampId ? { campaignId: targetCampId } : {}),
+                ...(targetBranchId ? { branchId: targetBranchId } : {}),
+              },
             },
           })
           .then((res) => {
@@ -325,7 +432,6 @@ function AgyTavernApp() {
         liveTurnBr: next.liveTurnEvent?.branchId || '',
         branchSort: next.config?.branchSortOrder || 'recent',
         cardSort: next.config?.cardSortOrder || 'recent',
-        legacyCompact: Boolean(next.config?.enableLegacyManualCompact),
         campsSig: (next.campaigns || [])
           .map((c) => `${c.id}:${c.lastActiveAt || c.updatedAt || ''}`)
           .join(','),
@@ -372,22 +478,43 @@ function AgyTavernApp() {
         tasteGlobal: next.tasteAnchors?.global?.length || 0,
         tasteCamp: next.tasteAnchors?.campaign?.length || 0,
         dataWarnings: next.dataWarnings?.length || 0,
+        themePreset: next.config?.themePreset || 'auto',
+        safeMode: Boolean(next.config?.customCssSafeMode),
+        cssSig: `${next.resolvedCss?.globalCss?.length || 0}:${next.resolvedCss?.presetCss?.length || 0}:${next.resolvedCss?.cardCss?.length || 0}`,
       });
       if (isPoll && sig === syncSigRef.current) return;
       syncSigRef.current = sig;
-      setState(next);
+      setState(hydratedNext);
       if (!isPoll) {
-        if (next.focusTab) {
-          const ft = next.focusTab as string;
+        if (hydratedNext.focusTab) {
+          const ft = hydratedNext.focusTab as string;
           setTab(ft === 'reader' || ft === 'setup' || ft === 'logs' ? ft : 'setup');
         }
-        if (next.toast) showToast(next.toast, 'ok');
-        if (next.activeCampaign) {
-          setUserNameDraft(next.activeCampaign.userName || 'User');
-          setUserPersonaDraft(next.activeCampaign.userPersona || '');
-          setAuthorsNoteDraft(next.activeCampaign.authorsNote || '');
-          setKeepTailDraft(next.activeCampaign.keepTailTurns ?? 15);
-          setWarnKDraft(next.activeCampaign.warnTokenK ?? 110);
+        if (hydratedNext.toast) showToast(hydratedNext.toast, 'ok');
+        if (hydratedNext.activeCampaign) {
+          const ac = hydratedNext.activeCampaign;
+          const prevSync = lastDraftSyncRef.current;
+          const campSwitched = prevSync.campId !== ac.id;
+          const srvUserName = ac.userName || 'User';
+          const srvPersona = ac.userPersona || '';
+          const srvNote = ac.authorsNote || '';
+          if (campSwitched || srvUserName !== prevSync.userName) {
+            setUserNameDraft(srvUserName);
+          }
+          if (campSwitched || srvPersona !== prevSync.userPersona) {
+            setUserPersonaDraft(srvPersona);
+          }
+          if (campSwitched || srvNote !== prevSync.authorsNote) {
+            setAuthorsNoteDraft(srvNote);
+          }
+          lastDraftSyncRef.current = {
+            campId: ac.id,
+            userName: srvUserName,
+            userPersona: srvPersona,
+            authorsNote: srvNote,
+          };
+          setKeepTailDraft(ac.keepTailTurns ?? 15);
+          setWarnKDraft(ac.warnTokenK ?? 110);
         }
       }
     },
@@ -418,7 +545,7 @@ function AgyTavernApp() {
         'rp_app_get_state',
         'rp_app_update_campaign',
         'rp_app_toggle_floor_meta',
-        'rp_app_commit_archive',
+        'rp_app_save_taste',
         'rp_app_archive_ops',
         'rp_app_search_floors',
         'rp_app_export_asset',
@@ -434,9 +561,18 @@ function AgyTavernApp() {
 
       setBusy(true);
       try {
-        const res = (await app.callServerTool({ name, arguments: scopedArgs })) as McpToolResult;
+        const dispatchAction = toDispatchAction(name, scopedArgs);
+        const res = (await app.callServerTool({
+          name: 'rp_app_dispatch',
+          arguments: { action: dispatchAction, payload: scopedArgs },
+        })) as McpToolResult;
         if (res?.isError) {
           const msg = res.content?.[0]?.text || '服务器返回错误';
+          if (isMcpToolMismatchError(msg)) {
+            setMcpMismatchNotice(
+              '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
+            );
+          }
           showToast(msg.replace(/^Error:\s*/i, ''), 'error');
           return res;
         }
@@ -446,6 +582,11 @@ function AgyTavernApp() {
         }
         return res;
       } catch (err) {
+        if (isMcpToolMismatchError(err)) {
+          setMcpMismatchNotice(
+            '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
+          );
+        }
         showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
         return null;
       } finally {
@@ -486,13 +627,18 @@ function AgyTavernApp() {
             if (hasStateRef.current) return;
             try {
               const res = (await app.callServerTool({
-                name: 'rp_app_get_state',
-                arguments: {},
+                name: 'rp_app_dispatch',
+                arguments: { action: 'get_state', payload: {} },
               })) as McpToolResult;
               const sc = res?.structuredContent;
               if (isStudioState(sc)) applyIncomingState(sc);
             } catch (err) {
               setLoadPhase('error');
+              if (isMcpToolMismatchError(err)) {
+                setMcpMismatchNotice(
+                  '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
+                );
+              }
               showToast(`读取状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
             }
           }, 120);
@@ -517,13 +663,19 @@ function AgyTavernApp() {
       try {
         const curView = viewCtxRef.current;
         const res = (await app.callServerTool({
-          name: 'rp_app_get_state',
+          name: 'rp_app_dispatch',
           arguments: {
-            ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
-            ...(curView.branchId ? { branchId: curView.branchId } : {}),
+            action: 'get_state',
+            payload: {
+              ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
+              ...(curView.branchId ? { branchId: curView.branchId } : {}),
+              ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
+              omitCardListAvatars: true,
+            },
           },
         })) as McpToolResult;
         const sc = res?.structuredContent;
+        if (sc && (sc as { unchanged?: boolean }).unchanged === true) return;
         if (isStudioState(sc)) applyIncomingState(sc, true);
       } catch {
         // ignore transient poll errors
@@ -680,8 +832,8 @@ function AgyTavernApp() {
       setCollapsedBlocks({});
       try {
         const res = (await app.callServerTool({
-          name: 'rp_app_inspect_asset',
-          arguments: id ? { kind, id } : { kind },
+          name: 'rp_app_dispatch',
+          arguments: { action: 'inspect_asset', payload: id ? { kind, id } : { kind } },
         })) as McpToolResult;
         const sc = res?.structuredContent as { assetKind?: string; asset?: unknown } | undefined;
         if (sc?.assetKind === 'card' && sc.asset) {
@@ -755,6 +907,172 @@ function AgyTavernApp() {
     },
     [callTool],
   );
+
+  // Apply 3-layer custom CSS + built-in theme whenever state updates
+  useEffect(() => {
+    applyLayeredCustomCssToDocument(document, state?.resolvedCss || null);
+  }, [state?.resolvedCss]);
+
+  // Emergency Safe Mode hotkey (Ctrl+Shift+Alt+0) + Esc exits immersive mode
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.altKey && (e.key === '0' || e.code === 'Digit0')) {
+        e.preventDefault();
+        const nextSafe = !Boolean(state?.config?.customCssSafeMode);
+        void callTool('rp_app_update_campaign', {
+          action: 'update_ui_config',
+          customCssSafeMode: nextSafe,
+        });
+        showToast(
+          nextSafe
+            ? '🛡 已开启 CSS 安全模式，屏蔽所有自定义样式（再按 Ctrl+Shift+Alt+0 恢复）'
+            : '已退出 CSS 安全模式，自定义样式已恢复',
+          'info',
+        );
+        return;
+      }
+      if (e.key === 'Escape' && immersiveMode) {
+        setImmersiveMode(false);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [state?.config?.customCssSafeMode, immersiveMode, callTool, showToast]);
+
+  // Immune Shadow DOM Safe Mode rescue button (unbreakable even if user CSS sets `body * { display: none !important }`)
+  useEffect(() => {
+    const active = Boolean(
+      state?.resolvedCss?.hasAnyCustomCss || state?.config?.customCssSafeMode,
+    );
+    const HOST_ID = 'agy-safe-mode-shadow-host';
+    let host = document.getElementById(HOST_ID);
+    if (!active) {
+      if (host) host.remove();
+      return;
+    }
+    if (!host) {
+      host = document.createElement('div');
+      host.id = HOST_ID;
+      host.setAttribute('style', 'all: initial; position: fixed; left: 8px; bottom: 8px; z-index: 2147483647;');
+      document.body.appendChild(host);
+    }
+    const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    const isSafe = Boolean(state?.config?.customCssSafeMode);
+    shadow.replaceChildren();
+    const st = document.createElement('style');
+    st.textContent = `
+      button {
+        all: initial;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 11px;
+        line-height: 1;
+        padding: 5px 8px;
+        border-radius: 999px;
+        cursor: pointer;
+        border: 1px solid ${isSafe ? '#f59e0b' : 'rgba(217,168,108,0.35)'};
+        background: ${isSafe ? '#291f0d' : 'rgba(23,21,19,0.78)'};
+        color: ${isSafe ? '#fbbf24' : '#d9a86c'};
+        opacity: ${isSafe ? '0.96' : '0.45'};
+        transition: opacity 0.15s;
+      }
+      button:hover { opacity: 1; }
+    `;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = isSafe ? '🛡 安全模式 · 恢复 CSS' : '🛡';
+    btn.title = isSafe
+      ? '当前处于 CSS 安全模式，点击恢复自定义 CSS（Ctrl+Shift+Alt+0）'
+      : '自定义 CSS 生效中 — 若样式错乱点此一键进入安全模式（Ctrl+Shift+Alt+0）';
+    btn.addEventListener('click', () => {
+      void callTool('rp_app_update_campaign', {
+        action: 'update_ui_config',
+        customCssSafeMode: !isSafe,
+      });
+    });
+    shadow.append(st, btn);
+    return () => {
+      // keep host synced on next effect
+    };
+  }, [state?.resolvedCss?.hasAnyCustomCss, state?.config?.customCssSafeMode, callTool]);
+
+  const runUpdateCheck = useCallback(
+    async (force = false) => {
+      const app = appRef.current;
+      if (!app) return;
+      if (force) setCheckingUpdate(true);
+      try {
+        const res = (await app.callServerTool({
+          name: 'rp_app_dispatch',
+          arguments: { action: 'check_update', payload: { force } },
+        })) as McpToolResult;
+        const info = res?.structuredContent?.updateInfo as UpdateCheckInfo | undefined;
+        if (info) {
+          setUpdateInfo(info);
+          if (info.hasUpdate) setUpdateBannerDismissed(false);
+          if (force) {
+            if (info.hasUpdate) {
+              showToast(`发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）`, 'ok');
+            } else if (info.status === 'offline') {
+              showToast('当前无法连接 GitHub，跳过更新检查', 'info');
+            } else {
+              showToast(`当前已是最新版本 v${info.currentVersion}`, 'ok');
+            }
+          }
+        }
+      } catch {
+        if (force) showToast('检查更新失败（网络不可达）', 'error');
+      } finally {
+        if (force) setCheckingUpdate(false);
+      }
+    },
+    [showToast],
+  );
+
+  const runApplyUpdate = useCallback(async () => {
+    const app = appRef.current;
+    if (!app || applyingUpdate) return;
+    setApplyingUpdate(true);
+    try {
+      const res = (await app.callServerTool({
+        name: 'rp_app_dispatch',
+        arguments: {
+          action: 'apply_update',
+          payload: {
+            ...(updateInfo?.downloadZipUrl ? { downloadZipUrl: updateInfo.downloadZipUrl } : {}),
+          },
+        },
+      })) as McpToolResult;
+      const upd = res?.structuredContent?.updateResult as
+        | { ok?: boolean; message?: string; restartRequired?: boolean }
+        | undefined;
+      if (upd?.ok) {
+        showToast(upd.message || '更新完成，请重启 MCP 服务生效', 'ok');
+        setUpdateBannerDismissed(true);
+        if (upd.restartRequired) {
+          setMcpMismatchNotice(
+            upd.message || '已完成更新，请在 Plugins → Installed → MCP Servers 对 agy-tavern 点 Restart。',
+          );
+        }
+      } else {
+        showToast(upd?.message || '自动更新未完成，请手动前往 GitHub Releases 更新', 'error');
+      }
+    } catch (err) {
+      showToast(`更新失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setApplyingUpdate(false);
+    }
+  }, [applyingUpdate, updateInfo?.downloadZipUrl, showToast]);
+
+  // Non-blocking background update check once per session open (silently skips on network failure)
+  useEffect(() => {
+    if (!connected || !state || didAutoUpdateCheckRef.current) return;
+    didAutoUpdateCheckRef.current = true;
+    if (state.config.autoCheckUpdates === false) return;
+    const t = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 1200);
+    return () => window.clearTimeout(t);
+  }, [connected, Boolean(state), state?.config.autoCheckUpdates, runUpdateCheck]);
 
   const sendToChat = useCallback(
     async (text: string) => {
@@ -1073,11 +1391,11 @@ function AgyTavernApp() {
         return;
       }
 
-      // 1 / 2 / 3 / 4: quick-pick latest floor option
+      // Alt+1 / Alt+2 / Alt+3 / Alt+4: quick-pick latest floor option (Alt prevents accidental triggers)
       if (
         !e.ctrlKey &&
         !e.metaKey &&
-        !e.altKey &&
+        e.altKey &&
         !e.shiftKey &&
         (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4')
       ) {
@@ -1190,7 +1508,17 @@ function AgyTavernApp() {
   const loreAndVarsTotal = triggeredLore.length + campaignVarsCount;
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${immersiveMode ? 'immersive' : ''}`}>
+      {immersiveMode && (
+        <button
+          type="button"
+          className="immersive-exit-pill"
+          onClick={() => setImmersiveMode(false)}
+          title="退出沉浸阅读模式（也可按 Esc）"
+        >
+          ✕ 退出沉浸
+        </button>
+      )}
       <div className="topbar">
         <div className="brand">
           {camp ? (
@@ -1305,6 +1633,46 @@ function AgyTavernApp() {
         </button>
       </div>
 
+      {mcpMismatchNotice && (
+        <div className="toast-bar error">
+          <span>⚠️ {mcpMismatchNotice}</span>
+          <button className="icon-btn" onClick={() => setMcpMismatchNotice(null)}>
+            ×
+          </button>
+        </div>
+      )}
+
+      {updateInfo?.hasUpdate && !updateBannerDismissed && (
+        <div className="toast-bar ok" style={{ flexWrap: 'wrap' }}>
+          <span>
+            ✨ 发现新版本 <strong>v{updateInfo.latestVersion}</strong>（当前 v{updateInfo.currentVersion}）
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={applyingUpdate}
+              onClick={() => void runApplyUpdate()}
+              title="安全升级（严格保留 data/ 内全部角色卡与存档）"
+            >
+              {applyingUpdate ? '更新中…' : '一键更新'}
+            </button>
+            <a
+              className="btn sm"
+              href={updateInfo.releaseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ textDecoration: 'none' }}
+            >
+              查看日志
+            </a>
+            <button className="icon-btn" onClick={() => setUpdateBannerDismissed(true)} title="本次忽略">
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
       {toast && (
         <div className={`toast-bar ${toast.kind !== 'info' ? toast.kind : ''}`}>
           <span>{toast.text}</span>
@@ -1358,11 +1726,106 @@ function AgyTavernApp() {
               style={{ maxWidth: readerWidthPx }}
             >
               {!camp ? (
-                <div className="empty-state">
-                  <p>还没有激活的剧目。</p>
-                  <button className="btn primary" onClick={() => setTab('setup')}>
-                    前往「设定 & 导入」导入或新建角色卡
-                  </button>
+                <div className="panel-section onboarding-card">
+                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>✦ 欢迎来到 AgyTavern</h3>
+                    <span className="tag gold">3 步开玩</span>
+                  </div>
+                  <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.65 }}>
+                    无需折腾复杂配置——所有日常编程对话默认完全静默，只有你主动启动的 RP 对话才会接管。
+                  </p>
+
+                  <ol className="onboarding-steps">
+                    <li>
+                      <strong>导入角色卡</strong>：把 SillyTavern <code>.png</code> 角色卡（或 <code>.json</code> / <code>.jsonl</code> 聊天记录）直接拖进下方框内。
+                    </li>
+                    <li>
+                      <strong>开箱即用预设</strong>：已内置原生叙事预设（随时可在「设定 → 预设模块」微调或导入你的酒馆预设）。
+                    </li>
+                    <li>
+                      <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，点「▶ 在当前对话启动本剧目」即可开玩！
+                    </li>
+                  </ol>
+
+                  <div
+                    className={`upload-dropzone ${onboardingDragOver ? 'drag-over' : ''}`}
+                    role="button"
+                    tabIndex={0}
+                    style={{ marginTop: 10 }}
+                    onClick={() => onboardingFileRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onboardingFileRef.current?.click();
+                      }
+                    }}
+                    onDragEnter={(e) => {
+                      e.preventDefault();
+                      setOnboardingDragOver(true);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setOnboardingDragOver(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      setOnboardingDragOver(false);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setOnboardingDragOver(false);
+                      const file = e.dataTransfer.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        const raw = typeof reader.result === 'string' ? reader.result : '';
+                        const comma = raw.indexOf(',');
+                        void callTool('rp_app_upload_asset', {
+                          filename: file.name,
+                          base64Content: comma >= 0 ? raw.slice(comma + 1) : raw,
+                          hintKind: 'auto',
+                          createCampaignIfCard: true,
+                        });
+                      };
+                      reader.readAsDataURL(file);
+                    }}
+                  >
+                    <input
+                      ref={onboardingFileRef}
+                      type="file"
+                      accept=".png,.json,.jsonl,.txt"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          const raw = typeof reader.result === 'string' ? reader.result : '';
+                          const comma = raw.indexOf(',');
+                          void callTool('rp_app_upload_asset', {
+                            filename: file.name,
+                            base64Content: comma >= 0 ? raw.slice(comma + 1) : raw,
+                            hintKind: 'auto',
+                            createCampaignIfCard: true,
+                          });
+                        };
+                        reader.readAsDataURL(file);
+                        e.target.value = '';
+                      }}
+                    />
+                    <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)' }}>
+                      拖拽角色卡 .png / .json 到此处，或点击选择文件
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                      导入后自动建剧目并保留立绘、开场白与内嵌世界书
+                    </div>
+                  </div>
+
+                  <div className="row" style={{ marginTop: 10, justifyContent: 'flex-end', gap: 8 }}>
+                    <button className="btn sm" onClick={() => setTab('setup')}>
+                      手动新建角色卡 / 更多导入选项 →
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -1653,7 +2116,48 @@ function AgyTavernApp() {
                                 </div>
                               </div>
 
+                              <div className="typo-row">
+                                <span className="typo-label">主题</span>
+                                <div className="mode-pill">
+                                  {(
+                                    [
+                                      ['auto', '自动'],
+                                      ['dark-ink', '墨夜'],
+                                      ['warm-paper', '暖纸'],
+                                      ['clean-light', '浅白'],
+                                    ] as Array<[string, string]>
+                                  ).map(([tid, lbl]) => (
+                                    <button
+                                      key={tid}
+                                      type="button"
+                                      disabled={busy}
+                                      className={(state.config.themePreset || 'auto') === tid ? 'active' : ''}
+                                      onClick={() =>
+                                        callTool('rp_app_update_campaign', {
+                                          action: 'update_ui_config',
+                                          themePreset: tid,
+                                        })
+                                      }
+                                    >
+                                      {lbl}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
                               <div className="typo-divider" />
+
+                              <label className="check-label typo-check">
+                                <input
+                                  type="checkbox"
+                                  checked={immersiveMode}
+                                  onChange={(e) => {
+                                    setImmersiveMode(e.target.checked);
+                                    if (e.target.checked) setTypographyOpen(false);
+                                  }}
+                                />
+                                <span>沉浸阅读模式（隐藏顶栏，按 Esc 退出）</span>
+                              </label>
 
                               <label className="check-label typo-check">
                                 <input
@@ -1704,21 +2208,6 @@ function AgyTavernApp() {
                             </div>
                           )}
                         </div>
-
-                        {canSendMessage && Boolean(state.config.enableLegacyManualCompact) && (
-                          <button
-                            className={`btn sm ${meterPct >= 85 ? 'primary' : ''}`}
-                            disabled={busy || sendingChat}
-                            onClick={() =>
-                              sendToChat(
-                                '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
-                              )
-                            }
-                            title="旧版手动压缩：在当前热缓存会话中发起 /rp-compact 生成草案"
-                          >
-                            手动压缩
-                          </button>
-                        )}
                       </div>
                     </div>
 
@@ -1803,6 +2292,45 @@ function AgyTavernApp() {
                       </div>
                     )}
 
+                  {/* Previewing a different campaign/branch than active chat warning */}
+                  {state.liveTurnEvent &&
+                    (state.liveTurnEvent.campaignId !== camp.id ||
+                      (state.activeBranch && state.liveTurnEvent.branchId !== state.activeBranch.id)) &&
+                    Number.isFinite(Date.parse(state.liveTurnEvent.updatedAt)) &&
+                    Date.now() - Date.parse(state.liveTurnEvent.updatedAt) < 2 * 60 * 60 * 1000 && (() => {
+                      const liveCamp = state.campaigns.find((c) => c.id === state.liveTurnEvent?.campaignId);
+                      return (
+                        <div className="handoff-banner" style={{ marginBottom: 4 }}>
+                          <span>
+                            👀 当前正在预览「<strong>{camp.name}</strong>
+                            {state.activeBranch ? ` · ${state.activeBranch.label}` : ''}」，你最近发言的对话在「
+                            <strong>{liveCamp?.name || state.liveTurnEvent?.campaignId}</strong>」
+                          </span>
+                          <button
+                            type="button"
+                            className="btn sm primary"
+                            disabled={busy}
+                            onClick={() => {
+                              const ev = state.liveTurnEvent!;
+                              if (ev.campaignId !== camp.id) {
+                                void callTool('rp_app_update_campaign', {
+                                  action: 'switch',
+                                  campaignId: ev.campaignId,
+                                });
+                              } else {
+                                void callTool('rp_app_update_campaign', {
+                                  action: 'switch_branch',
+                                  branchId: ev.branchId,
+                                });
+                              }
+                            }}
+                          >
+                            切回正在玩的对话
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                   {/* Opening Greeting Card (#0) with Character Avatar */}
                   {showOpeningCard && (
                     <div
@@ -1825,26 +2353,41 @@ function AgyTavernApp() {
                             {state.activeCard?.name}
                           </span>
                         </div>
-                        {state.activeCard && state.activeCard.alternateGreetings.length > 0 && (
-                          <select
-                            disabled={busy}
-                            value={camp.greetingIndex || 0}
-                            onChange={(e) =>
-                              callTool('rp_app_update_campaign', {
-                                action: 'update',
-                                greetingIndex: Number(e.target.value),
-                              })
-                            }
-                            title="切换角色卡开场白（新开对话后生效）"
-                          >
-                            <option value={0}>开场白 #1（默认）</option>
-                            {state.activeCard.alternateGreetings.map((_, i) => (
-                              <option key={i + 1} value={i + 1}>
-                                开场白 #{i + 2}
+                        {state.activeCard && state.activeCard.alternateGreetings.length > 0 && (() => {
+                          const previewOf = (raw: string) => {
+                            const s = substituteGreetingMacros(
+                              raw || '',
+                              camp.userName,
+                              state.activeCard?.name,
+                            )
+                              .replace(/\s+/g, ' ')
+                              .trim();
+                            return s ? ` — ${s.slice(0, 22)}${s.length > 22 ? '…' : ''}` : '';
+                          };
+                          return (
+                            <select
+                              disabled={busy}
+                              value={camp.greetingIndex || 0}
+                              style={{ maxWidth: 260 }}
+                              onChange={(e) =>
+                                callTool('rp_app_update_campaign', {
+                                  action: 'update',
+                                  greetingIndex: Number(e.target.value),
+                                })
+                              }
+                              title="切换角色卡开场白（新开对话后生效）"
+                            >
+                              <option value={0}>
+                                开场白 #1（默认）{previewOf(state.activeCard.firstMessage)}
                               </option>
-                            ))}
-                          </select>
-                        )}
+                              {state.activeCard.alternateGreetings.map((ag, i) => (
+                                <option key={i + 1} value={i + 1}>
+                                  开场白 #{i + 2}{previewOf(ag)}
+                                </option>
+                              ))}
+                            </select>
+                          );
+                        })()}
                       </div>
                       <RpMarkdown
                         className="prose"
@@ -1856,17 +2399,37 @@ function AgyTavernApp() {
 
                   {allReaderTurns.length === 0 && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
-                      <h3>▶ 准备就绪：如何开始这一局</h3>
-                      <ol style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
-                        <li>确认上方开场白、世界书和预设都已选好（可在「设定 & 导入」微调）。</li>
+                      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                        <h3 style={{ margin: 0 }}>▶ 准备就绪：启动这一局</h3>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy || sendingChat}
+                          onClick={() => {
+                            const startCmd = `/rp-start ${camp.id}`;
+                            if (canSendMessage) {
+                              void sendToChat(startCmd);
+                            } else {
+                              void copyText(
+                                startCmd,
+                                `已复制「${startCmd}」— 请新建空白对话、切到 rp-director 后粘贴发送`,
+                              );
+                            }
+                          }}
+                        >
+                          {canSendMessage ? '▶ 在当前对话启动本剧目' : '📋 复制启动命令'}
+                        </button>
+                      </div>
+                      <ol style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
+                        <li>确认上方开场白、世界书和预设已选好（新建对话默认静默，不会污染你的日常编程对话）。</li>
                         <li>
-                          在左侧点击 <strong>New Conversation</strong> 开一条<strong>新对话</strong>（让 <code>SessionStart</code> 注入这张卡与世界书）。
+                          在左侧点击 <strong>New Conversation</strong> 开一条<strong>全新空白对话</strong>，把 Agent 切为 <strong><code>rp-director</code></strong>。
                         </li>
                         <li>
-                          在对话输入框左下角把 Agent 切换为 <strong><code>rp-director</code></strong>，选好模型，直接发送你的第一句行动或「开始吧」。
+                          点击上方 <strong>「▶ 在当前对话启动本剧目」</strong>（或在输入框发送 <code>/rp-start</code>）完成绑定并弹出 #0 开场白，随后即可正常游玩。
                         </li>
                         <li>
-                          正文将在主对话框逐字流式输出，并自动同步保留到本阅读器；临时场外交流直接发 <code>/ooc 你的话</code>，查历史对话发 <code>/sessions</code>。
+                          常用命令：<code>/ooc 你的话</code>（场外讨论）、<code>/sessions</code>（分支跳转）、<code>/compact</code>（原位压缩并自动无损重注）。
                         </li>
                       </ol>
                     </div>
@@ -2237,7 +2800,7 @@ function AgyTavernApp() {
                                       <div className="turn-panel-summary" style={{ cursor: 'default' }}>
                                         {panel.title}
                                       </div>
-                                      <RpMarkdown className="turn-panel-body" text={panel.content} />
+                                      <RichPanelContent className="turn-panel-body" text={panel.content} />
                                     </div>
                                   ) : (
                                     <details
@@ -2246,7 +2809,7 @@ function AgyTavernApp() {
                                       open={!panel.defaultCollapsed}
                                     >
                                       <summary className="turn-panel-summary">{panel.title}</summary>
-                                      <RpMarkdown className="turn-panel-body" text={panel.content} />
+                                      <RichPanelContent className="turn-panel-body" text={panel.content} />
                                     </details>
                                   ),
                                 )}
@@ -2256,50 +2819,187 @@ function AgyTavernApp() {
                               (showCommentByDefault ? (
                                 <div className="comment-box">
                                   <div className="comment-label">{commentHeading}</div>
-                                  <RpMarkdown text={viewingRev.comment} />
+                                  <RichPanelContent text={viewingRev.comment} />
                                 </div>
                               ) : (
                                 <details className="comment-box comment-details">
                                   <summary className="comment-label">{commentHeading}</summary>
                                   <div style={{ marginTop: 6 }}>
-                                    <RpMarkdown text={viewingRev.comment} />
+                                    <RichPanelContent text={viewingRev.comment} />
                                   </div>
                                 </details>
                               ))}
-                            {isLast && !isViewingOldRev && viewingRev.options.length > 0 && (
-                              <div className="options-list">
-                                {viewingRev.options.map((opt, oi) => (
-                                  <div key={oi} className="option-row">
-                                    <button
-                                      className="option-btn"
-                                      disabled={busy || sendingChat}
-                                      onClick={() => sendToChat(opt)}
-                                      title={
-                                        canSendMessage
-                                          ? `点击直接发送到所属对话${oi < 4 ? `（快捷键 ${oi + 1}）` : ''}；刚 Fork 完首轮建议点右侧「复制」`
-                                          : '点击复制此选项'
-                                      }
-                                    >
-                                      <span className="option-btn-text">
-                                        {oi < 4 && <kbd className="opt-kbd">{oi + 1}</kbd>}
-                                        <span>{opt}</span>
-                                      </span>
-                                      <span className="option-arrow">{canSendMessage ? '→' : '复制'}</span>
-                                    </button>
-                                    {canSendMessage && (
-                                      <button
-                                        type="button"
-                                        className="option-copy-btn"
-                                        title="复制此选项到剪贴板（Fork 后首轮可直接粘贴到新分支发送）"
-                                        onClick={() => void copyText(opt, '已复制选项文本')}
-                                      >
-                                        复制
-                                      </button>
-                                    )}
-                                  </div>
-                                ))}
+                            {isLast && !isViewingOldRev && (
+                              <div className="amend-bar">
+                                <button
+                                  type="button"
+                                  className={`btn sm ${amendComposer?.mode === 'replace' && amendComposer.floor === turn.floor ? 'primary' : ''}`}
+                                  disabled={busy || sendingChat}
+                                  title="让导演重写本楼正文（原地保留 v1/v2 修订历史，不增楼层）"
+                                  onClick={() =>
+                                    setAmendComposer((prev) =>
+                                      prev && prev.mode === 'replace' && prev.floor === turn.floor
+                                        ? null
+                                        : { mode: 'replace', floor: turn.floor, anchor: '', instruction: '' },
+                                    )
+                                  }
+                                >
+                                  ↻ 重写本楼
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`btn sm ${amendComposer?.mode === 'splice' && amendComposer.floor === turn.floor ? 'primary' : ''}`}
+                                  disabled={busy || sendingChat}
+                                  title="只修改本楼中某一段或某句，其余段落一字不动（保留修订历史）"
+                                  onClick={() =>
+                                    setAmendComposer((prev) =>
+                                      prev && prev.mode === 'splice' && prev.floor === turn.floor
+                                        ? null
+                                        : { mode: 'splice', floor: turn.floor, anchor: '', instruction: '' },
+                                    )
+                                  }
+                                >
+                                  ✂️ 局部改写
+                                </button>
+                                <span
+                                  className="amend-limit-hint"
+                                  title="受 Antigravity 宿主限制，插件无法改写历史气泡；完整回退或删楼请在左侧气泡点 Fork / Revert"
+                                >
+                                  彻底删楼/回退请用左侧 Fork·Revert
+                                </span>
                               </div>
                             )}
+                            {isLast &&
+                              !isViewingOldRev &&
+                              amendComposer &&
+                              amendComposer.floor === turn.floor && (
+                                <div className="amend-composer-box">
+                                  {amendComposer.mode === 'splice' && (
+                                    <label className="form-field" style={{ marginBottom: 6 }}>
+                                      <span>要修改的原句片段（锚点，直接复制本楼原文中的一句）</span>
+                                      <input
+                                        type="text"
+                                        value={amendComposer.anchor}
+                                        onChange={(e) =>
+                                          setAmendComposer({ ...amendComposer, anchor: e.target.value })
+                                        }
+                                        placeholder="粘贴本楼中你想改动的那一小段原句…"
+                                      />
+                                    </label>
+                                  )}
+                                  <label className="form-field">
+                                    <span>
+                                      {amendComposer.mode === 'replace'
+                                        ? '重写要求（留空则按原意换一种写法重写本楼）'
+                                        : '想改成什么样（必填）'}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={amendComposer.instruction}
+                                      onChange={(e) =>
+                                        setAmendComposer({ ...amendComposer, instruction: e.target.value })
+                                      }
+                                      placeholder={
+                                        amendComposer.mode === 'replace'
+                                          ? '例如：节奏慢一点，语气更克制，多写环境细节…'
+                                          : '例如：改成她没有立刻答应，而是先反问了一句…'
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Escape') setAmendComposer(null);
+                                      }}
+                                    />
+                                  </label>
+                                  <div className="row" style={{ justifyContent: 'flex-end', gap: 6, marginTop: 6 }}>
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => setAmendComposer(null)}
+                                    >
+                                      取消
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn sm primary"
+                                      disabled={
+                                        busy ||
+                                        sendingChat ||
+                                        (amendComposer.mode === 'splice' &&
+                                          (!amendComposer.anchor.trim() || !amendComposer.instruction.trim()))
+                                      }
+                                      onClick={() => {
+                                        const prompt =
+                                          amendComposer.mode === 'replace'
+                                            ? `[修订请求 · 整楼重写 #${turn.floor}] 请原地重写上一楼（#${turn.floor}）的正文${
+                                                amendComposer.instruction.trim()
+                                                  ? `，具体要求：${amendComposer.instruction.trim()}`
+                                                  : '，换一种更具画面感的写法重新演绎'
+                                              }。完成后务必调用 rp_commit_turn(amend: true, amendMode: "replace") 原地更新本楼，不要新增楼层。`
+                                            : `[修订请求 · 局部改写 #${turn.floor}] 请仅修改上一楼（#${turn.floor}）中「${amendComposer.anchor.trim()}」这一片段，其余段落保持原样。修改要求：${amendComposer.instruction.trim()}。请只输出修改后的片段并调用 rp_commit_turn(amend: true, amendMode: "splice", amendAnchor: ${JSON.stringify(amendComposer.anchor.trim())})。`;
+                                        setAmendComposer(null);
+                                        void sendToChat(prompt);
+                                      }}
+                                    >
+                                      {canSendMessage ? '发送修订指令' : '复制修订指令'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            {isLast && !isViewingOldRev && viewingRev.options.length > 0 && (() => {
+                              const isFreshForkZeroTurns = Boolean(
+                                state.activeBranch?.kind === 'fork' &&
+                                  state.activeBranch.forkedFromFloor !== undefined &&
+                                  turn.floor <= state.activeBranch.forkedFromFloor,
+                              );
+                              return (
+                                <div className="options-list">
+                                  {isFreshForkZeroTurns && (
+                                    <div className="fork-safe-tip">
+                                      🌿 当前为刚分叉的新分支（尚未有新楼层）。为防误发到旧分支，下方选项默认改为「复制」模式，粘贴到新分支输入框发送一轮后即恢复直发。
+                                    </div>
+                                  )}
+                                  {viewingRev.options.map((opt, oi) => (
+                                    <div key={oi} className="option-row">
+                                      <button
+                                        className="option-btn"
+                                        disabled={busy || sendingChat}
+                                        onClick={() =>
+                                          isFreshForkZeroTurns
+                                            ? void copyText(opt, '已复制选项文本，请粘贴到左侧新分支发送')
+                                            : void sendToChat(opt)
+                                        }
+                                        title={
+                                          isFreshForkZeroTurns
+                                            ? '刚 Fork 的新分支：点击复制选项，粘贴到新分支发送'
+                                            : canSendMessage
+                                              ? `点击直接发送到所属对话${oi < 4 ? `（快捷键 Alt+${oi + 1}）` : ''}`
+                                              : '点击复制此选项'
+                                        }
+                                      >
+                                        <span className="option-btn-text">
+                                          {oi < 4 && !isFreshForkZeroTurns && (
+                                            <kbd className="opt-kbd">Alt+{oi + 1}</kbd>
+                                          )}
+                                          <span>{opt}</span>
+                                        </span>
+                                        <span className="option-arrow">
+                                          {isFreshForkZeroTurns || !canSendMessage ? '复制' : '→'}
+                                        </span>
+                                      </button>
+                                      {canSendMessage && !isFreshForkZeroTurns && (
+                                        <button
+                                          type="button"
+                                          className="option-copy-btn"
+                                          title="复制此选项到剪贴板"
+                                          onClick={() => void copyText(opt, '已复制选项文本')}
+                                        >
+                                          复制
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            })()}
                           </>
                         )}
                           </div>
@@ -2363,6 +3063,11 @@ function AgyTavernApp() {
               showToast={showToast}
               setTab={setTab}
               readerWidthPx={readerWidthPx}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              applyingUpdate={applyingUpdate}
+              onCheckUpdate={() => void runUpdateCheck(true)}
+              onApplyUpdate={() => void runApplyUpdate()}
             />
           )}
 

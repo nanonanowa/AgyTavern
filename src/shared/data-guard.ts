@@ -117,6 +117,7 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
   }
 
   // 3. cards/*.json
+  const validCardIds = new Set<string>();
   const cardsDir = path.join(dataDir, 'cards');
   if (fs.existsSync(cardsDir)) {
     for (const name of fs.readdirSync(cardsDir).filter((f) => f.endsWith('.json')).sort()) {
@@ -130,6 +131,16 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
       }
       if (!isNonEmptyString(parsed.value.id)) {
         issues.push({ file: rel, severity: 'error', message: 'Card missing required "id" field' });
+      } else {
+        const expectedName = `${sanitizeId(parsed.value.id, 'card')}.json`;
+        validCardIds.add(parsed.value.id);
+        if (name !== expectedName) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: `Card filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+          });
+        }
       }
       if (!isNonEmptyString(parsed.value.name)) {
         issues.push({ file: rel, severity: 'error', message: 'Card missing required "name" field' });
@@ -143,6 +154,39 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
           severity: 'error',
           message: 'Card field "embeddedLorebook" must be an array',
         });
+      } else if (Array.isArray(parsed.value.embeddedLorebook)) {
+        for (const entry of parsed.value.embeddedLorebook) {
+          if (isPlainObject(entry) && entry.useRegex === true && Array.isArray(entry.keys)) {
+            for (const key of entry.keys) {
+              if (typeof key !== 'string' || !key.trim()) continue;
+              const m = key.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+              try {
+                new RegExp(m ? m[1] : key, m ? m[2] : 'i');
+              } catch {
+                issues.push({
+                  file: rel,
+                  severity: 'warn',
+                  message: `Invalid embedded lore regex key "${key}"`,
+                });
+              }
+            }
+          }
+        }
+      }
+      if (Array.isArray(parsed.value.postRegex)) {
+        for (const r of parsed.value.postRegex) {
+          if (isPlainObject(r) && typeof r.pattern === 'string' && r.pattern) {
+            try {
+              new RegExp(r.pattern, typeof r.flags === 'string' ? r.flags : 'g');
+            } catch {
+              issues.push({
+                file: rel,
+                severity: 'error',
+                message: `Invalid card postRegex pattern: ${r.pattern}`,
+              });
+            }
+          }
+        }
       }
       if (parsed.value.tags !== undefined && !Array.isArray(parsed.value.tags)) {
         issues.push({ file: rel, severity: 'warn', message: 'Card field "tags" should be an array' });
@@ -151,6 +195,7 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
   }
 
   // 4. worldbooks/*.json
+  const validWorldbookIds = new Set<string>();
   const wbDir = path.join(dataDir, 'worldbooks');
   if (fs.existsSync(wbDir)) {
     for (const name of fs.readdirSync(wbDir).filter((f) => f.endsWith('.json')).sort()) {
@@ -172,6 +217,16 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
           severity: 'error',
           message: 'Worldbook missing required "id" field',
         });
+      } else {
+        const expectedName = `${sanitizeId(parsed.value.id, 'wb')}.json`;
+        validWorldbookIds.add(parsed.value.id);
+        if (name !== expectedName) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: `Worldbook filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+          });
+        }
       }
       if (!isNonEmptyString(parsed.value.name)) {
         issues.push({
@@ -197,11 +252,29 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
             message: `Worldbook contains ${badCount} malformed entr${badCount === 1 ? 'y' : 'ies'} missing string "content"`,
           });
         }
+        for (const entry of parsed.value.entries) {
+          if (isPlainObject(entry) && entry.useRegex === true && Array.isArray(entry.keys)) {
+            for (const key of entry.keys) {
+              if (typeof key !== 'string' || !key.trim()) continue;
+              const m = key.match(/^\/([\s\S]+)\/([gimsuy]*)$/);
+              try {
+                new RegExp(m ? m[1] : key, m ? m[2] : 'i');
+              } catch {
+                issues.push({
+                  file: rel,
+                  severity: 'warn',
+                  message: `Invalid worldbook regex key "${key}"`,
+                });
+              }
+            }
+          }
+        }
       }
     }
   }
 
   // 5. presets/*.json
+  const validPresetIds = new Set<string>();
   const presetsDir = path.join(dataDir, 'presets');
   if (fs.existsSync(presetsDir)) {
     for (const name of fs.readdirSync(presetsDir).filter((f) => f.endsWith('.json')).sort()) {
@@ -223,6 +296,16 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
           severity: 'error',
           message: 'Preset missing required "id" field',
         });
+      } else {
+        const expectedName = `${sanitizeId(parsed.value.id, 'preset')}.json`;
+        validPresetIds.add(parsed.value.id);
+        if (name !== expectedName) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: `Preset filename "${name}" does not match sanitizeId(id) "${expectedName}"`,
+          });
+        }
       }
       if (!isNonEmptyString(parsed.value.name)) {
         issues.push({
@@ -247,6 +330,31 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
             severity: 'warn',
             message: `Preset contains ${badCount} malformed module${badCount === 1 ? '' : 's'} missing "id" or "name"`,
           });
+        }
+      }
+      if (isNonEmptyString(parsed.value.processorFile)) {
+        const procPath = path.join(presetsDir, path.basename(parsed.value.processorFile));
+        if (!fs.existsSync(procPath)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
+          });
+        }
+      }
+      if (Array.isArray(parsed.value.postRegex)) {
+        for (const r of parsed.value.postRegex) {
+          if (isPlainObject(r) && typeof r.pattern === 'string' && r.pattern) {
+            try {
+              new RegExp(r.pattern, typeof r.flags === 'string' ? r.flags : 'g');
+            } catch {
+              issues.push({
+                file: rel,
+                severity: 'error',
+                message: `Invalid preset postRegex pattern: ${r.pattern}`,
+              });
+            }
+          }
         }
       }
     }
@@ -312,6 +420,31 @@ export function validateDataDirectory(dataDir: string): DataIntegrityIssue[] {
                 severity: 'error',
                 message: 'Campaign meta field "activeWorldbookIds" must be an array',
               });
+            }
+            if (isNonEmptyString(parsed.value.cardId) && validCardIds.size > 0 && !validCardIds.has(parsed.value.cardId)) {
+              issues.push({
+                file: rel,
+                severity: 'warn',
+                message: `Campaign references missing cardId "${parsed.value.cardId}"`,
+              });
+            }
+            if (isNonEmptyString(parsed.value.presetId) && validPresetIds.size > 0 && !validPresetIds.has(parsed.value.presetId)) {
+              issues.push({
+                file: rel,
+                severity: 'warn',
+                message: `Campaign references missing presetId "${parsed.value.presetId}"`,
+              });
+            }
+            if (Array.isArray(parsed.value.activeWorldbookIds) && validWorldbookIds.size > 0) {
+              for (const wbId of parsed.value.activeWorldbookIds) {
+                if (typeof wbId === 'string' && wbId && !validWorldbookIds.has(wbId)) {
+                  issues.push({
+                    file: rel,
+                    severity: 'warn',
+                    message: `Campaign references missing worldbookId "${wbId}"`,
+                  });
+                }
+              }
             }
           }
         }

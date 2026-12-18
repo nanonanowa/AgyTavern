@@ -3,6 +3,16 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { applyLayeredCustomCssToDocument, renderRichContentInto } from './html-panel';
+
+interface ResolvedCustomCssPayload {
+  themePreset: string;
+  safeMode: boolean;
+  presetCss: string;
+  cardCss: string;
+  globalCss: string;
+  hasAnyCustomCss: boolean;
+}
 
 interface StoryPanel {
   key?: string;
@@ -55,6 +65,7 @@ interface TurnBarPayload {
   showCommentByDefault: boolean;
   showStatusBadge: boolean;
   commentLabel: string;
+  resolvedCss?: ResolvedCustomCssPayload;
 }
 
 const root = document.getElementById('root')!;
@@ -68,6 +79,8 @@ let busy = false;
 let sendingOptIdx: number | null = null;
 let editingNote = false;
 let noteDraft = '';
+let rewritingOpen = false;
+let rewriteDraft = '';
 let toastText = '';
 let toastErr = false;
 let toastTimer: number | undefined;
@@ -137,15 +150,18 @@ async function toggleMeta(patch: { starred?: boolean; starNote?: string }) {
   render();
   try {
     const res = await app.callServerTool({
-      name: 'rp_app_toggle_floor_meta',
+      name: 'rp_app_dispatch',
       arguments: {
-        ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
-        ...(payload.branchId || payload.turn.branchId
-          ? { branchId: payload.branchId || payload.turn.branchId }
-          : {}),
-        floor: payload.turn.floor,
-        turnId: payload.turn.id,
-        ...patch,
+        action: 'toggle_floor_meta',
+        payload: {
+          ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
+          ...(payload.branchId || payload.turn.branchId
+            ? { branchId: payload.branchId || payload.turn.branchId }
+            : {}),
+          floor: payload.turn.floor,
+          turnId: payload.turn.id,
+          ...patch,
+        },
       },
     });
     if ((res as { isError?: boolean })?.isError) {
@@ -237,6 +253,20 @@ function render() {
     payload.cacheHitRatePct !== null ? ` · 缓存 ${payload.cacheHitRatePct}%` : '';
   actions.appendChild(el('span', ctxCls, `${estK}k / ${warnK}k${cachePart}`));
 
+  const rewriteBtn = el(
+    'button',
+    rewritingOpen ? 'tb-btn on' : 'tb-btn',
+    '↻ 重写',
+  );
+  rewriteBtn.type = 'button';
+  rewriteBtn.disabled = busy || sendingOptIdx !== null;
+  rewriteBtn.title = '原地重写本楼正文（保留 v1/v2 历史）；完整回退/删楼请在对话气泡点 Fork / Revert';
+  rewriteBtn.addEventListener('click', () => {
+    rewritingOpen = !rewritingOpen;
+    render();
+  });
+  actions.appendChild(rewriteBtn);
+
   const starBtn = el(
     'button',
     turn.starred ? 'tb-btn on' : 'tb-btn',
@@ -251,6 +281,45 @@ function render() {
   actions.appendChild(starBtn);
   head.appendChild(actions);
   wrap.appendChild(head);
+
+  if (rewritingOpen) {
+    const rwRow = el('div', 'tb-note-row');
+    const inp = el('input', 'tb-note-input');
+    inp.type = 'text';
+    inp.value = rewriteDraft;
+    inp.placeholder = '重写要求（留空则直接换写法重写本楼，Enter 发送）…';
+    const submitRewrite = () => {
+      const dir = rewriteDraft.trim();
+      rewritingOpen = false;
+      rewriteDraft = '';
+      const prompt = `[修订请求 · 整楼重写 #${turn.floor}] 请原地重写上一楼（#${turn.floor}）的正文${
+        dir ? `，具体要求：${dir}` : '，换一种更具画面感的写法重新演绎'
+      }。完成后务必调用 rp_commit_turn(amend: true, amendMode: "replace") 原地更新本楼，不要新增楼层。`;
+      void sendText(prompt);
+    };
+    inp.addEventListener('input', () => {
+      rewriteDraft = inp.value;
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitRewrite();
+      else if (e.key === 'Escape') {
+        rewritingOpen = false;
+        render();
+      }
+    });
+    const sendBtn = el('button', 'tb-btn primary', canSendMessage ? '重写本楼' : '复制指令');
+    sendBtn.type = 'button';
+    sendBtn.addEventListener('click', submitRewrite);
+    const cancelBtn = el('button', 'tb-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => {
+      rewritingOpen = false;
+      render();
+    });
+    rwRow.append(inp, sendBtn, cancelBtn);
+    wrap.appendChild(rwRow);
+    window.setTimeout(() => inp.focus(), 0);
+  }
 
   // 2. Inline starNote row when starred
   if (turn.starred) {
@@ -305,20 +374,22 @@ function render() {
     wrap.appendChild(noteRow);
   }
 
-  // 3. Optional panels
+  // 3. Optional panels (supports Shadow DOM rich HTML status bars + Markdown)
   if (turn.panels && turn.panels.length > 0) {
     const panelsBox = el('div', 'tb-panels');
     for (const p of turn.panels) {
+      const bodyEl = el('div', 'tb-panel-body');
+      renderRichContentInto(bodyEl, p.content);
       if (p.collapsible === false) {
         const box = el('div', 'tb-panel');
         const h = el('div', 'tb-panel-head', p.title);
         h.style.cursor = 'default';
-        box.append(h, el('div', 'tb-panel-body', p.content));
+        box.append(h, bodyEl);
         panelsBox.appendChild(box);
       } else {
         const det = el('details', 'tb-panel');
         if (!p.defaultCollapsed) det.open = true;
-        det.append(el('summary', 'tb-panel-head', p.title), el('div', 'tb-panel-body', p.content));
+        det.append(el('summary', 'tb-panel-head', p.title), bodyEl);
         panelsBox.appendChild(det);
       }
     }
@@ -330,11 +401,15 @@ function render() {
     const label = turn.commentLabel || payload.commentLabel || '💬 导演备注';
     if (payload.showCommentByDefault === false) {
       const det = el('details', 'tb-panel');
-      det.append(el('summary', 'tb-panel-head', label), el('div', 'tb-panel-body', turn.comment));
+      const bodyEl = el('div', 'tb-panel-body');
+      renderRichContentInto(bodyEl, turn.comment);
+      det.append(el('summary', 'tb-panel-head', label), bodyEl);
       wrap.appendChild(det);
     } else {
       const box = el('div', 'tb-comment');
-      box.append(el('div', 'tb-comment-label', label), el('div', '', turn.comment));
+      const bodyEl = el('div', '');
+      renderRichContentInto(bodyEl, turn.comment);
+      box.append(el('div', 'tb-comment-label', label), bodyEl);
       wrap.appendChild(box);
     }
   }
@@ -391,16 +466,26 @@ function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal') {
   const branchId = payload.branchId || payload.turn.branchId;
   void app
     .callServerTool({
-      name: 'rp_app_focus_from_turn',
+      name: 'rp_app_dispatch',
       arguments: {
-        turnId: payload.turn.id,
-        floor: payload.turn.floor,
-        arc: payload.turn.arc,
-        ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
-        ...(branchId ? { branchId } : {}),
-        ...(payload.turn.conversationId ? { conversationId: payload.turn.conversationId } : {}),
-        reason,
+        action: 'focus_from_turn',
+        payload: {
+          turnId: payload.turn.id,
+          floor: payload.turn.floor,
+          arc: payload.turn.arc,
+          ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
+          ...(branchId ? { branchId } : {}),
+          ...(payload.turn.conversationId ? { conversationId: payload.turn.conversationId } : {}),
+          reason,
+        },
       },
+    })
+    .then((res) => {
+      const sc = (res as { structuredContent?: { resolvedCss?: ResolvedCustomCssPayload } })
+        ?.structuredContent;
+      if (sc?.resolvedCss) {
+        applyLayeredCustomCssToDocument(document, sc.resolvedCss);
+      }
     })
     .catch(() => {
       // ignore beacon errors silently
@@ -444,6 +529,9 @@ app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: { turnBar?: TurnBarPayload } })?.structuredContent;
   if (sc?.turnBar) {
     payload = sc.turnBar;
+    if (sc.turnBar.resolvedCss) {
+      applyLayeredCustomCssToDocument(document, sc.turnBar.resolvedCss);
+    }
     render();
     emitTurnBeacon('mount');
   }

@@ -1,171 +1,165 @@
 # AgyTavern
 
-基于 **Google Antigravity 原生插件体系**（Custom Agent + Local MCP Server + MCP App 侧边栏阅读器 + Lifecycle Hooks + Skills）打造的个人 RP Studio。支持**直接本机安装**，也提供可选的 **Docker + `sshd` 物理隔离环境**（适合希望把 RP 历史记录、登录态与日常开发窗口彻底分开的用户）。
+基于 **Google Antigravity 原生插件体系**（Custom Agent + Local MCP Server + MCP App 侧边栏阅读器 + Lifecycle Hooks + Skills）打造的沉浸式 RP Studio & 小说阅读器。
 
-## 核心特性
-
-1. **单会话满前缀缓存**：不每轮新开子智能体；`SessionStart` 一次性注入静态角色卡 + 常驻世界书 + 当前分支的 6 维活态导演档案 + 上次压缩保留的尾部原文；`PreInvocation` 仅在每轮 `invocationNum === 0` 时追加动态世界书（支持选择性逻辑、扫描深度、递归触发与去重）和紧凑格式锚点，不破坏前缀缓存。
-2. **双轨上下文压缩（手动 `/rp-compact` + 原位自动无损重注）**：
-   - **手动可控档（`/rp-compact`）**：上下文变长时随时触发（支持场景中途无痕断点），在当前热缓存会话中按 6 维活态导演档案模板（或预设专属模板）生成草案 → 侧边栏审改与 Diff 对照 → 确认压缩归档（保留最近 N 轮原文衔接 + 历史原楼层通过 `rp_recall_floors` 混合检索闪回）。
-   - **单对话原位压缩兜底（自动重注 + 可选 `/compact`）**：无论触发了原生自动压缩还是手动 `/compact`，`PreInvocation` 都会在检测到新 `CHECKPOINT` 后的下一轮**自动一次性原样重注**完整角色卡、预设规则、常驻世界书、持久化变量与最近 N 轮原文，避免静态设定与文风退化，且继续保持前缀缓存。
-3. **Git 式多分支 DAG 与分支独立压缩**：在任意历史压缩段、任意楼层点原生 **Fork** 均可无限分叉（支持 Fork 里再 Fork），每条分支拥有独立的压缩档案、快照、衔接尾段与状态变量，互不串线剧透；侧边栏按对话隔离视图，并结合内联 `turn-bar` 信标在切换对话或重启桌面端后自动对齐分支。
-4. **主对话流式输出 + 本地零模型斜杠命令**：正文直接在主对话框逐字流式输出并自动同步到右侧阅读器；`/ooc <内容>` 支持单轮场外讨论，`/ooc on|off`、`/theater`、`/sessions`（点击 `conversation://` 直跳历史分段/分支）均在 `PreInvocation` 本地直接渲染，零模型调用。
-5. **最小权限纯叙事 Agent & SillyTavern 资产兼容**：`rp-director` 禁用终端与全盘文件读写，仅授权 RP 相关 MCP 工具；支持直接拖入/上传或扫描导入 SillyTavern V2/V3 角色卡（PNG/JSON）、世界书与预设，以及导出 Markdown 剧情与 ST PNG 角色卡。
+> **为什么做 AgyTavern？**
+> 让你可以直接在 Antigravity Desktop 里像 SillyTavern 一样管理角色卡、世界书、预设、HTML 状态栏与多分支剧情，同时完整享受原生单会话 **97%+ 前缀缓存命中率**、引导式 **`/compact` 原位无损压缩**，以及**日常编程对话 100% 静默零干扰**。
 
 ---
 
-## 安装方式总览
+## 一、最快安装（3 选 1）
 
-| 方式 | 适合人群 | 特点 |
-| --- | --- | --- |
-| **方式一：本机直接安装** | 不想折腾 Docker、不在意共用账号与侧边栏历史的用户 | 只需 Node.js 20+，3 分钟跑起来，升级只需 `git pull && npm run build` |
-| **方式二：Docker + SSH 隔离部署** | 想把 RP 历史记录、登录态与日常开发窗口完全物理隔离的用户 | 独立 Ubuntu 容器与独立 `~/.gemini`，宿主机零污染 |
+### 方式 1：一句话让 Antigravity 自己帮你装（最省事）
 
----
+直接打开 Antigravity 任意普通对话，复制下面这句话发给它：
 
-## 方式一：本机直接安装（无需 Docker）
+> 请帮我安装 AgyTavern 插件：从 `https://github.com/nanonanowa/AgyTavern` 下载最新版本（或 `git clone` 到我常用的目录后运行 `npm install && npm run build`），然后执行 `node scripts/setup.mjs install` 把它安全合并注册到 `~/.gemini/config/plugins.json`（保留我原有的其他插件），完成后提醒我重启 Antigravity。
 
-### 前置条件
-- 已安装 **Node.js 20+** 与 **Google Antigravity Desktop App**。
+### 方式 2：零代码压缩包安装（推荐，无需跑 `npm install`）
 
-### 1. 克隆并构建插件包
+**前置条件**：电脑已安装 **Node.js 20+**（[官网下载 LTS](https://nodejs.org)）与 **Google Antigravity Desktop**。
+
+1. 前往 **[GitHub Releases](https://github.com/nanonanowa/AgyTavern/releases)** 下载最新的 `AgyTavern-vX.Y.Z.zip` 并解压到固定位置（例如 `D:\AgyTavern` 或 `~/AgyTavern`，路径尽量不要频繁移动，因为你的角色卡与存档会保存在同目录的 `data/` 文件夹内）；
+2. 运行一键安装器（自动将插件安全合并进 `~/.gemini/config/plugins.json`，自动备份原文件，不影响其他插件）：
+   - **Windows**：双击 **`install.bat`**
+   - **macOS**：双击 **`install.command`**（若提示未验证开发者，右键 → 打开，或在终端执行 `node scripts/setup.mjs install`）
+   - **Linux**：在解压目录终端执行 `node scripts/setup.mjs install`
+3. **完全重启 Antigravity Desktop**，左侧边栏就会出现 **Plugins → AgyTavern**！
+
+### 方式 3：从源码构建（适合开发者）
 
 ```bash
 git clone https://github.com/nanonanowa/AgyTavern.git
 cd AgyTavern
 npm install
 npm run build
+npm run setup
 ```
 
-构建完成后，会在仓库内生成自包含插件目录 `.plugin-dist/agy-tavern`（数据统一自动存放在本仓库的 `data/` 目录下，无需额外配置环境变量）。
-
-### 2. 注册插件到 Antigravity（二选一）
-
-> 请将下方路径中的 `/path/to/AgyTavern` 替换为你本机实际克隆的绝对路径（Windows 建议使用正斜杠，例如 `C:/Users/<你的用户名>/AgyTavern/.plugin-dist`）。
-
-#### 选项 A：全局注册（推荐，所有窗口均可用，左侧边栏 `Plugins` 直接出现）
-
-打开或新建 Antigravity 全局插件配置文件：
-- **macOS / Linux**：`~/.gemini/config/plugins.json`
-- **Windows**：`%USERPROFILE%\.gemini\config\plugins.json`
-
-写入（如果文件里已有其他 `entries`，只需往数组里追加这一项，不要覆盖原内容）：
-
-```json
-{
-  "entries": [
-    {
-      "path": "/path/to/AgyTavern/.plugin-dist"
-    }
-  ]
-}
-```
-
-#### 选项 B：仅在当前文件夹生效（不想在其他写代码的项目里看到插件）
-
-在 `AgyTavern` 仓库内新建 `.agents/plugins.json`（该文件已被 `.gitignore` 忽略），写入：
-
-```json
-{
-  "entries": [
-    {
-      "path": ".plugin-dist"
-    }
-  ]
-}
-```
-
-然后用 Antigravity Desktop 的 **Open Folder** 直接打开 `AgyTavern` 目录即可——只有打开这个项目时才会加载 AgyTavern。
-
-### 3. 开始游玩
-
-1. 打开（或刷新）Antigravity Desktop；
-2. 点击左侧边栏 **Plugins → AgyTavern**（或在对话右侧 `+ → Plugins → AgyTavern`）打开工作台，在 **「设定 & 导入 → 导入与导出」** 中直接上传/拖入 PNG 或 JSON 角色卡、世界书与预设并创建剧目；
-   - *可选*：如果你本机装了 SillyTavern，想直接一键扫描本地目录导入，可在系统环境变量中设置 `AGY_TAVERN_ST_DATA=/path/to/SillyTavern/data/default-user`（或把 `AgyTavern` 与 `SillyTavern` 放在同一父目录下会自动识别）。
-3. 新建一条对话，在输入框左下角把 Agent 切换为 **`rp-director`**，直接发第一句行动即可开始；
-4. 常用命令：`/ooc 你的话`（单轮场外讨论）、`/ooc on` / `/ooc off`（持久切换 OOC/剧场）、`/sessions`（列出分支树并点击直跳历史对话）、`/rp-compact`（触发上下文压缩）。
-
-### 日常更新（直接安装）
-
-```bash
-cd AgyTavern
-git pull
-npm install
-npm run build
-```
-
-构建完后，在 Antigravity Desktop 的 **Plugins → Installed → MCP Servers** 中对 `agy-tavern` 点一次 **Restart** 即可生效（`data/` 里的存档、角色卡与分支记录不会受影响）。
-
-> **提示**：直接安装会与日常 Antigravity 共享同一账号和左侧对话列表。若后续想彻底隔离，直接改用下面的方式二即可，原 `data/` 目录可无缝保留。
+> **卸载方法**：运行 `node scripts/setup.mjs uninstall` 即可安全移除注册项，**不会删除 `data/` 里的任何角色卡与存档**。
 
 ---
 
-## 方式二：Docker + SSH 物理隔离部署（可选）
+## 二、3 分钟快速开玩
 
-### 1. 启动隔离容器
+1. **导入角色卡**：点击 Antigravity 左侧边栏 **Plugins → AgyTavern**（或在对话右侧 `+ → Plugins → AgyTavern`），直接把 SillyTavern 的 **`.png` 角色卡原图**（或 `.json` 角色卡 / 世界书 / 预设 / `.jsonl` 酒馆聊天记录）拖入引导区。
+   - **内置开箱预设**：AgyTavern 自带原创 MIT 叙事预设（含 6 个可开关风格模块），导入卡即可直接玩；同时也支持直接拖入社区常见 ST 预设（如小猫之神等，复杂 EJS/正则预设可交给内置 `rp-studio-editor` 助手运行 `/port-preset` 精译）。
+2. **启动一局 RP（绝不污染你的日常编程对话！）**：
+   - 在左侧点 **New Conversation** 新建一条**空白对话**；
+   - 把输入框左下角 Agent 切换为 **`rp-director`**；
+   - 点击右侧 AgyTavern 里的 **「▶ 在当前对话启动本剧目」**（或直接在输入框发送 `/rp-start`），立即完成绑定并展示 `#0` 开场白！
+   - 所有**未主动启动**的普通对话均 100% 静默，完全不影响日常写代码或使用其他 Agent。
+3. **推荐模型与思考档位**：
+   - 推荐搭配主流长上下文旗舰模型，思考档位建议设在 **中档（Medium）** 或 **中低档**，在文笔沉浸感、人物一致性与指令遵循之间最均衡。
 
-容器会自动以全局插件方式注册 `/workspace/AgyTavern/.plugin-dist`，并把 `/home/rp/.gemini` 持久化在容器独立目录中，对宿主机零污染。如需配置本机代理、额外监听地址或只读挂载 SillyTavern 数据路径，可新建被 `.gitignore` 忽略的 `docker/.env` 或 `docker/docker-compose.override.yml`：
+---
+
+## 三、核心亮点与常用玩法
+
+### 1. 主对话流式直出 + 侧边沉浸阅读器
+- 正文直接在主对话框逐字流式输出，写完自动同步到右侧 AgyTavern 阅读器，并在楼下挂出轻量交互底栏（状态标签、HTML 状态栏面板、导演备注、标星批注、快捷行动选项、`↻ 重写`）。
+- 侧边栏自带 **3 套内置护眼主题**（墨夜暗调 / 暖纸书页 / 极简浅白 + 自动跟随宿主）、**沉浸无干扰阅读模式**（隐藏顶栏，`Esc` 退出）、以及快捷选项按键（`Alt+1~4`，防止误触）。
+
+### 2. 长局稳跑：引导式原生 `/compact` + 无损自动重注
+- 当上下文条接近提醒阈值时，在输入框输入 `/` 并**从菜单点选 `compact`**（可裸发 `/compact`，也可追加临时要求如 `/compact 保留密室线索`）：
+  1. 压缩前，`PreInvocation` 会自动注入 6 维活态导演档案规范、你的 ⭐ 收藏楼层批注与本局 OOC 共识，彻底告别编程模板跑偏与人设遗忘；
+  2. 压缩完成后，下一轮发言时插件会**一次性自动无损重注**完整角色卡、预设规则、常驻世界书、状态变量与最近 N 轮原文，并保持后续轮次 **97%+ 前缀缓存命中率**；
+  3. 更早的历史原楼层随时保留在本地，导演可按需用 `rp_recall_floors` 闪回原句，你也可以在「归档日志」随时检索。
+
+### 3. HTML 状态栏 + 三层自定义 CSS（带防误锁安全机制）
+- 角色卡与预设输出在 `panels` 中的 **HTML + `<style>` 状态栏**会通过 **Shadow DOM** 沙盒原汁原味渲染（自动剥离 `<script>` 与内联事件，样式不会污染外框）。
+- 在 **设定 & 导入 → 外观与 CSS** 中支持 **预设 < 角色卡 < 全局个人** 三层自定义 CSS，同时作用于右侧阅读器与每轮下方控制栏。
+- **防误锁保障**：保存新样式自动进入 **10 秒安全试运行倒计时**（超时未确认自动回滚），且随时可按 **`Ctrl+Shift+Alt+0`** 或点击左下角独立安全盾牌一键进入安全模式。
+- **外链图床白名单**：默认放行 `*.r2.dev`、`*.r2.cloudflarestorage.com`、`files.catbox.moe`、`cdn.jsdelivr.net`、`raw.githubusercontent.com`，支持在设置页自由增删自定义图片域名。
+
+### 4. SillyTavern 全资产互通 + 纯小说导出 + `rp-studio-editor`
+- **机械无损导入导出（零拒答、零 Token 消耗）**：
+  - 导入：ST V2/V3 PNG 角色卡（支持 `tEXt`/`zTXt`/`iTXt` 块，自动剥离头像大元数据防止立绘丢失）、JSON 角色卡、世界书（完整保留 4 路次关键词逻辑/递归/正则）、ST 预设、**SillyTavern `.jsonl` 聊天记录**、整局全量备份包；
+  - 导出：纯净小说（**单文件昼夜电子书 `.html`** / `.md` / `.txt`，自动清理思考标签与状态栏并智能分章）、完整 Markdown 对话归档、**SillyTavern `.jsonl` 聊天记录**、角色卡 PNG/JSON、世界书 JSON、预设原生/ST JSON、整局全量备份包。
+- **AI 精译与精修助手（`rp-studio-editor`）**：遇到带复杂 EJS / MVU 变量脚本 / 复杂正则的酒馆预设与角色卡，切到内置 Agent **`rp-studio-editor`** 运行 `/port-preset`、`/port-card`、`/migrate-chat` 或 `/export-novel`，自动调用本地 `scripts/studio-cli.mjs` 完成结构拆解、规则移植、干跑验证与文学润色！
+
+### 5. 常用斜杠命令与操作边界（坦诚说明）
+| 命令 / 操作 | 作用 |
+| --- | --- |
+| `/rp-start` | 在全新空白对话（或懒加载唤醒后的首轮）绑定并启动当前剧目 |
+| `/ooc <内容>` | 单轮场外讨论（零切模式，讨论完自动回到剧场）；`/ooc on\|off` 持久切换 |
+| `/sessions` | 零模型调用，直接在聊天框输出可点击的 `conversation://` 分支直跳清单 |
+| `/compact` | 触发引导式原生上下文压缩（需从 `/` 菜单点选） |
+| `↻ 重写本楼` / `✂️ 局部改写` | 原地重写或局部微调最新一楼正文，自动保留 `v1/v2` 版本对比 |
+| **彻底删楼 / 回退到更早楼层** | 受 Antigravity 宿主限制，插件无法直接修改历史气泡；请直接在左侧对应气泡点击原生 **Fork / Revert**，右侧分支树会自动发现并同步每条分支的独立剧情与状态变量 |
+
+---
+
+## 四、自动更新与数据安全
+
+- 侧边栏打开时会在后台异步检查一次 GitHub Releases（超时 **3.5 秒**即静默跳过，绝不阻塞离线或弱网启动；可在 **设定 → 外观与 CSS → 版本与更新** 中随时关闭或手动检查）。
+- 支持**一键安全更新**（Git 源码安装自动 `git pull && npm run build`，压缩包安装自动拉取官方 Release 覆盖运行文件），**严格不触碰 `data/` 目录**。
+
+### 隐私与权限声明
+- **零遥测、零广告、纯本地存储**：所有角色卡、世界书、对话与档案均明文保存在本地 `data/` 目录，代码 MIT 开源无混淆。
+- **最小权限隔离**：游玩用 Agent `rp-director` 禁用全部文件读写与终端工具（`tools: []`），仅能调用 9 个 RP 专用 MCP 工具。
+- **外部网络说明**：仅在以下两处按需发起只读请求：① 可关闭的 GitHub Releases 版本检查（`api.github.com`）；② 渲染角色卡/状态栏内作者外链图片时的白名单图床域名。
+- **合规提示**：AgyTavern 仅为单用户本地 Antigravity 插件，不提供中转、反代或共享账号服务；请遵守 Google Antigravity 服务条款并仅在个人正当用途下使用。
+
+---
+
+## 五、进阶部署选项
+
+<details>
+<summary>选项 A：仅在单个文件夹内生效（工作区懒加载模式）</summary>
+
+如果你不希望在全局 Antigravity 窗口里看到 AgyTavern，可以改为仅在 `AgyTavern` 文件夹内注册：
+
+```bash
+node scripts/setup.mjs install --workspace
+```
+
+之后用 Antigravity 的 **Open Folder** 打开 `AgyTavern` 文件夹即可。
+> **提示**：Antigravity 对工作区级插件采用懒加载机制，新对话发送第一句前侧边栏可能暂不可见；只需在新对话切到 `rp-director` 并发送 `/rp`（零模型消耗唤醒插件），再点侧边栏启动或发 `/rp-start` 即可。
+
+</details>
+
+<details>
+<summary>选项 B：Docker + SSH 物理隔离部署（彻底分离 RP 历史与工作窗口）</summary>
+
+如果你希望把 RP 历史记录、登录态与日常开发窗口完全物理隔离，可使用内置 `docker/` 环境（宿主机 `~/.gemini` 零污染）：
 
 ```bash
 cd docker
 docker compose up -d --build
 ```
 
-### 2. 本地 SSH 配置示例
-
-在运行 Antigravity Desktop App 的本地电脑上添加一段 SSH Host（按你的实际连接方式二选一）：
+容器启动时若 `.plugin-dist` 不存在会自动构建，并在容器内以全局插件方式注册。随后在本机 SSH 配置中添加：
 
 ```sshconfig
-# 方式 A：直接连本机或目标主机端口
 Host agy-rp
   HostName <your-docker-host>
   Port 2222
   User rp
   IdentityFile "~/.ssh/<your-key>"
   ForwardAgent no
-
-# 方式 B：复用已有 SSH 跳板主机（可选）
-# Host agy-rp
-#   HostName 127.0.0.1
-#   Port 2222
-#   User rp
-#   ProxyJump <your-jump-host>
-#   IdentityFile "~/.ssh/<your-key>"
-#   HostKeyAlias agy-rp-docker
-#   CheckHostIP no
-#   ForwardAgent no
 ```
 
-然后在 Antigravity Desktop App 中：
-1. 点击左侧 **Create New Project → SSH Host…**（或 `Ctrl/Cmd + Shift + P` → **Connect to SSH Host…**），选择 **`agy-rp`**；
-2. 弹出独立远程窗口后完成登录（与日常开发窗口完全隔离）；
-3. 左侧边栏 **Plugins → AgyTavern** 可直接打开全屏工作台导入角色卡、世界书与预设并选好开场白；
-4. 新建对话，切换自定义 Agent **`rp-director`**，展开右侧 `+ → Plugins → AgyTavern` 即可开始游玩。
+在 Antigravity Desktop 中通过 **Connect to SSH Host… → `agy-rp`** 连接，即可在完全独立的远程窗口中畅玩。如需只读挂载本机 SillyTavern 目录，可创建被 `.gitignore` 忽略的 `docker/docker-compose.override.yml`。
+
+</details>
+
+<details>
+<summary>选项 C：连接本机 SillyTavern 目录只读扫描</summary>
+
+若你电脑上已有 SillyTavern，可设置环境变量 `AGY_TAVERN_ST_DATA=/path/to/SillyTavern/data/default-user`（或把 `AgyTavern` 与 `SillyTavern` 放在同一父目录下），即可在「导入与导出」页底部一键只读扫描导入角色卡、世界书、预设与历史聊天记录。
+
+</details>
 
 ---
 
-## 单对话原位压缩（实验性 `/compact`，可选）
-
-如果你不想每次压缩后手动审阅档案并新开对话，可以在**独立的 RP 工作区或 Docker 容器**中启用工作区局部的 `/compact` 入口：
-
-```bash
-npm run compact:enable    # 仅在当前仓库 .agents/skills/compact/ 生成局部技能（已加入 .gitignore）
-# 如需关闭：
-npm run compact:disable
-```
-
-- **推荐用法（裸 `/compact`）**：输入 `/` 后**从菜单点选 `compact`** 直接发送（纯手打文本不会触发）。`PreInvocation` 会在原生压缩启动前自动注入当前预设的 6 维 RP 压缩规范、⭐ 收藏楼层与 OOC 共识表；压缩完成后直接停住，你在下一轮正常继续游玩时，插件会自动一次性无损重注完整角色卡、预设规则、常驻世界书、持久化变量与最近 N 轮原文。
-- **附带临时叮嘱（模式 2）**：从 `/` 菜单点选 `compact` 后可追加专项保留/丢弃指令（如 `/compact 保留某关键线索，丢弃刚才那段试错`），压缩完会自动简短确认，下一轮同样无损重注完整设定。
-- **注意**：该入口依赖宿主运行时行为（已实测可用，但仍属实验特性），且**严禁手动复制到全局 `~/.gemini` 技能目录**，以免与其他编程 Agent 的内置 `/compact` 冲突。需要可审阅、可编辑、可 Diff 对照的独立压缩档案时，随时可继续使用 `/rp-compact`。
-
----
-
-## 构建与测试
+## 开发与测试
 
 ```bash
 npm install
-npm run build
-npm test
-# 可选：通过命令行导入指定的 SillyTavern OpenAI 预设 JSON
-npm run import:preset -- /path/to/preset.json
+npm test              # 运行全套单元测试
+npm run build         # 编译服务端、前端单文件 UI 并生成零依赖 .plugin-dist/
+npm run pack:release  # 打包零构建 Release ZIP 到 release-out/
 ```
+
+License: [MIT](./LICENSE)

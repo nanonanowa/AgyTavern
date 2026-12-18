@@ -7,6 +7,8 @@ import {
   splitIntoHookChunks,
 } from '../shared/prompt-engine.js';
 import {
+  extractOocExcerptsFromTranscript,
+  inspectTranscriptForStartEligibility,
   readTranscriptTelemetry,
   sanitizeHostUserMessage,
   stripLeadingMentionsForCommand,
@@ -17,30 +19,49 @@ import {
   getBranchAncestryTurns,
   resolveOrRegisterConversationBranch,
 } from '../shared/branch-engine.js';
+import {
+  bindConversationAndBuildSessionStart,
+  type HookInjectStep,
+} from '../shared/session-binder.js';
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
+import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
-interface PreInvocationPayload {
+export interface PreInvocationPayload {
   conversationId?: string;
   invocationNum?: number;
   lastUserInput?: string;
   transcriptPath?: string;
 }
 
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+function parseRpStartArgs(
+  rawRest: string,
+  store: TavernStore,
+): { campaignId?: string; firstAction: string } {
+  const trimmed = rawRest.trim();
+  if (!trimmed) return { firstAction: '' };
+
+  const campaigns = store.listCampaigns();
+  const campIds = new Set(campaigns.map((c) => c.id));
+  const match = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (match) {
+    const firstTok = match[1].trim();
+    const rest = (match[2] || '').trim();
+    if (campIds.has(firstTok)) {
+      return { campaignId: firstTok, firstAction: rest };
+    }
+    const byName = campaigns.find((c) => c.name === firstTok);
+    if (byName) {
+      return { campaignId: byName.id, firstAction: rest };
+    }
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return { firstAction: trimmed };
 }
 
 export async function runPreInvocation(
   payload: PreInvocationPayload,
   workspaceRoot?: string,
 ): Promise<{
-  injectSteps?: Array<{
-    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
-  }>;
+  injectSteps?: HookInjectStep[];
   terminationBehavior?: string;
 }> {
   // Strictly gate on invocationNum === 0 so follow-up calls after tool results are never duplicated
@@ -52,21 +73,137 @@ export async function runPreInvocation(
   const cfg = store.getConfig();
   const state = store.getHookState();
 
-  // Resolve exact campaign + branch for THIS conversation (auto-detects Forks across ANY historical arc!)
+  const rawInput = String(payload.lastUserInput || '');
+  const input = sanitizeHostUserMessage(rawInput);
+  // Strip leading host quote/mention chips (e.g. `@[Quote]/ooc ...`) when matching slash commands
+  const cmdInput = stripLeadingMentionsForCommand(input);
+
+  // 1. Local zero-model workspace lazy-load wakeup command: /rp or /rp-open
+  if (/^\/(rp|rp-open)$/i.test(cmdInput)) {
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown:
+                '✦ **AgyTavern 插件已唤醒** — 现在可以点击右侧 `+ → Plugins → AgyTavern` 选好角色卡并点 **「▶ 在当前对话启动本剧目」**，或直接发送 `/rp-start` 立刻开演。',
+            },
+          },
+        },
+      ],
+      terminationBehavior: 'terminate',
+    };
+  }
+
+  // 2. Explicit session start command: /rp-start [campaignId] [optional first action]
+  // Strictly allowed ONLY in brand-new empty conversations (or 1-turn rp-director standby wakeups).
+  let startupInjectSteps: HookInjectStep[] = [];
+  let effectiveStartAction: string | null = null;
+  const rpStartMatch = cmdInput.match(/^\/rp-start(?:\s+([\s\S]*))?$/i);
+  if (rpStartMatch) {
+    const existingBound = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: payload.conversationId,
+      transcriptPath: payload.transcriptPath,
+      hookState: state,
+      allowFallback: false,
+    });
+    if (existingBound) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: '',
+              metadata: {
+                user_markdown: `⚠️ **当前对话已绑定剧目「${existingBound.campaign.name}」**（${existingBound.branch.label}）。如需开玩新剧目或新角色卡，请先点击左侧 **New Conversation** 新建一条空白对话。`,
+              },
+            },
+          },
+        ],
+        terminationBehavior: 'terminate',
+      };
+    }
+
+    const eligibility = inspectTranscriptForStartEligibility(
+      payload.transcriptPath,
+      payload.conversationId,
+    );
+    if (!eligibility.eligible) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: '',
+              metadata: {
+                user_markdown:
+                  '⚠️ **仅支持在全新空白对话中启动剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **New Conversation** 新建空白对话，切到 `rp-director` 后再点 **「▶ 在当前对话启动本剧目」** 或发送 `/rp-start`。',
+              },
+            },
+          },
+        ],
+        terminationBehavior: 'terminate',
+      };
+    }
+
+    const { campaignId: reqCampId, firstAction } = parseRpStartArgs(
+      rpStartMatch[1] || '',
+      store,
+    );
+    const bound = await bindConversationAndBuildSessionStart({
+      store,
+      conversationId: payload.conversationId,
+      transcriptPath: payload.transcriptPath,
+      campaignId: reqCampId,
+    });
+    if (!bound) {
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: '',
+              metadata: {
+                user_markdown:
+                  '⚠️ **尚未创建任何剧目** — 请先打开右侧 **AgyTavern → 设定 & 导入** 导入或新建一张角色卡并创建剧目，再点击 **「▶ 在当前对话启动本剧目」**。',
+              },
+            },
+          },
+        ],
+        terminationBehavior: 'terminate',
+      };
+    }
+
+    // Bare `/rp-start` or sidebar button click: 0 model tokens, immediately show #0 greeting!
+    if (!firstAction) {
+      return {
+        injectSteps: bound.injectSteps,
+        terminationBehavior: 'terminate',
+      };
+    }
+
+    // `/rp-start <first action>`: persist static bundle + immediately run Turn 1!
+    startupInjectSteps = bound.injectSteps;
+    effectiveStartAction = firstAction;
+  }
+
+  // Reload hookState in case `/rp-start` just bound this conversation
+  const freshState = startupInjectSteps.length > 0 ? store.getHookState() : state;
+
+  // Resolve exact campaign + branch for THIS conversation (strictly NO fallback onto unrelated chats!)
   const resolved = resolveOrRegisterConversationBranch({
     store,
     conversationId: payload.conversationId,
     transcriptPath: payload.transcriptPath,
     fallbackCampaignId: cfg.activeCampaignId,
-    hookState: state,
+    hookState: freshState,
+    allowFallback: false,
   });
   if (!resolved) return {};
 
   let { campaign, branch } = resolved;
 
-  // Record active turn routing context IMMEDIATELY (even on /rp-compact or /sessions!)
-  // so subsequent model tool calls (rp_commit_turn, rp_recall_floors, rp_save_archive_draft, etc.)
-  // 100% accurately target THIS conversation's exact branch!
+  // Record active turn routing context IMMEDIATELY so subsequent model tool calls
+  // (rp_commit_turn, rp_recall_floors, etc.) accurately target THIS conversation's exact branch.
   if (payload.conversationId) {
     store.saveActiveTurnContext({
       conversationId: payload.conversationId,
@@ -76,7 +213,6 @@ export async function runPreInvocation(
       transcriptPath: payload.transcriptPath || branch.transcriptPath,
       updatedAt: new Date().toISOString(),
     });
-    // Sync UI active focus to the conversation the user is actively chatting in
     if (cfg.activeCampaignId !== campaign.id) {
       store.saveConfig({ activeCampaignId: campaign.id });
     }
@@ -85,24 +221,26 @@ export async function runPreInvocation(
     }
   }
 
-  const rawInput = String(payload.lastUserInput || '');
-  const input = sanitizeHostUserMessage(rawInput);
-  // Strip leading host quote/mention chips (e.g. `@[Quote]/ooc ...`) when matching slash commands
-  const cmdInput = stripLeadingMentionsForCommand(input);
-  const hasOocSlashChip = /\/ooc\s+is a \[Slash Command\]:/i.test(rawInput);
+  const effectiveRawCmdInput =
+    effectiveStartAction !== null ? effectiveStartAction : cmdInput;
+  const effectiveInput =
+    effectiveStartAction !== null ? effectiveStartAction : input;
+  const hasOocSlashChip =
+    effectiveStartAction === null && /\/ooc\s+is a \[Slash Command\]:/i.test(rawInput);
+
   const forkNoticeStep = resolved.isNewlyForked
     ? {
         systemMessage: {
           systemMessage: '',
           metadata: {
-            user_markdown: `> 🌿 *已自动识别新分支：**${branch.label}**（独立保存楼层、变量与未来压缩档案，不影响原主线）*`,
+            user_markdown: `> 🌿 *已自动识别新分支：**${branch.label}**（独立保存楼层、变量与状态，不影响原主线）*`,
           },
         },
       }
     : null;
 
   // Local zero-model slash command: /sessions [all] or /history [all]
-  const sessionsMatch = cmdInput.match(/^\/(sessions|history)(?:\s+([\s\S]*))?$/i);
+  const sessionsMatch = effectiveRawCmdInput.match(/^\/(sessions|history)(?:\s+([\s\S]*))?$/i);
   if (sessionsMatch) {
     const arg = (sessionsMatch[2] || '').trim();
     const showAll = /^(all|全部|--all|-a)$/i.test(arg);
@@ -114,7 +252,7 @@ export async function runPreInvocation(
       branches: buildBranchTreeSummaries({
         store,
         campaign: c,
-        hookState: state,
+        hookState: freshState,
         activeBranchId: c.activeBranchId,
       }),
     }));
@@ -139,8 +277,8 @@ export async function runPreInvocation(
   }
 
   // Local zero-model mode switches: /ooc on, /ooc off, bare /ooc, bare /theater
-  const oocMatch = cmdInput.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
-  const theaterMatch = cmdInput.match(/^\/theater(?:\s+([\s\S]*))?$/i);
+  const oocMatch = effectiveRawCmdInput.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
+  const theaterMatch = effectiveRawCmdInput.match(/^\/theater(?:\s+([\s\S]*))?$/i);
   if (oocMatch) {
     const rest = (oocMatch[1] || '').trim();
     if (/^(on|lock|开启|锁定)$/i.test(rest)) {
@@ -225,15 +363,6 @@ export async function runPreInvocation(
     };
   }
 
-  // Do not inject story tail rules when the user is explicitly running /rp-compact
-  if (/^\/(rp-compact|arc-compact)\b/i.test(cmdInput)) {
-    if (payload.conversationId && state.conversations[payload.conversationId]) {
-      state.conversations[payload.conversationId].lastTurnExpectCommit = false;
-      store.saveHookState(state);
-    }
-    return {};
-  }
-
   const card = campaign.cardId ? store.getCard(campaign.cardId) : null;
   const preset = campaign.presetId
     ? store.getPreset(campaign.presetId)
@@ -245,7 +374,7 @@ export async function runPreInvocation(
     .filter((w): w is NonNullable<typeof w> => w !== null);
 
   const convId = payload.conversationId || 'default';
-  const convState = state.conversations[convId] || {
+  const convState = freshState.conversations[convId] || {
     campaignId: campaign.id,
     arcNumber: branch.arcNumber,
     injectedLoreUids: {},
@@ -263,9 +392,8 @@ export async function runPreInvocation(
   });
 
   // Native /compact pre-hook: runs BEFORE Antigravity's built-in `context_summary`!
-  // Automatically feed RP 6-dim compaction directives + starred floor anchors + OOC list
-  // into the compaction input instead of injecting the theater streaming anchor.
-  const nativeCompactMatch = input.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+  // Matches `effectiveRawCmdInput` so leading mention chips like `@[Quote] /compact` work too.
+  const nativeCompactMatch = effectiveRawCmdInput.match(/^\/compact(?:\s+([\s\S]*))?$/i);
   if (nativeCompactMatch) {
     convState.campaignId = campaign.id;
     convState.arcNumber = branch.arcNumber;
@@ -274,9 +402,14 @@ export async function runPreInvocation(
     if (payload.transcriptPath) {
       convState.transcriptPath = payload.transcriptPath;
     }
-    state.conversations[convId] = convState;
-    store.saveHookState(state);
+    freshState.conversations[convId] = convState;
+    store.saveHookState(freshState);
 
+    const oocExcerpts = extractOocExcerptsFromTranscript(
+      payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+      payload.conversationId,
+      25,
+    );
     const guide = buildNativeCompactionPreGuide({
       campaign,
       card,
@@ -284,11 +417,10 @@ export async function runPreInvocation(
       arcTurns,
       branch,
       userExtraInstructions: (nativeCompactMatch[1] || '').trim(),
+      oocExcerpts,
     });
     const guideChunks = splitIntoHookChunks(guide);
-    const injectSteps: Array<{
-      systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
-    }> = guideChunks.map((chunk) => ({
+    const injectSteps: HookInjectStep[] = guideChunks.map((chunk) => ({
       systemMessage: { systemMessage: chunk },
     }));
     if (forkNoticeStep) {
@@ -315,7 +447,6 @@ export async function runPreInvocation(
   );
 
   // Automatic rollback on Revert / Fork:
-  // 1) Restore THIS branch's vars.json to the surviving head turn's varsSnapshot
   if (liveTelemetry) {
     const headTurn = arcTurns[arcTurns.length - 1];
     const headId = headTurn?.id || '__root__';
@@ -328,7 +459,6 @@ export async function runPreInvocation(
       }
       branch = store.saveBranch(campaign.id, { ...branch, lastSyncedHeadTurnId: headId });
     }
-    // 2) Prune dynamic lore entries that were ONLY triggered in reverted future turns.
     const currentTurnNum =
       liveTelemetry.lastRecordType === 'USER_INPUT'
         ? liveTelemetry.totalUserTurns
@@ -350,16 +480,8 @@ export async function runPreInvocation(
     }
   }
 
-  const outputMode = cfg.outputMode || 'chat_inline';
-
   // Automatic post-CHECKPOINT rehydration (protects both manual `/compact` and native auto-compaction!):
-  // Because Antigravity serializes starting FROM a completed CHECKPOINT, earlier `SessionStart` static
-  // chunks (Character Card, Preset rules/jailbreak, Constant Worldbook, Persona, Vars) and recent AI prose
-  // are cut off. Re-inject them ONCE right after the checkpoint and reset dynamic lore dedup so subsequent
-  // turns stay 100% cache-friendly with zero quality degradation.
-  const rehydrationSteps: Array<{
-    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
-  }> = [];
+  const rehydrationSteps: HookInjectStep[] = [];
   let rehydratedTailCount = 0;
   if (liveTelemetry?.needsCheckpointRehydration) {
     const campaignVars = store.getCampaignVars(campaign.id, branch.id);
@@ -372,12 +494,12 @@ export async function runPreInvocation(
       card,
       preset,
       worldbooks,
-      archiveMarkdown: archive,
+      archiveMarkdown: '',
       handoffTail,
       arcTurns,
       campaignVars,
       tasteAnchors,
-      outputMode,
+      outputMode: 'chat_inline',
       branch,
       checkpointStepIndex: liveTelemetry.latestCheckpointStepIndex,
     });
@@ -398,7 +520,6 @@ export async function runPreInvocation(
     }
     rehydratedTailCount = rehydration.rehydratedTailCount;
 
-    // Reset dynamic lore dedup because pre-checkpoint dynamic entries were truncated by the checkpoint
     const resetLoreUids: Record<string, number> = {};
     for (const k of rehydration.constantKeys) resetLoreUids[k] = 0;
     convState.injectedLoreUids = resetLoreUids;
@@ -412,20 +533,19 @@ export async function runPreInvocation(
         ? Math.round(staticChars * 0.68)
         : estimateArcContextTokens(staticChars, arcTurns, handoffTail);
 
-  // Parse single-turn /ooc <msg> and /theater <action> (pure mode toggles already handled locally above)
   let effectiveMode = campaign.mode;
   let isSingleTurnOoc = false;
-  let effectiveUserInput = input;
+  let effectiveUserInput = effectiveInput;
 
   if (oocMatch) {
     const rest = (oocMatch[1] || '').trim();
     effectiveMode = 'chat';
     isSingleTurnOoc = true;
-    effectiveUserInput = rest || input;
+    effectiveUserInput = rest || effectiveInput;
   } else if (hasOocSlashChip) {
     effectiveMode = 'chat';
     isSingleTurnOoc = true;
-    effectiveUserInput = input;
+    effectiveUserInput = effectiveInput;
   } else if (theaterMatch) {
     const rest = (theaterMatch[1] || '').trim();
     if (campaign.mode !== 'theater') {
@@ -466,13 +586,12 @@ export async function runPreInvocation(
     estimatedArcTokens: estimatedTokens,
     extraPreBlocks: preProc.extraBlocks,
     turnNum: nextTurnNum,
-    outputMode,
+    outputMode: 'chat_inline',
     effectiveMode,
     isSingleTurnOoc,
     skipLoreScan: effectiveMode === 'chat',
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
-    enableLegacyManualCompact: Boolean(cfg.enableLegacyManualCompact),
   });
 
   convState.campaignId = campaign.id;
@@ -498,8 +617,8 @@ export async function runPreInvocation(
     }
   }
   convState.triggeredLoreLog = existingLog;
-  state.conversations[convId] = convState;
-  store.saveHookState(state);
+  freshState.conversations[convId] = convState;
+  store.saveHookState(freshState);
   if (payload.conversationId) {
     store.upsertCampaignSession(campaign.id, {
       conversationId: payload.conversationId,
@@ -510,20 +629,18 @@ export async function runPreInvocation(
     });
   }
 
-  if (!tail.text.trim() && rehydrationSteps.length === 0) return {};
-  const injectSteps: Array<{
-    systemMessage: { systemMessage: string; metadata?: Record<string, unknown> };
-  }> = [...rehydrationSteps];
+  if (!tail.text.trim() && rehydrationSteps.length === 0 && startupInjectSteps.length === 0) {
+    return {};
+  }
+  const injectSteps: HookInjectStep[] = [...startupInjectSteps, ...rehydrationSteps];
   if (tail.text.trim()) {
     injectSteps.push({ systemMessage: { systemMessage: tail.text } });
   }
 
-  // Notify user subtly when a brand-new Fork branch was auto-detected across arcs
   if (forkNoticeStep) {
     injectSteps.push(forkNoticeStep);
   }
 
-  // Notify user subtly when native checkpoint rehydration restored static settings + tail verbatim
   if (rehydrationSteps.length > 0) {
     injectSteps.push({
       systemMessage: {
@@ -537,7 +654,6 @@ export async function runPreInvocation(
     });
   }
 
-  // Optional user-only lore trigger echo (OFF by default: cfg.showLoreTriggerNotice === false)
   if (cfg.showLoreTriggerNotice === true && tail.newlyTriggeredRecords.length > 0) {
     const names = tail.newlyTriggeredRecords
       .map((r) => {
@@ -559,14 +675,15 @@ export async function runPreInvocation(
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  readStdin()
+if (isCliEntrypoint(import.meta.url)) {
+  readBoundedStdin()
     .then(async (raw) => {
       const payload = raw.trim() ? (JSON.parse(raw) as PreInvocationPayload) : {};
       const out = await runPreInvocation(payload);
       process.stdout.write(JSON.stringify(out));
     })
-    .catch(() => {
+    .catch((err) => {
+      logHookError('PreInvocation', err);
       process.stdout.write('{}');
     });
 }

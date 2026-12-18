@@ -67,6 +67,15 @@
         background: linear-gradient(90deg, transparent, #d9a86c, transparent);
         animation: agy-slide 1.2s ease-in-out infinite;
       }
+      @media (prefers-color-scheme: light) {
+        html, body { background: #f6f2ea; color: #2b241d; }
+        .agy-init-orb { background: rgba(154, 101, 35, 0.12); color: #9a6523; }
+        .agy-init-orb::after { border-color: rgba(154, 101, 35, 0.2); border-top-color: #9a6523; }
+        .agy-init-title { color: #2b241d; }
+        .agy-init-sub { color: #6f6559; }
+        .agy-init-track { background: rgba(154, 101, 35, 0.16); }
+        .agy-init-bar { background: linear-gradient(90deg, transparent, #9a6523, transparent); }
+      }
       @keyframes agy-spin {
         to { transform: rotate(360deg); }
       }

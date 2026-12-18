@@ -217,8 +217,8 @@ export const LogsTab: React.FC<LogsTabProps> = ({
         </div>
 
         <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 10px' }}>
-          支持 BM25 关键词检索（如 <code>银怀表 密室</code>）与楼层坐标直查（如{' '}
-          <code>1-5, 12</code>），也支持模型通过 <code>rp_recall_floors</code> 按需闪回。
+          支持智能关键词检索（如 <code>银怀表 密室</code>）与楼层坐标直查（如{' '}
+          <code>1-5, 12</code>），导演在游玩时也可随时按需闪回旧楼原文。
         </p>
 
         {/* Search Bar */}

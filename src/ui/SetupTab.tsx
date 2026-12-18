@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AppearanceTab } from './AppearanceTab';
 import {
   base64ToUint8Array,
   formatShortTime,
@@ -17,10 +18,11 @@ import {
   type ShowToastFn,
   type StudioState,
   type TabKey,
+  type UpdateCheckInfo,
   type UserPersonaProfile,
 } from './ui-types';
 
-type SetupSubTab = 'campaigns' | 'persona' | 'worldbooks' | 'presets' | 'io';
+type SetupSubTab = 'campaigns' | 'persona' | 'worldbooks' | 'presets' | 'appearance' | 'io';
 
 export interface SetupTabProps {
   state: StudioState;
@@ -60,6 +62,11 @@ export interface SetupTabProps {
   showToast: ShowToastFn;
   setTab: (tab: TabKey) => void;
   readerWidthPx: number;
+  updateInfo: UpdateCheckInfo | null;
+  checkingUpdate: boolean;
+  applyingUpdate: boolean;
+  onCheckUpdate: () => void;
+  onApplyUpdate: () => void;
 }
 
 interface LoreFormDraft {
@@ -96,6 +103,7 @@ interface CardFormDraft {
   postHistoryInstructions: string;
   creatorNotes: string;
   tagsText: string;
+  createCampaign?: boolean;
 }
 
 interface ModuleFormDraft {
@@ -109,7 +117,18 @@ interface ModuleFormDraft {
 }
 
 interface ExportAssetPayload {
-  kind?: 'campaign_markdown' | 'card_png';
+  kind?:
+    | 'campaign_markdown'
+    | 'novel_txt'
+    | 'novel_md'
+    | 'novel_html'
+    | 'st_chat_jsonl'
+    | 'campaign_bundle'
+    | 'card_png'
+    | 'card_json'
+    | 'worldbook_json'
+    | 'preset_native_json'
+    | 'preset_st_json';
   filename?: string;
   mimeType?: string;
   content?: string;
@@ -183,6 +202,7 @@ function makeEmptyCardDraft(): CardFormDraft {
     postHistoryInstructions: '',
     creatorNotes: '',
     tagsText: '',
+    createCampaign: true,
   };
 }
 
@@ -363,21 +383,21 @@ const LoreEntryForm: React.FC<LoreEntryFormProps> = ({
         <div className="form-grid" style={{ marginTop: 8 }}>
           <div className="form-row-2">
             <label className="form-field">
-              <span>次关键词逻辑 (selectiveLogic)</span>
+              <span>次关键词条件</span>
               <select
                 value={draft.selectiveLogic}
                 onChange={(e) =>
                   onChange({ ...draft, selectiveLogic: e.target.value as SelectiveLogic })
                 }
               >
-                <option value="and_any">AND ANY（命中任一次关键词）</option>
-                <option value="and_all">AND ALL（命中全部次关键词）</option>
-                <option value="not_any">NOT ANY（不得出现任一次关键词）</option>
-                <option value="not_all">NOT ALL（不得同时出现全部）</option>
+                <option value="and_any">命中任一次关键词</option>
+                <option value="and_all">同时命中全部次关键词</option>
+                <option value="not_any">不能出现任一次关键词</option>
+                <option value="not_all">不能同时出现全部次关键词</option>
               </select>
             </label>
             <label className="form-field">
-              <span>注入位置 (position)</span>
+              <span>注入位置</span>
               <select
                 value={draft.position}
                 onChange={(e) =>
@@ -387,16 +407,16 @@ const LoreEntryForm: React.FC<LoreEntryFormProps> = ({
                   })
                 }
               >
-                <option value="before_char">角色卡前 (before_char)</option>
-                <option value="after_char">角色卡后 (after_char)</option>
-                <option value="in_chat">对话内深度 (in_chat)</option>
+                <option value="before_char">角色设定之前</option>
+                <option value="after_char">角色设定之后</option>
+                <option value="in_chat">穿插在近期对话内</option>
               </select>
             </label>
           </div>
 
           <div className="form-row-3">
             <label className="form-field">
-              <span>排序权重 (order)</span>
+              <span>排序权重（越大越靠后）</span>
               <input
                 type="number"
                 value={draft.order}
@@ -404,7 +424,7 @@ const LoreEntryForm: React.FC<LoreEntryFormProps> = ({
               />
             </label>
             <label className="form-field">
-              <span>注入深度 (depth)</span>
+              <span>插入深度</span>
               <input
                 type="number"
                 min={0}
@@ -654,18 +674,32 @@ const CardEditorForm: React.FC<CardEditorFormProps> = ({
         </div>
       </details>
 
-      <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
-        <button type="button" className="btn sm" onClick={onCancel}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="btn sm primary"
-          disabled={busy || !draft.name.trim()}
-          onClick={onSave}
-        >
-          保存角色卡
-        </button>
+      <div className="row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
+        {!draft.id ? (
+          <label className="check-label" style={{ fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={draft.createCampaign !== false}
+              onChange={(e) => onChange({ ...draft, createCampaign: e.target.checked })}
+            />
+            保存后立即用此卡开新局
+          </label>
+        ) : (
+          <span />
+        )}
+        <div className="row">
+          <button type="button" className="btn sm" onClick={onCancel}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={busy || !draft.name.trim()}
+            onClick={onSave}
+          >
+            保存角色卡
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -808,6 +842,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   showToast,
   setTab,
   readerWidthPx,
+  updateInfo,
+  checkingUpdate,
+  applyingUpdate,
+  onCheckUpdate,
+  onApplyUpdate,
 }) => {
   const camp = state.activeCampaign;
   const [subTab, setSubTab] = useState<SetupSubTab>('campaigns');
@@ -826,6 +865,19 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     isNew: boolean;
     draft: ModuleFormDraft;
   } | null>(null);
+  const [editingPresetMeta, setEditingPresetMeta] = useState<{
+    id: string;
+    name: string;
+    commentLabel: string;
+    personaRolePrompt: string;
+    outputContractTheater: string;
+    outputContractChat: string;
+    compactionTemplate: string;
+  } | null>(null);
+  const [renamingCamp, setRenamingCamp] = useState<string | null>(null);
+  const [renamingBranch, setRenamingBranch] = useState<{ id: string; label: string } | null>(null);
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const inlineEditorScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Worldbook create + lore scan settings
   const [creatingWbName, setCreatingWbName] = useState<string | null>(null);
@@ -860,13 +912,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   // Context rehydration tail & warning threshold inputs (used by native /compact + meter)
   const [keepTailInput, setKeepTailInput] = useState(String(keepTailDraft));
   const [warnKInput, setWarnKInput] = useState(String(warnKDraft));
-  const [legacyArchiveDraft, setLegacyArchiveDraft] = useState(
-    state.archiveDraft || state.archive || '',
-  );
-
-  useEffect(() => {
-    setLegacyArchiveDraft(state.archiveDraft || state.archive || '');
-  }, [camp?.id, state.activeBranch?.id, state.archiveDraft, state.archive]);
 
   useEffect(() => {
     setKeepTailInput(String(keepTailDraft));
@@ -935,16 +980,24 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   // Upload & Export state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [uploadHintKind, setUploadHintKind] = useState<'auto' | 'card' | 'worldbook' | 'preset'>('auto');
+  const [uploadHintKind, setUploadHintKind] = useState<
+    'auto' | 'card' | 'worldbook' | 'preset' | 'chat' | 'bundle'
+  >('auto');
   const [uploadCreateCamp, setUploadCreateCamp] = useState(true);
   const [uploadingName, setUploadingName] = useState<string | null>(null);
 
   const [exportComments, setExportComments] = useState(true);
   const [exportOoc, setExportOoc] = useState(false);
   const [exportArchive, setExportArchive] = useState(true);
+  const [novelIncludeUser, setNovelIncludeUser] = useState(false);
+  const [novelChapterSize, setNovelChapterSize] = useState(8);
   const [exportCardId, setExportCardId] = useState<string>(camp?.cardId || state.cards[0]?.id || '');
+  const [exportWbId, setExportWbId] = useState<string>(state.worldbooks[0]?.id || '');
+  const [exportPresetId, setExportPresetId] = useState<string>(
+    state.activePreset?.id || state.presets[0]?.id || '',
+  );
   const [exporting, setExporting] = useState(false);
-  const [lastExportedMd, setLastExportedMd] = useState<{ filename: string; content: string } | null>(null);
+  const [lastExportedText, setLastExportedText] = useState<{ filename: string; content: string } | null>(null);
 
   // Sync campaign-scoped drafts
   useEffect(() => {
@@ -955,14 +1008,44 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     } else if ((!exportCardId || !state.cards.some((c) => c.id === exportCardId)) && state.cards[0]?.id) {
       setExportCardId(state.cards[0].id);
     }
-  }, [camp?.id, camp?.loreScanDepth, camp?.loreMaxRecursion, camp?.cardId, state.cards, exportCardId]);
+    if ((!exportWbId || !state.worldbooks.some((w) => w.id === exportWbId)) && state.worldbooks[0]?.id) {
+      setExportWbId(state.worldbooks[0].id);
+    }
+    if (state.activePreset?.id && !exportPresetId) {
+      setExportPresetId(state.activePreset.id);
+    } else if ((!exportPresetId || !state.presets.some((p) => p.id === exportPresetId)) && state.presets[0]?.id) {
+      setExportPresetId(state.presets[0].id);
+    }
+  }, [
+    camp?.id,
+    camp?.loreScanDepth,
+    camp?.loreMaxRecursion,
+    camp?.cardId,
+    state.cards,
+    state.worldbooks,
+    state.presets,
+    state.activePreset?.id,
+    exportCardId,
+    exportWbId,
+    exportPresetId,
+  ]);
 
   // Clear inline inspector edit modals when switching inspector target
   useEffect(() => {
     setEditingCard(null);
     setEditingLore(null);
     setEditingModule(null);
+    setEditingPresetMeta(null);
   }, [inspector?.kind, inspector?.data.id]);
+
+  // Smoothly scroll inline lore/module editor into view when opened in long lists
+  useEffect(() => {
+    if (editingLore || editingModule || editingPresetMeta) {
+      window.requestAnimationFrame(() => {
+        inlineEditorScrollRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
+  }, [editingLore?.draft.uid, editingLore?.isNew, editingModule?.draft.id, editingModule?.isNew, editingPresetMeta?.id]);
 
   const branchSortOrder = state.config.branchSortOrder || 'recent';
   const cardSortOrder = state.config.cardSortOrder || 'recent';
@@ -1101,6 +1184,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       postHistoryInstructions: draft.postHistoryInstructions,
       creatorNotes: draft.creatorNotes,
       tags: splitCsv(draft.tagsText),
+      ...(!draft.id && draft.createCampaign !== false ? { createCampaign: true } : {}),
     };
     const res = await callTool('rp_app_manage_asset', {
       kind: 'card',
@@ -1212,9 +1296,9 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
   // --- Upload & Export Handlers ---
   const handleUploadFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files).filter((f) => /\.(png|json)$/i.test(f.name));
+    const list = Array.from(files).filter((f) => /\.(png|json|jsonl|txt)$/i.test(f.name));
     if (list.length === 0) {
-      showToast('仅支持上传 .png（角色卡）或 .json（角色卡 / 世界书 / 预设）文件', 'error');
+      showToast('仅支持上传 .png（角色卡）、.json（卡/世界书/预设/备份包）或 .jsonl（酒馆聊天记录）', 'error');
       return;
     }
     for (const file of list) {
@@ -1238,42 +1322,53 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     }
   };
 
-  const handleExportMarkdown = async (copyOnly = false) => {
-    if (!camp) return;
+  const handleExportTextAsset = async (
+    kind: NonNullable<ExportAssetPayload['kind']>,
+    extraArgs: Record<string, unknown> = {},
+    copyOnly = false,
+  ) => {
     setExporting(true);
     try {
-      const res = await callTool('rp_app_export_asset', {
-        kind: 'campaign_markdown',
-        includeComments: exportComments,
-        includeOoc: exportOoc,
-        includeArchive: exportArchive,
-      });
+      const res = await callTool('rp_app_export_asset', { kind, ...extraArgs });
       const sc = res?.structuredContent as ExportAssetPayload | undefined;
       if (!sc) return;
-      let md = sc.content || '';
-      if (!md && sc.base64Content) {
-        md = new TextDecoder().decode(base64ToUint8Array(sc.base64Content));
+      let content = sc.content || '';
+      if (!content && sc.base64Content) {
+        content = new TextDecoder().decode(base64ToUint8Array(sc.base64Content));
       }
-      if (!md) {
-        showToast('导出的 Markdown 内容为空', 'error');
+      if (!content) {
+        showToast('导出的内容为空', 'error');
         return;
       }
-      const filename = sc.filename || `${camp.name || 'campaign'}.md`;
-      setLastExportedMd({ filename, content: md });
+      const filename = sc.filename || `export_${kind}.txt`;
+      setLastExportedText({ filename, content });
       if (copyOnly) {
-        await copyText(md, `已导出并复制整局 Markdown（${md.length} 字）`);
+        await copyText(content, `已导出并复制：${filename}（${content.length} 字）`);
       } else {
-        const blob = new Blob([md], { type: sc.mimeType || 'text/markdown;charset=utf-8' });
+        const blob = new Blob([content], { type: sc.mimeType || 'text/plain;charset=utf-8' });
         const ok = triggerBlobDownload(blob, filename);
         if (ok) {
-          showToast(`已触发下载：${filename}（若环境限制下载，可点下方「一键复制」）`, 'ok');
+          showToast(`已触发下载：${filename}（若环境拦截下载，可点下方「一键复制」）`, 'ok');
         } else {
-          await copyText(md, '浏览器拦截了下载，已自动复制 Markdown 到剪贴板');
+          await copyText(content, `当前视图拦截了下载，已自动复制 ${filename} 到剪贴板`);
         }
       }
     } finally {
       setExporting(false);
     }
+  };
+
+  const handleExportMarkdown = async (copyOnly = false) => {
+    if (!camp) return;
+    await handleExportTextAsset(
+      'campaign_markdown',
+      {
+        includeComments: exportComments,
+        includeOoc: exportOoc,
+        includeArchive: exportArchive,
+      },
+      copyOnly,
+    );
   };
 
   const handleExportCardPng = async (cardId?: string) => {
@@ -1397,6 +1492,31 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                         <span className="tag">内嵌世界书 {(c.embeddedLorebook || []).length} 条</span>
                       </div>
                       <div className="row">
+                        <input
+                          ref={avatarFileInputRef}
+                          type="file"
+                          accept=".png,.jpg,.jpeg,.webp"
+                          style={{ display: 'none' }}
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            try {
+                              const b64 = await readFileAsBase64(f);
+                              const res = await callTool('rp_app_manage_asset', {
+                                kind: 'card',
+                                op: 'save',
+                                id: c.id,
+                                data: { avatarBase64: b64 },
+                              });
+                              if (res && !res.isError) {
+                                showToast('已更新角色卡立绘头像', 'ok');
+                                await openInspector('card', c.id);
+                              }
+                            } finally {
+                              e.target.value = '';
+                            }
+                          }}
+                        />
                         <button
                           className="btn sm primary"
                           disabled={busy}
@@ -1406,11 +1526,35 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                         </button>
                         <button
                           className="btn sm"
+                          disabled={busy}
+                          onClick={() => avatarFileInputRef.current?.click()}
+                          title="上传或更换角色卡头像/立绘图片"
+                        >
+                          更换头像
+                        </button>
+                        <button
+                          className="btn sm"
                           disabled={busy || exporting}
                           onClick={() => handleExportCardPng(c.id)}
                           title="导出为 SillyTavern V2/V3 兼容 PNG 角色卡"
                         >
-                          导出 ST PNG 卡
+                          导出 PNG 卡
+                        </button>
+                        <button
+                          className={`btn sm ${confirmKey === `del:card:${c.id}` ? 'danger' : ''}`}
+                          disabled={busy}
+                          onClick={() =>
+                            requestConfirm(`del:card:${c.id}`, async () => {
+                              const res = await callTool('rp_app_manage_asset', {
+                                kind: 'card',
+                                op: 'delete',
+                                id: c.id,
+                              });
+                              if (res && !res.isError) setInspector(null);
+                            })
+                          }
+                        >
+                          {confirmKey === `del:card:${c.id}` ? '确认删卡？' : '删卡'}
                         </button>
                       </div>
                     </div>
@@ -1483,14 +1627,16 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 {editingLore &&
                   editingLore.targetKind === 'card' &&
                   editingLore.targetId === c.id && (
-                    <LoreEntryForm
-                      title={editingLore.isNew ? '新增内嵌词条' : `编辑词条：${editingLore.draft.comment || editingLore.draft.uid}`}
-                      draft={editingLore.draft}
-                      onChange={(next) => setEditingLore({ ...editingLore, draft: next })}
-                      onSave={saveLoreDraft}
-                      onCancel={() => setEditingLore(null)}
-                      busy={busy}
-                    />
+                    <div ref={inlineEditorScrollRef}>
+                      <LoreEntryForm
+                        title={editingLore.isNew ? '新增内嵌词条' : `编辑词条：${editingLore.draft.comment || editingLore.draft.uid}`}
+                        draft={editingLore.draft}
+                        onChange={(next) => setEditingLore({ ...editingLore, draft: next })}
+                        onSave={saveLoreDraft}
+                        onCancel={() => setEditingLore(null)}
+                        busy={busy}
+                      />
+                    </div>
                   )}
 
                 {lore.map((entry) => {
@@ -1801,6 +1947,27 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   </div>
                   <div className="row">
                     <button
+                      className="btn sm"
+                      disabled={busy}
+                      onClick={() =>
+                        setEditingPresetMeta(
+                          editingPresetMeta
+                            ? null
+                            : {
+                                id: p.id,
+                                name: p.name || '',
+                                commentLabel: p.commentLabel || '',
+                                personaRolePrompt: p.personaRolePrompt || '',
+                                outputContractTheater: p.outputContractTheater || '',
+                                outputContractChat: p.outputContractChat || '',
+                                compactionTemplate: p.compactionTemplate || '',
+                              },
+                        )
+                      }
+                    >
+                      {editingPresetMeta ? '收起总纲编辑' : '编辑预设总纲'}
+                    </button>
+                    <button
                       className="btn sm primary"
                       disabled={busy}
                       onClick={() =>
@@ -1830,15 +1997,152 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   </div>
                 </div>
 
+                {editingPresetMeta && editingPresetMeta.id === p.id && (
+                  <div ref={inlineEditorScrollRef} className="inline-editor-card">
+                    <div className="inline-editor-head">
+                      <strong>编辑预设总纲与契约：{p.name}</strong>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => setEditingPresetMeta(null)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div className="form-grid">
+                      <div className="form-row-2">
+                        <label className="form-field">
+                          <span>预设名称 *</span>
+                          <input
+                            type="text"
+                            value={editingPresetMeta.name}
+                            onChange={(e) =>
+                              setEditingPresetMeta({ ...editingPresetMeta, name: e.target.value })
+                            }
+                          />
+                        </label>
+                        <label className="form-field">
+                          <span>备注框标题</span>
+                          <input
+                            type="text"
+                            value={editingPresetMeta.commentLabel}
+                            onChange={(e) =>
+                              setEditingPresetMeta({
+                                ...editingPresetMeta,
+                                commentLabel: e.target.value,
+                              })
+                            }
+                            placeholder="默认：💬 导演备注"
+                          />
+                        </label>
+                      </div>
+                      <label className="form-field">
+                        <span>叙事总纲</span>
+                        <textarea
+                          rows={4}
+                          value={editingPresetMeta.personaRolePrompt}
+                          onChange={(e) =>
+                            setEditingPresetMeta({
+                              ...editingPresetMeta,
+                              personaRolePrompt: e.target.value,
+                            })
+                          }
+                        />
+                      </label>
+                      <details className="advanced-fields">
+                        <summary>进阶：输出格式契约与自定义压缩模板</summary>
+                        <div className="form-grid" style={{ marginTop: 8 }}>
+                          <label className="form-field">
+                            <span>剧场模式输出契约</span>
+                            <textarea
+                              rows={3}
+                              value={editingPresetMeta.outputContractTheater}
+                              onChange={(e) =>
+                                setEditingPresetMeta({
+                                  ...editingPresetMeta,
+                                  outputContractTheater: e.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                          <label className="form-field">
+                            <span>OOC 聊天模式输出契约</span>
+                            <textarea
+                              rows={2}
+                              value={editingPresetMeta.outputContractChat}
+                              onChange={(e) =>
+                                setEditingPresetMeta({
+                                  ...editingPresetMeta,
+                                  outputContractChat: e.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                          <label className="form-field">
+                            <span>自定义压缩总结模板（留空使用内置 6 维模板）</span>
+                            <textarea
+                              rows={4}
+                              value={editingPresetMeta.compactionTemplate}
+                              onChange={(e) =>
+                                setEditingPresetMeta({
+                                  ...editingPresetMeta,
+                                  compactionTemplate: e.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      </details>
+                      <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setEditingPresetMeta(null)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          disabled={busy || !editingPresetMeta.name.trim()}
+                          onClick={async () => {
+                            const res = await callTool('rp_app_manage_asset', {
+                              kind: 'preset',
+                              op: 'save',
+                              id: p.id,
+                              data: {
+                                name: editingPresetMeta.name.trim(),
+                                commentLabel: editingPresetMeta.commentLabel.trim(),
+                                personaRolePrompt: editingPresetMeta.personaRolePrompt,
+                                outputContractTheater: editingPresetMeta.outputContractTheater,
+                                outputContractChat: editingPresetMeta.outputContractChat,
+                                compactionTemplate: editingPresetMeta.compactionTemplate,
+                              },
+                            });
+                            if (res && !res.isError) {
+                              setEditingPresetMeta(null);
+                              await openInspector('preset', p.id);
+                            }
+                          }}
+                        >
+                          保存预设总纲
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {editingModule && editingModule.presetId === p.id && (
-                  <ModuleEditorForm
-                    title={editingModule.isNew ? '新增预设模块' : `编辑模块：${editingModule.draft.name}`}
-                    draft={editingModule.draft}
-                    onChange={(next) => setEditingModule({ ...editingModule, draft: next })}
-                    onSave={saveModuleDraft}
-                    onCancel={() => setEditingModule(null)}
-                    busy={busy}
-                  />
+                  <div ref={inlineEditorScrollRef}>
+                    <ModuleEditorForm
+                      title={editingModule.isNew ? '新增预设模块' : `编辑模块：${editingModule.draft.name}`}
+                      draft={editingModule.draft}
+                      onChange={(next) => setEditingModule({ ...editingModule, draft: next })}
+                      onSave={saveModuleDraft}
+                      onCancel={() => setEditingModule(null)}
+                      busy={busy}
+                    />
+                  </div>
                 )}
 
                 {coreBlocks.map((b) => {
@@ -1954,6 +2258,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             ['persona', '玩家与口味'],
             ['worldbooks', '世界书'],
             ['presets', '预设模块'],
+            ['appearance', '外观与 CSS'],
             ['io', '导入与导出'],
           ] as Array<[SetupSubTab, string]>
         ).map(([key, label]) => (
@@ -1988,8 +2293,60 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   size="lg"
                 />
                 <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 1.75 }}>
-                  <div className="row" style={{ justifyContent: 'space-between' }}>
-                    <strong>{camp.name}</strong>
+                  <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                    {renamingCamp !== null ? (
+                      <div className="row" style={{ flex: 1, gap: 4 }}>
+                        <input
+                          type="text"
+                          value={renamingCamp}
+                          onChange={(e) => setRenamingCamp(e.target.value)}
+                          style={{ flex: 1, minWidth: 110, padding: '2px 7px', fontSize: 12.5 }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && renamingCamp.trim()) {
+                              void callTool('rp_app_update_campaign', {
+                                action: 'rename_campaign',
+                                campaignId: camp.id,
+                                name: renamingCamp.trim(),
+                              }).then((r) => {
+                                if (r && !r.isError) setRenamingCamp(null);
+                              });
+                            } else if (e.key === 'Escape') {
+                              setRenamingCamp(null);
+                            }
+                          }}
+                          autoFocus
+                        />
+                        <button
+                          className="btn sm primary"
+                          disabled={busy || !renamingCamp.trim()}
+                          onClick={async () => {
+                            const r = await callTool('rp_app_update_campaign', {
+                              action: 'rename_campaign',
+                              campaignId: camp.id,
+                              name: renamingCamp.trim(),
+                            });
+                            if (r && !r.isError) setRenamingCamp(null);
+                          }}
+                        >
+                          保存
+                        </button>
+                        <button className="btn sm" onClick={() => setRenamingCamp(null)}>
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="row" style={{ gap: 6 }}>
+                        <strong>{camp.name}</strong>
+                        <button
+                          className="btn sm"
+                          disabled={busy}
+                          onClick={() => setRenamingCamp(camp.name)}
+                          title="重命名当前剧目"
+                        >
+                          改名
+                        </button>
+                      </div>
+                    )}
                     <button
                       className="btn sm"
                       disabled={inspectorLoading}
@@ -2092,7 +2449,54 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                   {branchSortOrder === 'tree' && b.depth > 0 && (
                                     <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>└</span>
                                   )}
-                                  <strong style={{ fontSize: 12 }}>{b.label}</strong>
+                                  {renamingBranch && renamingBranch.id === b.id ? (
+                                    <div className="row" style={{ gap: 4 }}>
+                                      <input
+                                        type="text"
+                                        value={renamingBranch.label}
+                                        onChange={(e) =>
+                                          setRenamingBranch({ id: b.id, label: e.target.value })
+                                        }
+                                        style={{ width: 140, padding: '1px 6px', fontSize: 12 }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' && renamingBranch.label.trim()) {
+                                            void callTool('rp_app_update_campaign', {
+                                              action: 'rename_branch',
+                                              branchId: b.id,
+                                              label: renamingBranch.label.trim(),
+                                            }).then((r) => {
+                                              if (r && !r.isError) setRenamingBranch(null);
+                                            });
+                                          } else if (e.key === 'Escape') {
+                                            setRenamingBranch(null);
+                                          }
+                                        }}
+                                        autoFocus
+                                      />
+                                      <button
+                                        className="btn sm primary"
+                                        disabled={busy || !renamingBranch.label.trim()}
+                                        onClick={async () => {
+                                          const r = await callTool('rp_app_update_campaign', {
+                                            action: 'rename_branch',
+                                            branchId: b.id,
+                                            label: renamingBranch.label.trim(),
+                                          });
+                                          if (r && !r.isError) setRenamingBranch(null);
+                                        }}
+                                      >
+                                        保存
+                                      </button>
+                                      <button
+                                        className="btn sm"
+                                        onClick={() => setRenamingBranch(null)}
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <strong style={{ fontSize: 12 }}>{b.label}</strong>
+                                  )}
                                   <span className="tag">{floorSpan}</span>
                                   {b.totalUserTurns > 0 && (
                                     <span className="tag">{b.totalUserTurns} 轮</span>
@@ -2115,6 +2519,20 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                 )}
                               </div>
                               <div className="row" style={{ gap: 4 }}>
+                                <button
+                                  className="btn sm"
+                                  disabled={busy}
+                                  title="给这条分支起一个好记的名字"
+                                  onClick={() =>
+                                    setRenamingBranch(
+                                      renamingBranch?.id === b.id
+                                        ? null
+                                        : { id: b.id, label: b.label },
+                                    )
+                                  }
+                                >
+                                  改名
+                                </button>
                                 {!b.isActive && (
                                   <button
                                     className="btn sm"
@@ -2303,6 +2721,24 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             + 新开一局
                           </button>
                         )}
+                        {group.cardId !== '__unknown__' && (
+                          <button
+                            className={`btn sm ${confirmKey === `del:card:${group.cardId}` ? 'danger' : ''}`}
+                            disabled={busy}
+                            title="删除此角色卡（仅删除角色卡本体，不影响已有存档文字）"
+                            onClick={() =>
+                              requestConfirm(`del:card:${group.cardId}`, () =>
+                                callTool('rp_app_manage_asset', {
+                                  kind: 'card',
+                                  op: 'delete',
+                                  id: group.cardId,
+                                }),
+                              )
+                            }
+                          >
+                            {confirmKey === `del:card:${group.cardId}` ? '确认删卡？' : '删卡'}
+                          </button>
+                        )}
                       </div>
                     </div>
                     {isExpanded && (
@@ -2489,85 +2925,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               onChange={(e) => setAuthorsNoteDraft(e.target.value)}
               placeholder="导演注释（Author's Note）：挂在每轮动态尾注中，用于临时微调气氛、推进方向或禁忌，不会破坏静态前缀缓存…"
             />
-            <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-main)' }}>
-              <label className="check-label" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                <input
-                  type="checkbox"
-                  disabled={busy}
-                  checked={Boolean(state.config.enableLegacyManualCompact)}
-                  onChange={(e) =>
-                    callTool('rp_app_update_campaign', {
-                      action: 'update_ui_config',
-                      enableLegacyManualCompact: e.target.checked,
-                    })
-                  }
-                />
-                <span>启用旧版手动压缩模式（显示 <code>/rp-compact</code> 提示、按钮与手动归档区）</span>
-              </label>
-
-              {Boolean(state.config.enableLegacyManualCompact) && (
-                <div style={{ marginTop: 10 }}>
-                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-                    <strong style={{ fontSize: 12 }}>
-                      旧版手动压缩档案（<code>/rp-compact</code> 备用）
-                      {state.archiveDraft && <span className="tag gold" style={{ marginLeft: 6 }}>有新草案</span>}
-                    </strong>
-                    {canSendMessage && camp && (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        disabled={busy}
-                        onClick={() =>
-                          sendToChat(
-                            '/rp-compact 请按当前预设或默认 6 维活态导演档案模板压缩当前上下文，生成草案并提交至侧边栏。',
-                          )
-                        }
-                      >
-                        生成草案
-                      </button>
-                    )}
-                  </div>
-                  <textarea
-                    rows={8}
-                    value={legacyArchiveDraft}
-                    onChange={(e) => setLegacyArchiveDraft(e.target.value)}
-                    placeholder="运行 /rp-compact 生成草案后可在此审改并归档…"
-                  />
-                  <div className="row" style={{ marginTop: 6, justifyContent: 'space-between' }}>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={busy || !camp || !legacyArchiveDraft.trim()}
-                      onClick={() =>
-                        callTool('rp_app_commit_archive', {
-                          archiveMarkdown: legacyArchiveDraft,
-                          advanceArc: false,
-                          keepTailTurns: parsedKeepTail,
-                          warnTokenK: parsedWarnK,
-                        })
-                      }
-                    >
-                      仅保存档案
-                    </button>
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      disabled={busy || !camp || !legacyArchiveDraft.trim()}
-                      onClick={() =>
-                        callTool('rp_app_commit_archive', {
-                          archiveMarkdown: legacyArchiveDraft,
-                          advanceArc: true,
-                          keepTailTurns: parsedKeepTail,
-                          warnTokenK: parsedWarnK,
-                        })
-                      }
-                    >
-                      确认压缩并归档（准备新对话续接）
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
         </>
       )}
@@ -2848,8 +3205,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   className="btn primary sm"
                   disabled={busy || (tasteScope === 'campaign' && !camp)}
                   onClick={() =>
-                    callTool('rp_app_archive_ops', {
-                      action: 'save_taste',
+                    callTool('rp_app_save_taste', {
                       scope: tasteScope,
                       markdown: activeTasteDraft,
                     })
@@ -2980,7 +3336,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             </p>
             <div className="form-row-2" style={{ marginBottom: 10 }}>
               <label className="form-field">
-                <span>扫描深度 loreScanDepth（0–20，默认 3）</span>
+                <span>关键词回溯轮数（0–20，默认 3）</span>
                 <input
                   type="number"
                   min={0}
@@ -2992,7 +3348,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 />
               </label>
               <label className="form-field">
-                <span>最大递归层数 loreMaxRecursion（0–5，默认 2）</span>
+                <span>词条联动触发层数（0–5，默认 2）</span>
                 <input
                   type="number"
                   min={0}
@@ -3093,7 +3449,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   </label>
                 </div>
                 <label className="form-field">
-                  <span>导演总纲 (personaRolePrompt)</span>
+                  <span>叙事总纲</span>
                   <textarea
                     rows={3}
                     value={creatingPreset.personaRolePrompt}
@@ -3314,12 +3670,28 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 5: 导入与导出 */}
+      {/* SUB-TAB 5: 外观与自定义 CSS */}
+      {subTab === 'appearance' && (
+        <AppearanceTab
+          state={state}
+          busy={busy}
+          callTool={callTool}
+          copyText={copyText}
+          showToast={showToast}
+          updateInfo={updateInfo}
+          checkingUpdate={checkingUpdate}
+          applyingUpdate={applyingUpdate}
+          onCheckUpdate={onCheckUpdate}
+          onApplyUpdate={onApplyUpdate}
+        />
+      )}
+
+      {/* SUB-TAB 6: 导入与导出 */}
       {subTab === 'io' && (
         <>
           {/* Browser Drag-and-Drop Upload Zone */}
           <div className="panel-section">
-            <h3>📤 本地文件拖拽上传（.png / .json）</h3>
+            <h3>📤 本地文件拖拽上传（.png / .json / .jsonl）</h3>
             <div className="row" style={{ marginBottom: 8, justifyContent: 'space-between' }}>
               <label className="row" style={{ fontSize: 12 }}>
                 类型识别：
@@ -3327,7 +3699,13 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   value={uploadHintKind}
                   onChange={(e) =>
                     setUploadHintKind(
-                      e.target.value as 'auto' | 'card' | 'worldbook' | 'preset',
+                      e.target.value as
+                        | 'auto'
+                        | 'card'
+                        | 'worldbook'
+                        | 'preset'
+                        | 'chat'
+                        | 'bundle',
                     )
                   }
                   style={{ padding: '3px 7px', fontSize: 12 }}
@@ -3336,6 +3714,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   <option value="card">角色卡 (PNG/JSON)</option>
                   <option value="worldbook">世界书 (JSON)</option>
                   <option value="preset">预设 (JSON)</option>
+                  <option value="chat">酒馆聊天记录 (.jsonl)</option>
+                  <option value="bundle">剧目全量备份包 (.json)</option>
                 </select>
               </label>
               <label className="check-label" style={{ fontSize: 12 }}>
@@ -3382,7 +3762,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".png,.json"
+                accept=".png,.json,.jsonl,.txt"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
@@ -3393,21 +3773,155 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 }}
               />
               <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)' }}>
-                {uploadingName ? `正在上传解析：${uploadingName}…` : '拖拽 .png / .json 到此处，或点击选择文件'}
+                {uploadingName
+                  ? `正在上传解析：${uploadingName}…`
+                  : '拖拽 .png / .json / .jsonl 到此处，或点击选择文件'}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                支持 SillyTavern V2/V3 PNG 角色卡（自动保留立绘与内嵌世界书）、JSON 角色卡、世界书与预设
+                零拒答机械解析：支持 ST V2/V3 PNG 角色卡、JSON 世界书/预设、SillyTavern .jsonl 聊天记录与剧目备份包
+              </div>
+            </div>
+
+            <div
+              className="row"
+              style={{
+                marginTop: 8,
+                justifyContent: 'space-between',
+                fontSize: 11.5,
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>含 EJS / MVU 变量卡 / 复杂正则脚本的资产，可交给 Studio 助手精译：</span>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    copyText(
+                      '/port-preset 请帮我检查并精译导入一个 SillyTavern 预设（我稍后提供文件路径）。',
+                      '已复制 /port-preset 指令，请切到 rp-studio-editor 粘贴发送',
+                    )
+                  }
+                >
+                  复制 /port-preset
+                </button>
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    copyText(
+                      '/port-card 请帮我深度解析并导入一张带脚本/正则/HTML状态栏的 SillyTavern 角色卡（我稍后提供文件路径）。',
+                      '已复制 /port-card 指令，请切到 rp-studio-editor 粘贴发送',
+                    )
+                  }
+                >
+                  复制 /port-card
+                </button>
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    copyText(
+                      '/migrate-chat 请帮我迁移一份 SillyTavern .jsonl 聊天记录并生成前情提要（我稍后提供文件路径）。',
+                      '已复制 /migrate-chat 指令，请切到 rp-studio-editor 粘贴发送',
+                    )
+                  }
+                >
+                  复制 /migrate-chat
+                </button>
               </div>
             </div>
           </div>
 
           {/* Export Panel */}
           <div className="panel-section">
-            <h3>📦 导出小说与角色卡</h3>
+            <h3>📦 导出小说、聊天记录与资产</h3>
 
+            {/* 1. Clean Novel Export */}
             <div className="export-block">
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  1. 纯小说导出（自动清理状态栏与思考残留，支持分章）
+                </div>
+                {camp && (
+                  <button
+                    className="btn sm"
+                    title="让 rp-studio-editor 为本剧目进行文学润色与定制分章"
+                    onClick={() =>
+                      copyText(
+                        `/export-novel 请将剧目「${camp.name}」(ID: ${camp.id}) 润色并整理导出为高质量小说成稿。`,
+                        '已复制 /export-novel 指令，请切到 rp-studio-editor 粘贴发送',
+                      )
+                    }
+                  >
+                    ✨ Studio 精修成书
+                  </button>
+                )}
+              </div>
+              <div className="row" style={{ gap: 12, marginBottom: 8 }}>
+                <label className="check-label">
+                  <input
+                    type="checkbox"
+                    checked={novelIncludeUser}
+                    onChange={(e) => setNovelIncludeUser(e.target.checked)}
+                  />
+                  保留玩家行动线
+                </label>
+                <label className="row" style={{ fontSize: 12, gap: 4 }}>
+                  每章楼层数：
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={novelChapterSize}
+                    onChange={(e) =>
+                      setNovelChapterSize(Math.max(1, Math.min(50, Number(e.target.value) || 8)))
+                    }
+                    style={{ width: 54, padding: '2px 6px', fontSize: 12 }}
+                  />
+                </label>
+              </div>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  className="btn sm primary"
+                  disabled={busy || exporting || !camp}
+                  onClick={() =>
+                    handleExportTextAsset('novel_html', {
+                      includeUserActions: novelIncludeUser,
+                      chapterSize: novelChapterSize,
+                    })
+                  }
+                >
+                  单文件电子书 (.html)
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={busy || exporting || !camp}
+                  onClick={() =>
+                    handleExportTextAsset('novel_md', {
+                      includeUserActions: novelIncludeUser,
+                      chapterSize: novelChapterSize,
+                    })
+                  }
+                >
+                  纯净小说 (.md)
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={busy || exporting || !camp}
+                  onClick={() =>
+                    handleExportTextAsset('novel_txt', {
+                      includeUserActions: novelIncludeUser,
+                      chapterSize: novelChapterSize,
+                    })
+                  }
+                >
+                  纯文本小说 (.txt)
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Full Campaign Archive / SillyTavern Chat / Bundle */}
+            <div className="export-block" style={{ marginTop: 10 }}>
               <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
-                1. 导出整局 Markdown 小说
+                2. 完整对话归档、酒馆互通与整局备份
               </div>
               <div className="row" style={{ gap: 12, marginBottom: 8 }}>
                 <label className="check-label">
@@ -3426,7 +3940,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   />
                   包含 OOC 楼层
                 </label>
-                {(Boolean(state.archive?.trim()) || Boolean(state.config.enableLegacyManualCompact)) && (
+                {Boolean(state.archive?.trim()) && (
                   <label className="check-label">
                     <input
                       type="checkbox"
@@ -3437,31 +3951,51 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   </label>
                 )}
               </div>
-              <div className="row">
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <button
                   className="btn sm primary"
                   disabled={busy || exporting || !camp}
                   onClick={() => handleExportMarkdown(false)}
                 >
-                  {exporting ? '生成中…' : '导出整局 Markdown 小说 (.md)'}
+                  {exporting ? '生成中…' : '完整对话 (.md)'}
                 </button>
                 <button
                   className="btn sm"
                   disabled={busy || exporting || !camp}
                   onClick={() => handleExportMarkdown(true)}
-                  title="导出全文并直接复制到剪贴板（适合 iframe 限制下载时使用）"
+                  title="导出全文并直接复制到剪贴板"
                 >
-                  导出并复制全文
+                  复制完整 Markdown
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={busy || exporting || !camp}
+                  onClick={() =>
+                    handleExportTextAsset('st_chat_jsonl', { includeOoc: exportOoc })
+                  }
+                  title="导出为 SillyTavern 原生 .jsonl 聊天记录，可直接导入酒馆继续玩"
+                >
+                  导出酒馆聊天 (.jsonl)
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={busy || exporting || !camp}
+                  onClick={() => handleExportTextAsset('campaign_bundle')}
+                  title="含全部分支、所有楼层、变量与关联角色卡/预设/世界书，一键跨机迁移"
+                >
+                  整局全量备份 (.json)
                 </button>
               </div>
-              {lastExportedMd && (
+              {lastExportedText && (
                 <div className="row" style={{ marginTop: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
                   <span>
-                    已就绪：<code>{lastExportedMd.filename}</code>（{lastExportedMd.content.length} 字）
+                    已就绪：<code>{lastExportedText.filename}</code>（{lastExportedText.content.length} 字）
                   </span>
                   <button
                     className="btn sm"
-                    onClick={() => copyText(lastExportedMd.content, '已复制 Markdown 全文')}
+                    onClick={() =>
+                      copyText(lastExportedText.content, `已复制 ${lastExportedText.filename}`)
+                    }
                   >
                     一键复制备份
                   </button>
@@ -3469,37 +4003,108 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               )}
             </div>
 
+            {/* 3. Single Asset Exporters (Card / Worldbook / Preset) */}
             <div className="export-block" style={{ marginTop: 10 }}>
               <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
-                2. 导出 SillyTavern 角色卡（V2/V3 兼容 PNG）
+                3. 导出角色卡、世界书与预设（无损互通 SillyTavern）
               </div>
-              <div className="row">
-                <select
-                  value={exportCardId}
-                  onChange={(e) => setExportCardId(e.target.value)}
-                  disabled={state.cards.length === 0}
-                  style={{ flex: 1, minWidth: 140, maxWidth: 260 }}
-                >
-                  {state.cards.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  className="btn sm primary"
-                  disabled={busy || exporting || !exportCardId}
-                  onClick={() => handleExportCardPng(exportCardId)}
-                >
-                  导出当前角色卡 (.png)
-                </button>
+              <div className="form-grid" style={{ gap: 8 }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <select
+                    value={exportCardId}
+                    onChange={(e) => setExportCardId(e.target.value)}
+                    disabled={state.cards.length === 0}
+                    style={{ flex: 1, minWidth: 120 }}
+                  >
+                    {state.cards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        角色卡：{c.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn sm primary"
+                    disabled={busy || exporting || !exportCardId}
+                    onClick={() => handleExportCardPng(exportCardId)}
+                  >
+                    导出 PNG
+                  </button>
+                  <button
+                    className="btn sm"
+                    disabled={busy || exporting || !exportCardId}
+                    onClick={() => handleExportTextAsset('card_json', { cardId: exportCardId })}
+                  >
+                    导出 JSON
+                  </button>
+                </div>
+
+                {state.worldbooks.length > 0 && (
+                  <div className="row" style={{ gap: 6 }}>
+                    <select
+                      value={exportWbId}
+                      onChange={(e) => setExportWbId(e.target.value)}
+                      style={{ flex: 1, minWidth: 120 }}
+                    >
+                      {state.worldbooks.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          世界书：{w.name}（{w.entryCount} 条）
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn sm"
+                      disabled={busy || exporting || !exportWbId}
+                      onClick={() =>
+                        handleExportTextAsset('worldbook_json', { worldbookId: exportWbId })
+                      }
+                    >
+                      导出 ST 世界书 (.json)
+                    </button>
+                  </div>
+                )}
+
+                {state.presets.length > 0 && (
+                  <div className="row" style={{ gap: 6 }}>
+                    <select
+                      value={exportPresetId}
+                      onChange={(e) => setExportPresetId(e.target.value)}
+                      style={{ flex: 1, minWidth: 120 }}
+                    >
+                      {state.presets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          预设：{p.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn sm"
+                      disabled={busy || exporting || !exportPresetId}
+                      onClick={() =>
+                        handleExportTextAsset('preset_native_json', { presetId: exportPresetId })
+                      }
+                      title="完整保留 AgyTavern 模块、快捷指令与自定义样式"
+                    >
+                      导出原生 JSON
+                    </button>
+                    <button
+                      className="btn sm"
+                      disabled={busy || exporting || !exportPresetId}
+                      onClick={() =>
+                        handleExportTextAsset('preset_st_json', { presetId: exportPresetId })
+                      }
+                      title="转换为 SillyTavern OpenAI 预设格式"
+                    >
+                      导出 ST JSON
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
           {/* Read-only SillyTavern Catalog */}
           <div className="panel-section">
-            <h3>从 SillyTavern 一键只读导入（{state.stCatalog?.stRoot || '未挂载'}）</h3>
+            <h3>从本地 SillyTavern 目录一键只读导入（{state.stCatalog?.stRoot || '未配置'}）</h3>
             {state.stCatalog?.stRoot ? (
               <>
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
@@ -3510,15 +4115,29 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   {state.stCatalog.presets.map((p) => (
                     <div key={p.relPath} className="import-row">
                       <span>{p.name}</span>
-                      <button
-                        className="btn sm"
-                        disabled={busy}
-                        onClick={() =>
-                          callTool('rp_app_import_st', { kind: 'preset', relPath: p.relPath })
-                        }
-                      >
-                        导入并激活
-                      </button>
+                      <div className="row" style={{ gap: 4 }}>
+                        <button
+                          className="btn sm"
+                          disabled={busy}
+                          onClick={() =>
+                            callTool('rp_app_import_st', { kind: 'preset', relPath: p.relPath })
+                          }
+                        >
+                          导入并激活
+                        </button>
+                        <button
+                          className="btn sm"
+                          title="复制给 rp-studio-editor 精译此预设"
+                          onClick={() =>
+                            copyText(
+                              `/port-preset ${state.stCatalog.stRoot}/${p.relPath}`,
+                              `已复制精译指令（${p.name}），请到 rp-studio-editor 粘贴发送`,
+                            )
+                          }
+                        >
+                          精译
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -3560,7 +4179,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
                   世界书（worlds）：导入并自动挂载到当前剧目
                 </p>
-                <div className="import-list">
+                <div className="import-list" style={{ marginBottom: 12 }}>
                   {state.stCatalog.worldbooks.map((w) => {
                     const base = w.name.replace(/\.json$/i, '');
                     const matchedWb = state.worldbooks.find(
@@ -3607,10 +4226,36 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     );
                   })}
                 </div>
+
+                {Array.isArray(state.stCatalog.chats) && state.stCatalog.chats.length > 0 && (
+                  <>
+                    <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+                      聊天记录（chats）：导入为新剧目并自动载入最近上下文续写
+                    </p>
+                    <div className="import-list">
+                      {state.stCatalog.chats.slice(0, 40).map((ch) => (
+                        <div key={ch.relPath} className="import-row">
+                          <span>
+                            <span className="tag">{ch.characterDir}</span> {ch.name}
+                          </span>
+                          <button
+                            className="btn sm"
+                            disabled={busy}
+                            onClick={() =>
+                              callTool('rp_app_import_st', { kind: 'chat', relPath: ch.relPath })
+                            }
+                          >
+                            导入续写
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
               </>
             ) : (
               <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                未检测到只读 SillyTavern 目录（容器内默认挂载 <code>/mnt/st-data</code>）。
+                未配置本地 SillyTavern 目录（可直接用上方拖拽上传区导入文件，或通过环境变量 <code>AGY_ST_DATA_DIR</code> 指向你的酒馆 <code>data/default-user</code> 目录）。
               </p>
             )}
           </div>

@@ -17,6 +17,22 @@ export interface CommittedTurnRef {
 }
 
 export const CHECKPOINT_REHYDRATION_MARKER = '[AgyTavern · 原生压缩后自动重注]';
+export const STANDBY_WAKEUP_MARKER = '✦ AgyTavern 待命中';
+
+export interface TranscriptOocExcerpt {
+  index: number;
+  userMessage: string;
+  assistantReply: string;
+}
+
+export interface StartEligibilityResult {
+  eligible: boolean;
+  reason: 'empty' | 'standby_wakeup' | 'has_history';
+  assistantTurns: number;
+  userTurns: number;
+  toolCalls: number;
+  byteSize: number;
+}
 
 export interface LiveTranscriptTelemetry {
   conversationId: string;
@@ -245,7 +261,7 @@ function parseCampaignArcFromTranscriptHead(
 ): number | null {
   try {
     const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(12288);
+    const buf = Buffer.alloc(32768);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
     const head = buf.subarray(0, bytesRead).toString('utf8');
@@ -685,4 +701,212 @@ export function extractLatestTurnFromTranscript(
   } catch {
     return null;
   }
+}
+
+function readActiveTranscriptRecords(
+  transcriptPath?: string,
+  conversationId?: string,
+  preferFull = false,
+): { fp: string; byteSize: number; activeSteps: Array<Record<string, unknown>> } | null {
+  const baseFp = resolveTranscriptPath(transcriptPath, conversationId);
+  if (!baseFp) return null;
+  const fullCandidate = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
+  const fp = preferFull && fs.existsSync(fullCandidate) ? fullCandidate : baseFp;
+  try {
+    const stat = fs.statSync(fp);
+    const raw = fs.readFileSync(fp, 'utf8');
+    const activeSteps: Array<Record<string, unknown>> = [];
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof obj.step_index === 'number') {
+          while (
+            activeSteps.length > 0 &&
+            typeof activeSteps[activeSteps.length - 1].step_index === 'number' &&
+            (activeSteps[activeSteps.length - 1].step_index as number) >= obj.step_index
+          ) {
+            activeSteps.pop();
+          }
+        }
+        activeSteps.push(obj);
+      } catch {
+        // skip partially flushed line
+      }
+    }
+    return { fp, byteSize: stat.size, activeSteps };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check whether a conversation is eligible for `/rp-start`:
+ * - Strictly allows brand-new empty conversations (0 prior assistant turns), OR
+ * - Allows a single tiny workspace lazy-load wakeup turn where `rp-director` only replied
+ *   with the unbound standby notice (0 tool calls, <16KB transcript).
+ * Blocks all real existing conversations to prevent cross-contamination.
+ */
+export function inspectTranscriptForStartEligibility(
+  transcriptPath?: string,
+  conversationId?: string,
+): StartEligibilityResult {
+  const loaded = readActiveTranscriptRecords(transcriptPath, conversationId, false);
+  if (!loaded) {
+    return {
+      eligible: true,
+      reason: 'empty',
+      assistantTurns: 0,
+      userTurns: 0,
+      toolCalls: 0,
+      byteSize: 0,
+    };
+  }
+
+  let userTurns = 0;
+  let wakeupSlashTurns = 0;
+  let assistantTurns = 0;
+  let toolCalls = 0;
+  let firstAssistantText = '';
+
+  for (const step of loaded.activeSteps) {
+    const t = typeof step.type === 'string' ? step.type : '';
+    const content = typeof step.content === 'string' ? step.content : '';
+    if (t === 'USER_INPUT') {
+      userTurns += 1;
+      const clean = stripLeadingMentionsForCommand(sanitizeHostUserMessage(content));
+      if (/^\/(rp|rp-open|rp-start)\b/i.test(clean)) {
+        wakeupSlashTurns += 1;
+      }
+    } else if (t === 'PLANNER_RESPONSE') {
+      const text = content.trim();
+      if (text) {
+        assistantTurns += 1;
+        if (assistantTurns === 1) firstAssistantText = text;
+      }
+    } else if (
+      t &&
+      t !== 'SYSTEM_MESSAGE' &&
+      t !== 'EPHEMERAL_MESSAGE' &&
+      t !== 'USER_INPUT' &&
+      t !== 'PLANNER_RESPONSE' &&
+      t !== 'CHECKPOINT'
+    ) {
+      // Any executed tool call / generic tool result indicates a real active session
+      toolCalls += 1;
+    }
+  }
+
+  const nonWakeupUsers = Math.max(0, userTurns - wakeupSlashTurns);
+  if (assistantTurns === 0 && toolCalls === 0 && nonWakeupUsers === 0) {
+    return {
+      eligible: true,
+      reason: 'empty',
+      assistantTurns,
+      userTurns,
+      toolCalls,
+      byteSize: loaded.byteSize,
+    };
+  }
+
+  const isStandbyReply =
+    assistantTurns === 1 &&
+    toolCalls === 0 &&
+    nonWakeupUsers <= 1 &&
+    loaded.byteSize < 16384 &&
+    (firstAssistantText.includes(STANDBY_WAKEUP_MARKER) ||
+      (firstAssistantText.length <= 360 && /\/rp-start\b/i.test(firstAssistantText)));
+
+  if (isStandbyReply) {
+    return {
+      eligible: true,
+      reason: 'standby_wakeup',
+      assistantTurns,
+      userTurns,
+      toolCalls,
+      byteSize: loaded.byteSize,
+    };
+  }
+
+  return {
+    eligible: false,
+    reason: 'has_history',
+    assistantTurns,
+    userTurns,
+    toolCalls,
+    byteSize: loaded.byteSize,
+  };
+}
+
+/**
+ * Extract `/ooc` (and persistent OOC mode) discussions directly from the active
+ * conversation transcript so `/compact` pre-guide & `rp_recall_floors(mode="chat")`
+ * never lose OOC agreements even when `/ooc` turns don't call `rp_commit_turn`.
+ */
+export function extractOocExcerptsFromTranscript(
+  transcriptPath?: string,
+  conversationId?: string,
+  maxItems = 25,
+): TranscriptOocExcerpt[] {
+  const loaded = readActiveTranscriptRecords(transcriptPath, conversationId, true);
+  if (!loaded) return [];
+
+  const results: TranscriptOocExcerpt[] = [];
+  let inPersistentOoc = false;
+
+  for (let i = 0; i < loaded.activeSteps.length; i++) {
+    const step = loaded.activeSteps[i];
+    if (step.type !== 'USER_INPUT' || typeof step.content !== 'string') continue;
+
+    const raw = step.content;
+    const clean = sanitizeHostUserMessage(raw);
+    const cmd = stripLeadingMentionsForCommand(clean);
+
+    const oocMatch = cmd.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
+    const theaterMatch = cmd.match(/^\/theater(?:\s+([\s\S]*))?$/i);
+    if (oocMatch) {
+      const rest = (oocMatch[1] || '').trim();
+      if (/^(on|lock|开启|锁定)$/i.test(rest)) {
+        inPersistentOoc = true;
+        continue;
+      }
+      if (/^(off|unlock|关闭|退出)$/i.test(rest)) {
+        inPersistentOoc = false;
+        continue;
+      }
+      if (!rest) continue;
+    } else if (theaterMatch) {
+      inPersistentOoc = false;
+      continue;
+    }
+
+    const isOocTurn =
+      Boolean(oocMatch && (oocMatch[1] || '').trim()) ||
+      /\/ooc\s+is a \[Slash Command\]:/i.test(raw) ||
+      (inPersistentOoc && !/^\/(compact|sessions|history|rp|rp-open|rp-start)\b/i.test(cmd));
+
+    if (!isOocTurn) continue;
+
+    const userText = oocMatch ? (oocMatch[1] || '').trim() : clean;
+    if (!userText) continue;
+
+    const replyParts: string[] = [];
+    for (let j = i + 1; j < loaded.activeSteps.length; j++) {
+      const next = loaded.activeSteps[j];
+      if (next.type === 'USER_INPUT') break;
+      if (next.type === 'PLANNER_RESPONSE' && typeof next.content === 'string') {
+        const txt = next.content.trim();
+        if (txt && !isBareTurnStub(txt)) replyParts.push(txt);
+      }
+    }
+
+    results.push({
+      index: results.length + 1,
+      userMessage: userText,
+      assistantReply: replyParts.join('\n\n').trim(),
+    });
+  }
+
+  return results.slice(-Math.max(1, maxItems));
 }

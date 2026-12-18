@@ -174,7 +174,10 @@ describe('Non-destructive Floor Amend (Full Replace & Mid-Floor Splice)', () => 
       const compactFp = path.join(logDir, 'transcript.jsonl');
       const fullFp = path.join(logDir, 'transcript_full.jsonl');
 
-      await runSessionStart({ conversationId: convId, transcriptPath: compactFp }, tmpRoot);
+      await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '/rp-start', transcriptPath: compactFp },
+        tmpRoot,
+      );
       const branch = store.getActiveBranch(camp.id)!;
 
       // Seed Floor #1

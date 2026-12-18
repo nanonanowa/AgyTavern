@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { sanitizeHostUserMessage, stripLegacyStoryWrappers } from './telemetry.js';
+import { stripPngMetadataChunks } from './st-importer.js';
+import { createDefaultNarrativePreset } from './default-preset.js';
 import type {
   ActiveTurnContext,
   ArchiveSnapshotInfo,
@@ -33,7 +36,12 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   showLoreTriggerNotice: false,
   branchSortOrder: 'recent',
   cardSortOrder: 'recent',
-  enableLegacyManualCompact: false,
+  themePreset: 'auto',
+  customCssSafeMode: false,
+  allowPresetCss: true,
+  allowCardCss: true,
+  allowedImageDomains: [],
+  autoCheckUpdates: true,
 };
 
 function findInstalledRepoRoot(): string | null {
@@ -59,13 +67,52 @@ function findInstalledRepoRoot(): string | null {
   return null;
 }
 
+export function isPathInside(rootDir: string, targetPath: string): boolean {
+  const normRoot = path.resolve(rootDir);
+  const normTarget = path.resolve(targetPath);
+  const rel =
+    process.platform === 'win32'
+      ? path.relative(normRoot.toLowerCase(), normTarget.toLowerCase())
+      : path.relative(normRoot, normTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function syncSleepMs(ms: number): void {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    const view = new Int32Array(sab);
+    Atomics.wait(view, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // brief fallback spin
+    }
+  }
+}
+
+function renameSyncWithRetry(src: string, dst: string): void {
+  const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code || '';
+      if (!retryCodes.has(code) || attempt === 5) break;
+      syncSleepMs(20 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
 export function resolveWorkspaceRoot(): string {
   const candidates = [
     process.env.AGY_TAVERN_WORKSPACE,
-    '/workspace/AgyTavern',
     findInstalledRepoRoot(),
     process.env.PLUGIN_DATA,
-    process.cwd(),
+    '/workspace/AgyTavern',
   ].filter((p): p is string => Boolean(p && p.trim()));
 
   for (const dir of candidates) {
@@ -75,7 +122,13 @@ export function resolveWorkspaceRoot(): string {
       // continue
     }
   }
-  return path.resolve(process.cwd());
+  const fallback = path.join(os.homedir(), '.agy-tavern');
+  try {
+    fs.mkdirSync(fallback, { recursive: true });
+    return path.resolve(fallback);
+  } catch {
+    return path.resolve(process.cwd());
+  }
 }
 
 export function resolveStDataRoot(): string | null {
@@ -95,12 +148,17 @@ export function resolveStDataRoot(): string | null {
   return null;
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 export function sanitizeId(raw: string, fallback = 'item'): string {
-  const cleaned = String(raw || '')
+  let cleaned = String(raw || '')
     .trim()
     .replace(/[^\p{L}\p{N}_-]+/gu, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 64);
+  if (cleaned && WINDOWS_RESERVED_NAME_RE.test(cleaned)) {
+    cleaned = `${cleaned}_${fallback}`;
+  }
   return cleaned || `${fallback}_${crypto.randomBytes(4).toString('hex')}`;
 }
 
@@ -120,11 +178,10 @@ export class TavernStore {
     }
   }
 
-  /** Enforce strict path jail inside dataDir */
+  /** Enforce strict path jail inside dataDir (cross-platform, win32 case-safe) */
   public assertInDataDir(targetPath: string): string {
     const resolved = path.resolve(targetPath);
-    const prefix = this.dataDir.endsWith(path.sep) ? this.dataDir : `${this.dataDir}${path.sep}`;
-    if (resolved !== this.dataDir && !resolved.startsWith(prefix)) {
+    if (!isPathInside(this.dataDir, resolved)) {
       throw new Error(`Path escapes AgyTavern data jail: ${targetPath}`);
     }
     return resolved;
@@ -134,12 +191,24 @@ export class TavernStore {
     const safePath = this.assertInDataDir(filePath);
     fs.mkdirSync(path.dirname(safePath), { recursive: true });
     const tmpPath = `${safePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-    if (Buffer.isBuffer(data)) {
-      fs.writeFileSync(tmpPath, data);
-    } else {
-      fs.writeFileSync(tmpPath, data, 'utf8');
+    let moved = false;
+    try {
+      if (Buffer.isBuffer(data)) {
+        fs.writeFileSync(tmpPath, data);
+      } else {
+        fs.writeFileSync(tmpPath, data, 'utf8');
+      }
+      renameSyncWithRetry(tmpPath, safePath);
+      moved = true;
+    } finally {
+      if (!moved && fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     }
-    fs.renameSync(tmpPath, safePath);
   }
 
   private writeJsonAtomic(filePath: string, data: unknown): void {
@@ -169,6 +238,12 @@ export class TavernStore {
   }
 
   // ---- Presets ----
+  ensureDefaultPreset(): PresetProfile | null {
+    const existing = this.listPresets();
+    if (existing.length > 0) return existing[0];
+    return this.savePreset(createDefaultNarrativePreset());
+  }
+
   listPresets(): PresetProfile[] {
     const dir = path.join(this.dataDir, 'presets');
     return fs
@@ -237,7 +312,7 @@ export class TavernStore {
     if (!/\.(mjs|js)$/i.test(baseName)) return null;
     const presetsDir = path.resolve(this.dataDir, 'presets');
     const candidate = path.resolve(presetsDir, baseName);
-    if (!candidate.startsWith(presetsDir + path.sep)) return null;
+    if (!isPathInside(presetsDir, candidate) || candidate === presetsDir) return null;
     return candidate;
   }
 
@@ -281,15 +356,27 @@ export class TavernStore {
     }
     const cardsDir = path.resolve(this.dataDir, 'cards');
     const candidate = this.assertInDataDir(path.join(cardsDir, baseName));
-    if (!candidate.startsWith(cardsDir + path.sep)) return null;
+    if (!isPathInside(cardsDir, candidate) || candidate === cardsDir) return null;
     return candidate;
+  }
+
+  ensureUniqueCardId(baseIdOrName: string): string {
+    const base = sanitizeId(baseIdOrName, 'card');
+    if (!this.getCard(base)) return base;
+    let suffix = 2;
+    while (this.getCard(`${base}_${suffix}`)) {
+      suffix += 1;
+    }
+    return `${base}_${suffix}`;
   }
 
   saveCardAvatar(cardId: string, pngBuffer: Buffer): string {
     const safeId = sanitizeId(cardId, 'card');
     const filename = `${safeId}.png`;
     const targetPath = this.assertInDataDir(path.join(this.dataDir, 'cards', filename));
-    this.writeFileAtomic(targetPath, pngBuffer);
+    // Strip multi-MB chara/ccv3 JSON text chunks so portrait thumbnails stay compact and render reliably
+    const cleanPng = stripPngMetadataChunks(pngBuffer);
+    this.writeFileAtomic(targetPath, cleanPng);
     const existing = this.getCard(safeId);
     if (existing && existing.avatarFile !== filename) {
       this.saveCard({ ...existing, avatarFile: filename });
@@ -621,11 +708,8 @@ export class TavernStore {
 
   private writeArcTurnsAtomic(campaignId: string, arc: number, turns: StoryTurn[]): void {
     const fp = this.arcFilePath(campaignId, arc);
-    fs.mkdirSync(path.dirname(fp), { recursive: true });
-    const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    fs.writeFileSync(tmp, body, 'utf8');
-    fs.renameSync(tmp, fp);
+    this.writeFileAtomic(fp, body);
   }
 
   appendTurn(
@@ -932,6 +1016,19 @@ export class TavernStore {
     );
   }
 
+  saveHandoffTail(
+    campaignId: string,
+    turns: HandoffTailTurn[],
+    branchId?: string,
+  ): HandoffTailTurn[] {
+    const clean = Array.isArray(turns) ? turns : [];
+    this.writeJsonAtomic(
+      path.join(this.resolveStateDir(campaignId, branchId), 'handoff-tail.json'),
+      clean,
+    );
+    return clean;
+  }
+
   getCampaignVars(campaignId: string, branchId?: string): Record<string, unknown> {
     if (!campaignId) return {};
     return this.readJsonSafe<Record<string, unknown>>(
@@ -1107,7 +1204,7 @@ export class TavernStore {
       path.join(this.resolveStateDir(campaignId, branchId), 'archive-snapshots'),
     );
     const fullPath = this.assertInDataDir(path.join(snapDir, safeName));
-    if (!fullPath.startsWith(snapDir + path.sep)) {
+    if (!isPathInside(snapDir, fullPath) || fullPath === snapDir) {
       throw new Error(`Archive snapshot escapes snapshot directory: ${filename}`);
     }
     return { safeName, fullPath };
@@ -1192,6 +1289,20 @@ export class TavernStore {
 
   saveActiveTurnContext(ctx: ActiveTurnContext): void {
     this.writeJsonAtomic(path.join(this.dataDir, 'runtime', 'active-turn.json'), ctx);
+  }
+
+  clearActiveTurnContext(conversationId?: string): void {
+    const fp = this.assertInDataDir(path.join(this.dataDir, 'runtime', 'active-turn.json'));
+    if (!fs.existsSync(fp)) return;
+    if (conversationId) {
+      const cur = this.getActiveTurnContext();
+      if (cur && cur.conversationId !== conversationId) return;
+    }
+    try {
+      fs.unlinkSync(fp);
+    } catch {
+      // ignore
+    }
   }
 
   // ---- Taste Anchors ----

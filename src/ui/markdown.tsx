@@ -1,9 +1,10 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { looksLikeRichHtml, mountShadowHtmlPanel } from './html-panel';
 
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
-  // Tokenize: inline code, bold+italic, bold, italic, strikethrough, Chinese dialogue quotes
+function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+  // Tokenize: images, links, inline code, bold+italic, bold, italic, strikethrough, Chinese dialogue quotes
   const re =
-    /(`[^`\n]+`|\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|~~[^~\n]+?~~|\*[^*\n]+?\*|“[^”\n]+”|「[^」\n]+」|『[^』\n]+』)/g;
+    /(!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|`[^`\n]+`|\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|~~[^~\n]+?~~|\*[^*\n]+?\*|“[^”\n]+”|「[^」\n]+」|『[^』\n]+』)/g;
   const out: React.ReactNode[] = [];
   let lastIdx = 0;
   let match: RegExpExecArray | null;
@@ -16,7 +17,39 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     const token = match[0];
     const k = `${keyPrefix}-${partIdx++}`;
 
-    if (token.startsWith('`') && token.endsWith('`')) {
+    if (token.startsWith('![')) {
+      const m = token.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+      if (m && /^(?:https?:\/\/|data:image\/)/i.test(m[2])) {
+        out.push(
+          <img
+            key={k}
+            className="rp-img"
+            src={m[2]}
+            alt={m[1]}
+            loading="lazy"
+          />,
+        );
+      } else {
+        out.push(token);
+      }
+    } else if (token.startsWith('[')) {
+      const m = token.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      if (m && /^https?:\/\//i.test(m[2])) {
+        out.push(
+          <a
+            key={k}
+            className="rp-link"
+            href={m[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {m[1]}
+          </a>,
+        );
+      } else {
+        out.push(token);
+      }
+    } else if (token.startsWith('`') && token.endsWith('`')) {
       out.push(
         <code key={k} className="rp-code">
           {token.slice(1, -1)}
@@ -31,7 +64,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     } else if (token.startsWith('**') && token.endsWith('**')) {
       out.push(
         <strong key={k} className="rp-bold">
-          {renderInline(token.slice(2, -2), k)}
+          {depth < 3 ? renderInline(token.slice(2, -2), k, depth + 1) : token.slice(2, -2)}
         </strong>,
       );
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
@@ -43,7 +76,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
     } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
       out.push(
         <em key={k} className="rp-em">
-          {token.slice(1, -1)}
+          {depth < 3 ? renderInline(token.slice(1, -1), k, depth + 1) : token.slice(1, -1)}
         </em>,
       );
     } else if (
@@ -51,9 +84,14 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       (token.startsWith('「') && token.endsWith('」')) ||
       (token.startsWith('『') && token.endsWith('』'))
     ) {
+      const openQ = token.slice(0, 1);
+      const inner = token.slice(1, -1);
+      const closeQ = token.slice(-1);
       out.push(
         <span key={k} className="rp-dialogue">
-          {token}
+          {openQ}
+          {depth < 3 ? renderInline(inner, k, depth + 1) : inner}
+          {closeQ}
         </span>,
       );
     } else {
@@ -68,9 +106,23 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
   return out;
 }
 
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const t = line.trim();
+  return /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(t);
+}
+
 /**
- * Zero-dependency, CSP-safe React Markdown renderer tuned for Chinese/English RP prose.
- * Never uses dangerouslySetInnerHTML.
+ * Zero-dependency, CSP-safe React Markdown renderer tuned for Chinese/English RP prose
+ * (supports GFM tables, links, images, quotes with nested emphasis, code blocks, lists).
  */
 export const RpMarkdown: React.FC<{
   text: string;
@@ -107,6 +159,43 @@ export const RpMarkdown: React.FC<{
         <pre key={`b${bIdx++}`} className="rp-codeblock">
           {codeLines.join('\n')}
         </pre>,
+      );
+      continue;
+    }
+
+    // GFM Markdown Table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableRow(lines[i]);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim().length > 0) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      const tblKey = `tbl${bIdx++}`;
+      blocks.push(
+        <div key={tblKey} className="rp-table-wrap">
+          <table className="rp-table">
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi}>{renderInline(h, `${tblKey}-h${hi}`)}</th>
+                ))}
+              </tr>
+            </thead>
+            {rows.length > 0 && (
+              <tbody>
+                {rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {headers.map((_, ci) => (
+                      <td key={ci}>{renderInline(row[ci] || '', `${tblKey}-r${ri}-c${ci}`)}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>,
       );
       continue;
     }
@@ -201,7 +290,8 @@ export const RpMarkdown: React.FC<{
         /^(?:[-*_]\s*){3,}$/.test(ct) ||
         /^#{1,4}\s+/.test(ct) ||
         /^[-*•]\s+/.test(ct) ||
-        /^\d+\.\s+/.test(ct)
+        /^\d+\.\s+/.test(ct) ||
+        (ct.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
       ) {
         break;
       }
@@ -225,4 +315,38 @@ export const RpMarkdown: React.FC<{
       {blocks}
     </div>
   );
+});
+
+/**
+ * Isolated Shadow DOM container for rich HTML + `<style>` status bars inside RP panels.
+ */
+export const ShadowHtmlPanel: React.FC<{ html: string; className?: string }> = React.memo(
+  ({ html, className }) => {
+    const hostRef = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+      if (hostRef.current) {
+        mountShadowHtmlPanel(hostRef.current, html);
+      }
+    }, [html]);
+    return <div ref={hostRef} className={`shadow-panel-host ${className || ''}`.trim()} />;
+  },
+);
+
+/**
+ * Smart panel content renderer: renders rich HTML/CSS status bars inside Shadow DOM
+ * when HTML tags are present, otherwise renders with `<RpMarkdown>`.
+ */
+export const RichPanelContent: React.FC<{
+  text: string;
+  className?: string;
+  style?: React.CSSProperties;
+}> = React.memo(({ text, className, style }) => {
+  if (looksLikeRichHtml(text)) {
+    return (
+      <div className={className} style={style}>
+        <ShadowHtmlPanel html={text} />
+      </div>
+    );
+  }
+  return <RpMarkdown text={text} className={className} style={style} />;
 });

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .plugin-dist/
+release-out/
 .agents/plugins/agy-tavern/
 .agents/plugins.json
 .agents/skills/compact/

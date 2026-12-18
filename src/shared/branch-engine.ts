@@ -48,13 +48,13 @@ export interface BranchTreeSummary {
 }
 
 /**
- * Parse the SessionStart banner from the first 12KB of an Antigravity transcript.jsonl.
+ * Parse the SessionStart / `/rp-start` banner from the first 32KB of an Antigravity transcript.jsonl.
  * Supports both new headers (`| id:camp_xxx | 分支:br_xxx`) and legacy headers (`[AgyTavern · 当前剧目：NAME | 第 N 段]`).
  */
 export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
   try {
     const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(12288);
+    const buf = Buffer.alloc(32768);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
     const head = buf.subarray(0, bytesRead).toString('utf8');
@@ -67,7 +67,7 @@ export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHea
     if (!mainMatch) return null;
     const campaignName = mainMatch[1].trim();
     const arcNumber = Number(mainMatch[2]);
-    const idMatch = banner.match(/\|\s*id:([a-zA-Z0-9_\-\u4e00-\u9fff]+)/);
+    const idMatch = banner.match(/\|\s*id:([\p{L}\p{N}_-]+)/u);
     const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
 
     return {
@@ -362,8 +362,21 @@ export function resolveOrRegisterConversationBranch(params: {
   fallbackCampaignId?: string;
   hookState: HookRuntimeState;
   brainRootOverride?: string;
+  /**
+   * When false (default in production hooks), unregistered conversations without
+   * an `[AgyTavern · 当前剧目：...]` transcript banner return `null` so normal
+   * coding/editor conversations are NEVER hijacked by AgyTavern.
+   */
+  allowFallback?: boolean;
 }): { campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null {
-  const { store, conversationId, transcriptPath, fallbackCampaignId, hookState } = params;
+  const {
+    store,
+    conversationId,
+    transcriptPath,
+    fallbackCampaignId,
+    hookState,
+    allowFallback = false,
+  } = params;
   const allCampaigns = store.listCampaigns();
   if (allCampaigns.length === 0) return null;
 
@@ -425,7 +438,8 @@ export function resolveOrRegisterConversationBranch(params: {
     }
   }
 
-  // 3. Fallback: active campaign's active branch (e.g. unit test without transcript file)
+  // 3. Optional explicit fallback (disabled by default to protect non-RP chats!)
+  if (!allowFallback) return null;
   const fallbackCamp =
     (fallbackCampaignId ? store.getCampaign(fallbackCampaignId) : null) || allCampaigns[0];
   if (!fallbackCamp) return null;

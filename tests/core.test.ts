@@ -146,8 +146,14 @@ describe('AgyTavern Core & Hooks', () => {
 
       const camp = store.createCampaign({ name: '雨夜书馆', cardId: card.id, userName: '陈墨' });
 
-      // 1. SessionStart injects static card + constant lore
-      const startOut = await runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
+      // 1. SessionStart stays silent (Option B), while /rp-start binds and injects static card + constant lore
+      const silentStart = await runSessionStart({ conversationId: 'conv-1' }, tmpRoot);
+      expect(silentStart.injectSteps).toBeUndefined();
+      const startOut = await runPreInvocation(
+        { conversationId: 'conv-1', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
+      expect(startOut.terminationBehavior).toBe('terminate');
       expect(startOut.injectSteps?.length).toBeGreaterThan(0);
       const startJoined = startOut.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
       expect(startJoined).toContain('旧书馆地下室藏着禁忌手稿');
@@ -203,21 +209,9 @@ describe('AgyTavern Core & Hooks', () => {
       expect(nextText).toContain('活态导演压缩档案');
       expect(nextText).toContain('门轴发出低沉的吱呀声');
 
-      // 7. Tail builder sanity check
+      // 7. Tail builder sanity check (always recommends /compact, never legacy /rp-compact)
       const tail = buildPreInvocationTail({
         campaign: committed.meta,
-        card,
-        preset: null,
-        worldbooks: [],
-        lastUserInput: '/rp-compact',
-        recentTurns: [],
-        alreadyInjectedKeys: new Set(),
-        estimatedArcTokens: 120000,
-      });
-      expect(tail.text).toContain('/compact');
-      expect(tail.text).not.toContain('/rp-compact');
-      const legacyTail = buildPreInvocationTail({
-        campaign: camp,
         card,
         preset: null,
         worldbooks: [],
@@ -225,9 +219,9 @@ describe('AgyTavern Core & Hooks', () => {
         recentTurns: [],
         alreadyInjectedKeys: new Set(),
         estimatedArcTokens: 120000,
-        enableLegacyManualCompact: true,
       });
-      expect(legacyTail.text).toContain('/rp-compact');
+      expect(tail.text).toContain('/compact');
+      expect(tail.text).not.toContain('/rp-compact');
 
       // 8. Deduplicates identical entries shared between card embedded lorebook and external worldbook
       const deduped = collectAllLoreEntries(
@@ -373,8 +367,11 @@ describe('AgyTavern Core & Hooks', () => {
       });
       const camp = store.createCampaign({ name: '解耦测试局', cardId: card.id, presetId: preset.id });
 
-      // 1. SessionStart executes beforeSessionStart + custom compactionTemplate + varsPatch
-      const startRes = await runSessionStart({ conversationId: 'conv-proc' }, tmpRoot);
+      // 1. /rp-start executes beforeSessionStart + custom compactionTemplate + varsPatch
+      const startRes = await runPreInvocation(
+        { conversationId: 'conv-proc', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
       const startText = startRes.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
       expect(startText).toContain('初始好感=10');
       expect(startText).toContain('【自定义档案模板】');
@@ -726,18 +723,24 @@ describe('AgyTavern Core & Hooks', () => {
         userName: '陈墨',
       });
 
-      // 1. SessionStart emits user_markdown opening card and records session in sessions.json
+      // 1. /rp-start emits user_markdown opening card and records session in sessions.json
       expect(store.getConfig().outputMode).toBe('chat_inline');
       expect(store.getConfig().showLoreTriggerNotice).toBe(false);
-      const startChat = await runSessionStart({ conversationId: 'conv-stream' }, tmpRoot);
+      const startChat = await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
       const userCardStep = startChat.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
       expect(userCardStep).toBeDefined();
       expect(String(userCardStep!.systemMessage.metadata!.user_markdown)).toContain('你好，陈墨，雨停了。');
       expect(store.getCampaignSessions(camp.id).map((s) => s.conversationId)).toContain('conv-stream');
 
-      // Starting a second session (e.g. Arc 2 after compaction) includes clickable conversation:// link to Arc 1
+      // Starting a second session (e.g. Arc 2) includes clickable conversation:// link to Arc 1
       store.saveCampaign({ ...camp, arcNumber: 2, compactionCount: 1 });
-      const startArc2 = await runSessionStart({ conversationId: 'conv-stream-arc2' }, tmpRoot);
+      const startArc2 = await runPreInvocation(
+        { conversationId: 'conv-stream-arc2', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
       const arc2Card = startArc2.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
       expect(String(arc2Card?.systemMessage.metadata?.user_markdown || '')).toContain(
         'conversation://conv-stream',
@@ -781,6 +784,10 @@ describe('AgyTavern Core & Hooks', () => {
 
       // Enabling showLoreTriggerNotice adds the user_markdown notice when lore triggers
       store.saveConfig({ showLoreTriggerNotice: true });
+      await runPreInvocation(
+        { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: '/rp-start' },
+        tmpRoot,
+      );
       const preWithNotice = await runPreInvocation(
         { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: '我看着怀表。' },
         tmpRoot,

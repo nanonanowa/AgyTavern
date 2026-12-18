@@ -17,14 +17,17 @@ import {
   matchesLoreKeyword,
   scanTriggeredLoreAdvanced,
 } from './lore-engine.js';
-import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
+import {
+  CHECKPOINT_REHYDRATION_MARKER,
+  type TranscriptOocExcerpt,
+} from './telemetry.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
   '本局定调的世界观规则、主角与配角自由定制的人设边界（含明确删掉的设定）、用户中途确认的剧情方向/保留的延后方案、文风节奏偏好与具体点名的雷点反例。',
   '',
-  '【主角当前身体、穿戴与生效机制快照】（每次 compact 覆写为最新实时状态）',
-  '当前时间/地点/在场人物、衣着与封装完整度（逐层由内到外）、身体/生理与超凡状态、当前生效中的全部器物规则/参数/档位/操作方向。',
+  '【当前场景、衣着与实时状态快照】（每次 compact 覆写为最新实时状态）',
+  '当前时间/地点/在场人物、角色衣着与外在细节、身体/精神与特殊状态、当前生效中的关键规则或场景机制。',
   '',
   '【关键道具、契约与规则账本】（动态合并，已失效及时销项）',
   '按条目记录：物品或约定名 → 当前持有者/藏匿位置 → 绑定条件、生效规则、时限与违约后果。',
@@ -39,13 +42,29 @@ export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '早期压缩段浓缩为每段 100~150 字核心脉络，本次压缩追加 300~500 字具体事件链（只记硬事实、关键对话与因果转折，不写抽象套话；若在场景中途触发压缩，需原样保留当前未完动作与对话断点的精确状态）。',
 ].join('\n');
 
+const VOLATILE_STATIC_MACROS_RE =
+  /\{\{(?:time|date|weekday|isotime|isodate|idle_duration|time_UTC[+-]?\d*)\}\}/gi;
+
+/**
+ * Strip per-minute/per-day volatile SillyTavern clock macros from static prefix
+ * chunks so prefix caching never silently invalidates across turns or restarts.
+ */
+export function stripVolatileMacrosForStaticPrefix(text: string): string {
+  return String(text || '').replace(VOLATILE_STATIC_MACROS_RE, '');
+}
+
 export function substituteBasicMacros(
   text: string,
   vars: { user: string; char: string },
+  opts: { stripVolatileClockMacros?: boolean } = {},
 ): string {
-  return String(text || '')
+  let out = String(text || '')
     .replace(/\{\{user\}\}/gi, vars.user)
     .replace(/\{\{char\}\}/gi, vars.char);
+  if (opts.stripVolatileClockMacros) {
+    out = stripVolatileMacrosForStaticPrefix(out);
+  }
+  return out;
 }
 
 export function collectAllLoreEntries(
@@ -160,7 +179,7 @@ export function buildSessionStartSections(params: {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
   };
-  const sub = (s: string) => substituteBasicMacros(s, vars);
+  const sub = (s: string) => substituteBasicMacros(s, vars, { stripVolatileClockMacros: true });
 
   const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
   const constantEntries = allLore.filter((x) => x.entry.constant);
@@ -174,8 +193,16 @@ export function buildSessionStartSections(params: {
     } | 预设：${preset?.name || '默认'} | 用户：${vars.user} | 角色：${vars.char}]`,
   );
 
-  if (preset?.personaRolePrompt) {
-    sections.push(sub(preset.personaRolePrompt));
+  const effectivePersonaPrompt =
+    preset?.personaRolePrompt?.trim() ||
+    [
+      '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
+      '请严格以本会话提供的角色设定、世界观资料、压缩档案、近期剧情和下方激活的写作规则为准进行创作。',
+      '严禁代入编程助手身份，严禁在故事正文中提及代码、工具名称、系统规则或打破第四面墙（除非处于聊天/OOC模式）。',
+    ].join('\n');
+  sections.push(sub(effectivePersonaPrompt));
+
+  if (preset) {
     const sysMods = preset.modules.filter((m) => m.enabled && m.placement === 'system');
     if (sysMods.length > 0) {
       sections.push(
@@ -183,32 +210,32 @@ export function buildSessionStartSections(params: {
           sysMods.map((m) => `### ${m.name}\n${sub(m.content)}`).join('\n\n'),
       );
     }
-    const cleanedTheaterContract = (preset.outputContractTheater || '')
-      .split(/\r?\n/)
-      .filter((line) => !/写入\s*`?rp_commit_turn`?\s*的\s*`?game`?\s*字段/.test(line))
-      .join('\n')
-      .trim();
-    const contracts = [cleanedTheaterContract, preset.outputContractChat]
-      .filter(Boolean)
-      .map(sub);
-    contracts.push(
-      [
-        '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
-        '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-        '- 正文写完后，**务必**调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（`options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
-        '- 工具返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
-        '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
-      ].join('\n'),
+  }
+
+  const cleanedTheaterContract = (preset?.outputContractTheater || '')
+    .split(/\r?\n/)
+    .filter((line) => !/写入\s*`?rp_commit_turn`?\s*的\s*`?game`?\s*字段/.test(line))
+    .join('\n')
+    .trim();
+  const contracts = [cleanedTheaterContract, preset?.outputContractChat || '']
+    .filter(Boolean)
+    .map(sub);
+  contracts.push(
+    [
+      '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
+      '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
+      '- 正文写完后，**务必**调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
+      '- 工具返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
+      '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
+    ].join('\n'),
+  );
+  sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
+
+  if (preset?.compactionTemplate?.trim()) {
+    sections.push(
+      '## 本预设专属压缩规范（压缩上下文时遵循）\n' +
+        sub(preset.compactionTemplate.trim()),
     );
-    if (contracts.length > 0) {
-      sections.push('## 输出与模式契约\n' + contracts.join('\n\n'));
-    }
-    if (preset.compactionTemplate?.trim()) {
-      sections.push(
-        '## 本预设专属压缩规范（压缩上下文时遵循）\n' +
-          sub(preset.compactionTemplate.trim()),
-      );
-    }
   }
 
   if (campaign.userPersona.trim()) {
@@ -360,8 +387,6 @@ export function buildPreInvocationTail(params: {
   skipLoreScan?: boolean;
   /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
   suggestAmendHint?: boolean;
-  /** When true, context warning also mentions legacy `/rp-compact` alongside `/compact` (default: false) */
-  enableLegacyManualCompact?: boolean;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -377,13 +402,11 @@ export function buildPreInvocationTail(params: {
     alreadyInjectedKeys,
     estimatedArcTokens,
     extraPreBlocks,
-    outputMode = 'chat_inline',
     effectiveMode = campaign.mode,
     isSingleTurnOoc = false,
     modeSwitchNotice,
     skipLoreScan = false,
     suggestAmendHint = false,
-    enableLegacyManualCompact = false,
   } = params;
 
   const vars = {
@@ -443,7 +466,7 @@ export function buildPreInvocationTail(params: {
     // Always place the streaming + tool-commit anchor LAST so it has highest recency weight
     // and unambiguously overrides any legacy <options>/<game> tag reminders inside card/preset notes.
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交 \`options\`（3 条选项）、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
+      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）按当前预设契约提交 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
@@ -463,9 +486,7 @@ export function buildPreInvocationTail(params: {
   const warnThreshold = (campaign.warnTokenK || 110) * 1000;
   if (warnThreshold > 0 && estimatedArcTokens >= warnThreshold) {
     ruleLines.push(
-      enableLegacyManualCompact
-        ? `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户考虑压缩上下文（从 \`/\` 菜单发送 \`/compact\` 原位压缩，或使用 \`/rp-compact\` 手动归档）。`
-        : `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
+      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
     );
   }
 
@@ -519,8 +540,9 @@ export function buildNativeCompactionPreGuide(params: {
   arcTurns: StoryTurn[];
   branch?: CampaignBranch | null;
   userExtraInstructions?: string;
+  oocExcerpts?: TranscriptOocExcerpt[];
 }): string {
-  const { campaign, card, preset, arcTurns, branch, userExtraInstructions } = params;
+  const { campaign, card, preset, arcTurns, branch, userExtraInstructions, oocExcerpts } = params;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
@@ -586,6 +608,18 @@ export function buildNativeCompactionPreGuide(params: {
     }
   }
 
+  if (oocExcerpts && oocExcerpts.length > 0) {
+    lines.push(
+      '',
+      '### 💬 历史 OOC 协商记录（请将已确认的长期规则、人设调整与雷点并入 Commitments 与 Errors & Fixes 防复发清单）',
+    );
+    for (const item of oocExcerpts.slice(-20)) {
+      const u = item.userMessage.replace(/\s+/g, ' ').trim().slice(0, 160);
+      const a = item.assistantReply.replace(/\s+/g, ' ').trim().slice(0, 140);
+      lines.push(`- [OOC #${item.index}] 玩家：${u}${a ? ` → 共识/回复：${a}` : ''}`);
+    }
+  }
+
   const trimmedExtra = (userExtraInstructions || '').trim();
   if (trimmedExtra) {
     lines.push(
@@ -646,12 +680,15 @@ export function buildPostCheckpointRehydrationSections(params: {
       ? [...byFloor.values()].sort((a, b) => a.floor - b.floor).slice(-keepTail)
       : [];
 
+  // Do NOT re-inject stale legacy archive.md here: the freshly generated native
+  // <CONTEXT_SUMMARY> already supersedes older segment archives and prevents
+  // outdated physical/scene snapshots from contradicting the latest state.
   const built = buildSessionStartSections({
     campaign: params.campaign,
     card: params.card,
     preset: params.preset,
     worldbooks: params.worldbooks,
-    archiveMarkdown: params.archiveMarkdown,
+    archiveMarkdown: '',
     handoffTail: mergedTail,
     campaignVars: params.campaignVars,
     tasteAnchors: params.tasteAnchors,
