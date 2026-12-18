@@ -908,6 +908,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   const [showAllBranches, setShowAllBranches] = useState(false);
   const [cardExpandOverrides, setCardExpandOverrides] = useState<Record<string, boolean>>({});
   const [expandedRunsByCard, setExpandedRunsByCard] = useState<Record<string, boolean>>({});
+  const [pendingCardDeleteId, setPendingCardDeleteId] = useState<string | null>(null);
 
   // Context rehydration tail & warning threshold inputs (used by native /compact + meter)
   const [keepTailInput, setKeepTailInput] = useState(String(keepTailDraft));
@@ -1085,6 +1086,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       {
         cardId: string;
         cardName: string;
+        cardExists: boolean;
         avatarDataUrl?: string | null;
         greetingsCount?: number;
         embeddedLoreCount?: number;
@@ -1097,6 +1099,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       cardMap.set(c.id, {
         cardId: c.id,
         cardName: c.name,
+        cardExists: true,
         avatarDataUrl: c.avatarDataUrl,
         greetingsCount: c.greetingsCount,
         embeddedLoreCount: c.embeddedLoreCount,
@@ -1106,11 +1109,12 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       });
     }
     for (const run of state.campaigns || []) {
-      const cid = run.cardId || '__unknown__';
+      const cid = run.cardId && cardMap.has(run.cardId) ? run.cardId : '__orphan__';
       if (!cardMap.has(cid)) {
         cardMap.set(cid, {
-          cardId: cid,
-          cardName: run.name || '未归类角色卡',
+          cardId: '__orphan__',
+          cardName: '原卡已删的历史存档',
+          cardExists: false,
           importedAt: '',
           lastActiveAt: '',
           runs: [],
@@ -1128,6 +1132,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       );
     }
     groups.sort((a, b) => {
+      if (a.cardExists !== b.cardExists) return a.cardExists ? -1 : 1;
       if (cardSortOrder === 'name') {
         return a.cardName.localeCompare(b.cardName, 'zh-CN');
       }
@@ -1404,24 +1409,29 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
   const warnings = state.dataWarnings || [];
 
-  const renderWarningsBanner = () =>
-    warnings.length > 0 ? (
+  const renderWarningsBanner = () => {
+    if (warnings.length === 0) return null;
+    const hasErrors = warnings.some((w) => w.severity === 'error');
+    return (
       <div className="data-warning-banner" role="alert">
         <div className="data-warning-title">
-          ⚠ 检测到 {warnings.length} 条数据目录校验告警（损坏或异常的 JSON/JSONL 文件）
+          {hasErrors
+            ? `⚠ 检测到 ${warnings.length} 条数据目录校验告警（含损坏或格式异常的文件）`
+            : `ℹ 检测到 ${warnings.length} 条数据引用提醒（文件未损坏，可按需清理）`}
         </div>
         <ul className="data-warning-list">
           {warnings.map((w, idx) => (
             <li key={`${w.file}-${idx}`}>
               <span className={`tag ${w.severity === 'error' ? 'tag-danger' : 'gold'}`}>
-                {w.severity === 'error' ? '错误' : '警告'}
+                {w.severity === 'error' ? '错误' : '提醒'}
               </span>{' '}
               <code>{w.file}</code>：{w.message}
             </li>
           ))}
         </ul>
       </div>
-    ) : null;
+    );
+  };
 
   // ==========================================
   // INSPECTOR VIEW (Card / Worldbook / Preset)
@@ -2587,7 +2597,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, gap: 6 }}>
-              <h3 style={{ margin: 0 }}>角色卡与存档剧目（{campaignsByCard.length} 张卡）</h3>
+              <h3 style={{ margin: 0 }}>角色卡与存档剧目（{(state.cards || []).length} 张卡）</h3>
               <div className="row" style={{ gap: 6 }}>
                 <div className="mode-pill" title="角色卡排序方式">
                   {(
@@ -2636,11 +2646,12 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
             {campaignsByCard.length > 0 ? (
               campaignsByCard.map((group) => {
-                const isActiveCard = camp?.cardId === group.cardId;
+                const isActiveCard = group.cardExists && camp?.cardId === group.cardId;
                 const isExpanded =
                   group.cardId in cardExpandOverrides
                     ? cardExpandOverrides[group.cardId]
-                    : isActiveCard;
+                    : isActiveCard || !group.cardExists;
+                const playedRunsCount = group.runs.filter((r) => (r.turnCount || 0) > 0).length;
                 const showAllRuns = Boolean(expandedRunsByCard[group.cardId]);
                 const visibleRuns =
                   showAllRuns || group.runs.length <= 3
@@ -2677,6 +2688,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           <div className="row" style={{ gap: 5 }}>
                             <strong className="card-group-name">{group.cardName}</strong>
                             {isActiveCard && <span className="tag gold">当前卡</span>}
+                            {!group.cardExists && <span className="tag">原卡已删</span>}
                             <span className="tag">{group.runs.length} 局</span>
                             {typeof group.greetingsCount === 'number' && group.greetingsCount > 1 && (
                               <span className="tag">{group.greetingsCount} 开场白</span>
@@ -2693,7 +2705,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                         </div>
                       </button>
                       <div className="row" style={{ gap: 4 }}>
-                        {group.cardId !== '__unknown__' && (
+                        {group.cardExists && (
                           <button
                             className="btn sm"
                             disabled={inspectorLoading}
@@ -2702,7 +2714,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             查看卡
                           </button>
                         )}
-                        {group.cardId !== '__unknown__' && (
+                        {group.cardExists && (
                           <button
                             className="btn sm primary"
                             disabled={busy}
@@ -2721,23 +2733,76 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             + 新开一局
                           </button>
                         )}
-                        {group.cardId !== '__unknown__' && (
-                          <button
-                            className={`btn sm ${confirmKey === `del:card:${group.cardId}` ? 'danger' : ''}`}
-                            disabled={busy}
-                            title="删除此角色卡（仅删除角色卡本体，不影响已有存档文字）"
-                            onClick={() =>
-                              requestConfirm(`del:card:${group.cardId}`, () =>
-                                callTool('rp_app_manage_asset', {
-                                  kind: 'card',
-                                  op: 'delete',
-                                  id: group.cardId,
-                                }),
-                              )
-                            }
-                          >
-                            {confirmKey === `del:card:${group.cardId}` ? '确认删卡？' : '删卡'}
-                          </button>
+                        {group.cardExists && (
+                          pendingCardDeleteId === group.cardId ? (
+                            <>
+                              <button
+                                className="btn sm danger"
+                                disabled={busy}
+                                title="删除角色卡并自动清理未开玩的空剧目，保留有剧情记录的历史存档"
+                                onClick={async () => {
+                                  setPendingCardDeleteId(null);
+                                  await callTool('rp_app_manage_asset', {
+                                    kind: 'card',
+                                    op: 'delete',
+                                    id: group.cardId,
+                                    data: { cascadeCampaigns: 'empty' },
+                                  });
+                                }}
+                              >
+                                仅删卡（留 {playedRunsCount} 存档）
+                              </button>
+                              <button
+                                className="btn sm danger"
+                                disabled={busy}
+                                title="彻底删除角色卡及其名下全部剧目存档（不可恢复）"
+                                onClick={async () => {
+                                  setPendingCardDeleteId(null);
+                                  await callTool('rp_app_manage_asset', {
+                                    kind: 'card',
+                                    op: 'delete',
+                                    id: group.cardId,
+                                    data: { cascadeCampaigns: 'all' },
+                                  });
+                                }}
+                              >
+                                连同存档全删
+                              </button>
+                              <button
+                                className="btn sm"
+                                disabled={busy}
+                                onClick={() => setPendingCardDeleteId(null)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              className={`btn sm ${confirmKey === `del:card:${group.cardId}` ? 'danger' : ''}`}
+                              disabled={busy}
+                              title={
+                                playedRunsCount > 0
+                                  ? `该卡下有 ${playedRunsCount} 个已游玩存档，点击选择仅删卡或连同存档一起删除`
+                                  : '彻底删除此角色卡（同时自动清理名下未开玩的空剧目）'
+                              }
+                              onClick={() => {
+                                if (playedRunsCount > 0) {
+                                  setPendingCardDeleteId(group.cardId);
+                                } else {
+                                  requestConfirm(`del:card:${group.cardId}`, () =>
+                                    callTool('rp_app_manage_asset', {
+                                      kind: 'card',
+                                      op: 'delete',
+                                      id: group.cardId,
+                                      data: { cascadeCampaigns: 'empty' },
+                                    }),
+                                  );
+                                }
+                              }}
+                            >
+                              {confirmKey === `del:card:${group.cardId}` ? '确认删卡？' : '删卡'}
+                            </button>
+                          )
                         )}
                       </div>
                     </div>
@@ -2764,9 +2829,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                       {run.name}
                                     </span>
                                     <span className="tag">
-                                      {(run.compactionCount || 0) > 0
-                                        ? `已归档 ${run.compactionCount} 次`
-                                        : `第 ${run.arcNumber} 段`}
+                                      {(run.turnCount || 0) === 0
+                                        ? '未开玩'
+                                        : (run.compactionCount || 0) > 0
+                                          ? `${run.turnCount} 轮 · 已归档 ${run.compactionCount} 次`
+                                          : `${run.turnCount} 轮`}
                                     </span>
                                     {isCurrent && <span className="tag gold">当前</span>}
                                     {(run.lastActiveAt || run.updatedAt) && (
@@ -2790,22 +2857,20 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                         切换
                                       </button>
                                     )}
-                                    {state.campaigns.length > 1 && (
-                                      <button
-                                        className={`btn sm ${confirmKey === `camp:${run.id}` ? 'danger' : ''}`}
-                                        disabled={busy}
-                                        onClick={() =>
-                                          requestConfirm(`camp:${run.id}`, () =>
-                                            callTool('rp_app_update_campaign', {
-                                              action: 'delete_campaign',
-                                              campaignId: run.id,
-                                            }),
-                                          )
-                                        }
-                                      >
-                                        {confirmKey === `camp:${run.id}` ? '确认删除？' : '删除'}
-                                      </button>
-                                    )}
+                                    <button
+                                      className={`btn sm ${confirmKey === `camp:${run.id}` ? 'danger' : ''}`}
+                                      disabled={busy}
+                                      onClick={() =>
+                                        requestConfirm(`camp:${run.id}`, () =>
+                                          callTool('rp_app_update_campaign', {
+                                            action: 'delete_campaign',
+                                            campaignId: run.id,
+                                          }),
+                                        )
+                                      }
+                                    >
+                                      {confirmKey === `camp:${run.id}` ? '确认删除？' : '删除'}
+                                    </button>
                                   </div>
                                 </div>
                               );

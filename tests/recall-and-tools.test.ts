@@ -655,4 +655,94 @@ describe('Data Guard & Campaign Radar Index', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('deleteCardWithCleanup wipes unplayed 0-turn runs, detaches played archives cleanly, and supports cascade all with zero validation warnings', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-delcard-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      // Keep a second card alive so validCardIds.size > 0 triggers dangling cardId checks
+      store.saveCard({
+        id: 'card_keep',
+        name: '保留卡',
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: 'hi',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+      });
+
+      // Card A: 1 empty 0-turn campaign + 1 played campaign
+      store.saveCard({
+        id: 'card_alpha',
+        name: '测试卡A',
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: 'hello',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+      });
+      const emptyCamp = store.createCampaign({ name: '空局', cardId: 'card_alpha' });
+      const playedCamp = store.createCampaign({ name: '已玩局', cardId: 'card_alpha' });
+      store.appendTurn(playedCamp.id, {
+        mode: 'theater',
+        userMessage: '推开门',
+        game: '门后一片漆黑。',
+        options: [],
+        comment: '',
+      });
+
+      const resEmpty = store.deleteCardWithCleanup('card_alpha', { cascadeCampaigns: 'empty' });
+      expect(resEmpty.removed).toBe(true);
+      expect(resEmpty.deletedCampaignIds).toEqual([emptyCamp.id]);
+      expect(resEmpty.detachedCampaignIds).toEqual([playedCamp.id]);
+      expect(store.getCard('card_alpha')).toBeNull();
+      expect(store.getCampaign(emptyCamp.id)).toBeNull();
+      const keptCamp = store.getCampaign(playedCamp.id);
+      expect(keptCamp).not.toBeNull();
+      expect(keptCamp?.cardId).toBe('');
+      expect(validateDataDirectory(store.dataDir)).toEqual([]);
+
+      // Card B: cascadeCampaigns: 'all' deletes even played campaigns cleanly
+      store.saveCard({
+        id: 'card_beta',
+        name: '测试卡B',
+        description: '',
+        personality: '',
+        scenario: '',
+        firstMessage: 'hello',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+      });
+      const betaCamp = store.createCampaign({ name: '全删局', cardId: 'card_beta' });
+      store.appendTurn(betaCamp.id, {
+        mode: 'theater',
+        userMessage: '行动',
+        game: '剧情内容。',
+        options: [],
+        comment: '',
+      });
+
+      const resAll = store.deleteCardWithCleanup('card_beta', { cascadeCampaigns: 'all' });
+      expect(resAll.removed).toBe(true);
+      expect(resAll.deletedCampaignIds).toEqual([betaCamp.id]);
+      expect(store.getCampaign(betaCamp.id)).toBeNull();
+      expect(validateDataDirectory(store.dataDir)).toEqual([]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

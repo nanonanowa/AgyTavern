@@ -302,6 +302,7 @@ export interface StudioState {
     cardId: string;
     arcNumber: number;
     compactionCount?: number;
+    turnCount?: number;
     mode: 'theater' | 'chat';
     updatedAt?: string;
     lastActiveAt?: string;

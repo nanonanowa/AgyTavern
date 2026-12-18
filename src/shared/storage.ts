@@ -431,8 +431,33 @@ export class TavernStore {
     return `data:image/png;base64,${buf.toString('base64')}`;
   }
 
-  deleteCard(cardId: string): boolean {
-    if (!cardId || !cardId.trim()) return false;
+  countCampaignTurns(campaignId: string): number {
+    const turnsDir = path.join(this.campaignDir(campaignId), 'turns');
+    if (!fs.existsSync(turnsDir)) return 0;
+    let total = 0;
+    for (const f of fs.readdirSync(turnsDir)) {
+      if (!/^arc-\d+\.jsonl$/.test(f)) continue;
+      try {
+        const raw = fs.readFileSync(path.join(turnsDir, f), 'utf8');
+        if (!raw) continue;
+        const lines = raw.split(/\r?\n/);
+        for (const line of lines) {
+          if (line.trim()) total += 1;
+        }
+      } catch {
+        // ignore unreadable turn file
+      }
+    }
+    return total;
+  }
+
+  deleteCardWithCleanup(
+    cardId: string,
+    options?: { cascadeCampaigns?: 'empty' | 'all' | 'none' },
+  ): { removed: boolean; deletedCampaignIds: string[]; detachedCampaignIds: string[] } {
+    if (!cardId || !cardId.trim()) {
+      return { removed: false, deletedCampaignIds: [], detachedCampaignIds: [] };
+    }
     const safeId = sanitizeId(cardId, 'card');
     const existing = this.getCard(safeId);
     const jsonPath = this.assertInDataDir(path.join(this.dataDir, 'cards', `${safeId}.json`));
@@ -455,7 +480,43 @@ export class TavernStore {
         }
       }
     }
-    return removed;
+
+    const mode = options?.cascadeCampaigns ?? 'empty';
+    const deletedCampaignIds: string[] = [];
+    const detachedCampaignIds: string[] = [];
+
+    if (removed && mode !== 'none') {
+      for (const camp of this.listCampaigns()) {
+        const matches =
+          camp.cardId === cardId ||
+          camp.cardId === safeId ||
+          (Boolean(camp.cardId) && sanitizeId(camp.cardId, 'card') === safeId);
+        if (!matches) continue;
+
+        if (mode === 'all') {
+          if (this.deleteCampaign(camp.id)) {
+            deletedCampaignIds.push(camp.id);
+          }
+        } else {
+          // Default 'empty': wipe unplayed 0-turn runs cleanly; preserve played archives without dangling cardId
+          const turns = this.countCampaignTurns(camp.id);
+          if (turns === 0) {
+            if (this.deleteCampaign(camp.id)) {
+              deletedCampaignIds.push(camp.id);
+            }
+          } else {
+            this.saveCampaign({ ...camp, cardId: '' });
+            detachedCampaignIds.push(camp.id);
+          }
+        }
+      }
+    }
+
+    return { removed, deletedCampaignIds, detachedCampaignIds };
+  }
+
+  deleteCard(cardId: string, options?: { cascadeCampaigns?: 'empty' | 'all' | 'none' }): boolean {
+    return this.deleteCardWithCleanup(cardId, options).removed;
   }
 
   // ---- User Personas ----
@@ -645,16 +706,33 @@ export class TavernStore {
   }
 
   deleteCampaign(campaignId: string): boolean {
-    const dir = this.campaignDir(campaignId);
+    const safeCampId = sanitizeId(campaignId, 'camp');
+    const dir = this.campaignDir(safeCampId);
     let removed = false;
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
       removed = true;
     }
     const cfg = this.getConfig();
-    if (cfg.activeCampaignId === sanitizeId(campaignId, 'camp')) {
+    if (cfg.activeCampaignId === safeCampId || cfg.activeCampaignId === campaignId) {
       const remaining = this.listCampaigns();
       this.saveConfig({ activeCampaignId: remaining[0]?.id || '' });
+    }
+    // Remove stale runtime conversation bindings & active turn context for the deleted campaign
+    const hookState = this.getHookState();
+    let hookChanged = false;
+    for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
+      if (meta?.campaignId === safeCampId || meta?.campaignId === campaignId) {
+        delete hookState.conversations[convId];
+        hookChanged = true;
+      }
+    }
+    if (hookChanged) {
+      this.saveHookState(hookState);
+    }
+    const activeTurn = this.getActiveTurnContext();
+    if (activeTurn && (activeTurn.campaignId === safeCampId || activeTurn.campaignId === campaignId)) {
+      this.clearActiveTurnContext();
     }
     return removed;
   }

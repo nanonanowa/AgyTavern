@@ -762,6 +762,7 @@ function buildStatePayload(
     }
     return {
       ...c,
+      turnCount: store.countCampaignTurns(c.id),
       lastActiveAt: latest || c.updatedAt,
     };
   });
@@ -2704,9 +2705,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           } else if (op === 'delete') {
             const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
             if (!targetId) throw new Error('删除角色卡时 id 不能为空');
-            const removed = store.deleteCard(targetId);
-            if (!removed) throw new Error(`未找到角色卡：${targetId}`);
-            toast = '已删除角色卡';
+            const cascadeMode =
+              data.cascadeCampaigns === 'all' || args.cascadeCampaigns === 'all'
+                ? 'all'
+                : 'empty';
+            const res = store.deleteCardWithCleanup(targetId, { cascadeCampaigns: cascadeMode });
+            if (!res.removed) throw new Error(`未找到角色卡：${targetId}`);
+            cachedAvatarsByCard.delete(sanitizeId(targetId, 'card'));
+            cachedAvatarsByCard.delete(targetId);
+            if (res.deletedCampaignIds.length > 0 || res.detachedCampaignIds.length > 0) {
+              latestTurnBeaconEvent = null;
+            }
+            if (cascadeMode === 'all' && res.deletedCampaignIds.length > 0) {
+              toast = `已彻底删除角色卡及关联的 ${res.deletedCampaignIds.length} 个剧目存档`;
+            } else if (res.deletedCampaignIds.length > 0 && res.detachedCampaignIds.length > 0) {
+              toast = `已删除角色卡（自动清理 ${res.deletedCampaignIds.length} 个空剧目，保留 ${res.detachedCampaignIds.length} 个有剧情的存档并已解绑原卡）`;
+            } else if (res.deletedCampaignIds.length > 0) {
+              toast = `已彻底删除角色卡（同时清理了 ${res.deletedCampaignIds.length} 个未开玩的空剧目）`;
+            } else if (res.detachedCampaignIds.length > 0) {
+              toast = `已删除角色卡（保留 ${res.detachedCampaignIds.length} 个有剧情的存档并已解绑原卡）`;
+            } else {
+              toast = '已删除角色卡';
+            }
           } else {
             throw new Error(`Unsupported op for card: ${op}`);
           }
@@ -3082,12 +3102,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
 
         invalidateDataWarningsCache();
-        const viewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
-        const viewBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
+        const rawViewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
+        const viewCampId =
+          rawViewCampId && store.getCampaign(rawViewCampId) ? rawViewCampId : undefined;
+        const viewCampDeleted = Boolean(rawViewCampId && !viewCampId);
+        const viewBranchId = viewCampId && typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
         const state = buildStatePayload({
           ...(viewCampId ? { campaignId: viewCampId } : {}),
           ...(viewBranchId ? { branchId: viewBranchId } : {}),
-          ...(!viewCampId && args.standby ? { standby: true } : {}),
+          ...(!viewCampId && (args.standby || viewCampDeleted) ? { standby: true } : {}),
         });
         return {
           content: [{ type: 'text', text: toast || 'ok' }],
