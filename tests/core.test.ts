@@ -910,6 +910,44 @@ describe('AgyTavern Core & Hooks', () => {
         tmpRoot,
       );
       expect(stopOoc.decision).toBeUndefined();
+
+      // Quoted single-turn `@[Quote]/ooc ...` -> PreInvocation MUST detect OOC and Stop MUST NOT force rp_commit_turn!
+      const quotedOocPre = await runPreInvocation(
+        {
+          conversationId: 'conv-stream',
+          invocationNum: 0,
+          lastUserInput: '<USER_REQUEST>\n@[Quote]/ooc 这个设定细节需要微调一下\n</USER_REQUEST>',
+        },
+        tmpRoot,
+      );
+      const quotedOocText = (quotedOocPre.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .join('\n');
+      expect(quotedOocText).toContain('[本轮锚点 · 单轮 OOC 讨论]');
+      expect(quotedOocText).not.toContain('[本轮锚点 · 正文流式模式（必守）]');
+
+      fs.writeFileSync(
+        missedFull,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'USER_INPUT',
+            content: '<USER_REQUEST>\n@[Quote]/ooc 这个设定细节需要微调一下\n</USER_REQUEST>',
+          }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: longProse }),
+        ].join('\n'),
+        'utf8',
+      );
+      const stopQuotedOoc = await runStop(
+        {
+          conversationId: 'conv-stream',
+          transcriptPath: missedCompact,
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+        },
+        tmpRoot,
+      );
+      expect(stopQuotedOoc.decision).toBeUndefined();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

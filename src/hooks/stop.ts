@@ -2,6 +2,7 @@ import { TavernStore } from '../shared/storage.js';
 import {
   extractLatestTurnFromTranscript,
   sanitizeHostUserMessage,
+  stripLeadingMentionsForCommand,
   stripLegacyStoryWrappers,
 } from '../shared/telemetry.js';
 import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
@@ -70,7 +71,9 @@ export async function runStop(
       ? convState.lastTurnExpectCommit
       : campaign.mode === 'theater';
   const cleanUserInput = sanitizeHostUserMessage(captured.userMessage || '');
-  const isSlashUtility = /^\/(ooc|compact|rp-compact|arc-compact|sessions|history)\b/i.test(cleanUserInput);
+  const cmdUserInput = stripLeadingMentionsForCommand(cleanUserInput);
+  const isSlashUtility =
+    /^\/(ooc|compact|rp-compact|arc-compact|sessions|history)\b/i.test(cmdUserInput);
   if (
     !captured.latestCommittedTurnId &&
     !payload.continuationActive &&

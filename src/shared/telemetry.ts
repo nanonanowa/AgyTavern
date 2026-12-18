@@ -582,6 +582,16 @@ export function sanitizeHostUserMessage(raw: string): string {
     .trim();
 }
 
+const LEADING_HOST_MENTIONS_RE = /^(?:@\[[^\]]+\]\s*)+/;
+
+/**
+ * Strip leading Antigravity mention chips (such as `@[Quote]` or `@[Quote] @[Quote]`)
+ * when detecting leading slash commands like `@[Quote]/ooc ...` or `@[Quote] /sessions`.
+ */
+export function stripLeadingMentionsForCommand(cleanInput: string): string {
+  return String(cleanInput || '').replace(LEADING_HOST_MENTIONS_RE, '').trim();
+}
+
 export function stripLegacyStoryWrappers(raw: string): string {
   return String(raw || '')
     .replace(/^\s*<game\b[^>]*>\s*/i, '')

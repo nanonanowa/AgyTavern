@@ -6,7 +6,11 @@ import {
   estimateArcContextTokens,
   splitIntoHookChunks,
 } from '../shared/prompt-engine.js';
-import { readTranscriptTelemetry, sanitizeHostUserMessage } from '../shared/telemetry.js';
+import {
+  readTranscriptTelemetry,
+  sanitizeHostUserMessage,
+  stripLeadingMentionsForCommand,
+} from '../shared/telemetry.js';
 import {
   buildBranchTreeSummaries,
   formatBranchTreeJumpMarkdown,
@@ -81,7 +85,11 @@ export async function runPreInvocation(
     }
   }
 
-  const input = sanitizeHostUserMessage(String(payload.lastUserInput || ''));
+  const rawInput = String(payload.lastUserInput || '');
+  const input = sanitizeHostUserMessage(rawInput);
+  // Strip leading host quote/mention chips (e.g. `@[Quote]/ooc ...`) when matching slash commands
+  const cmdInput = stripLeadingMentionsForCommand(input);
+  const hasOocSlashChip = /\/ooc\s+is a \[Slash Command\]:/i.test(rawInput);
   const forkNoticeStep = resolved.isNewlyForked
     ? {
         systemMessage: {
@@ -94,7 +102,7 @@ export async function runPreInvocation(
     : null;
 
   // Local zero-model slash command: /sessions [all] or /history [all]
-  const sessionsMatch = input.match(/^\/(sessions|history)(?:\s+([\s\S]*))?$/i);
+  const sessionsMatch = cmdInput.match(/^\/(sessions|history)(?:\s+([\s\S]*))?$/i);
   if (sessionsMatch) {
     const arg = (sessionsMatch[2] || '').trim();
     const showAll = /^(all|全部|--all|-a)$/i.test(arg);
@@ -131,8 +139,8 @@ export async function runPreInvocation(
   }
 
   // Local zero-model mode switches: /ooc on, /ooc off, bare /ooc, bare /theater
-  const oocMatch = input.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
-  const theaterMatch = input.match(/^\/theater(?:\s+([\s\S]*))?$/i);
+  const oocMatch = cmdInput.match(/^\/ooc(?:\s+([\s\S]*))?$/i);
+  const theaterMatch = cmdInput.match(/^\/theater(?:\s+([\s\S]*))?$/i);
   if (oocMatch) {
     const rest = (oocMatch[1] || '').trim();
     if (/^(on|lock|开启|锁定)$/i.test(rest)) {
@@ -218,7 +226,7 @@ export async function runPreInvocation(
   }
 
   // Do not inject story tail rules when the user is explicitly running /rp-compact
-  if (/^\/(rp-compact|arc-compact)\b/i.test(input)) {
+  if (/^\/(rp-compact|arc-compact)\b/i.test(cmdInput)) {
     if (payload.conversationId && state.conversations[payload.conversationId]) {
       state.conversations[payload.conversationId].lastTurnExpectCommit = false;
       store.saveHookState(state);
@@ -414,6 +422,10 @@ export async function runPreInvocation(
     effectiveMode = 'chat';
     isSingleTurnOoc = true;
     effectiveUserInput = rest || input;
+  } else if (hasOocSlashChip) {
+    effectiveMode = 'chat';
+    isSingleTurnOoc = true;
+    effectiveUserInput = input;
   } else if (theaterMatch) {
     const rest = (theaterMatch[1] || '').trim();
     if (campaign.mode !== 'theater') {
