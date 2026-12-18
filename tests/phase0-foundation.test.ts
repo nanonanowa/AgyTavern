@@ -220,7 +220,8 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
       expect(oocExcerpts).toHaveLength(1);
       expect(oocExcerpts[0].userMessage).toContain('不要用排比句');
 
-      // `@[Quote] /compact` matches via cmdInput AND feeds extracted OOC consensus into pre-guide!
+      // `@[Quote] /compact` matches via cmdInput and trusts native compaction with current context
+      // instead of re-injecting historical OOC excerpts from the full transcript.
       const compactRes = await runPreInvocation(
         {
           conversationId: convId,
@@ -232,7 +233,8 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
       );
       const compactText = (compactRes.injectSteps || []).map((s) => s.systemMessage.systemMessage).join('\n');
       expect(compactText).toContain('[AgyTavern · 原生 /compact RP 压缩专项指令');
-      expect(compactText).toContain('不要用排比句');
+      expect(compactText).not.toContain('历史 OOC 协商记录');
+      expect(compactText).not.toContain('不要用排比句');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

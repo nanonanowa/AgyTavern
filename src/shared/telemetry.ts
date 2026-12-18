@@ -841,8 +841,8 @@ export function inspectTranscriptForStartEligibility(
 
 /**
  * Extract `/ooc` (and persistent OOC mode) discussions directly from the active
- * conversation transcript so `/compact` pre-guide & `rp_recall_floors(mode="chat")`
- * never lose OOC agreements even when `/ooc` turns don't call `rp_commit_turn`.
+ * conversation transcript for on-demand `rp_recall_floors(mode="chat")` queries,
+ * even when `/ooc` turns don't call `rp_commit_turn`.
  */
 export function extractOocExcerptsFromTranscript(
   transcriptPath?: string,

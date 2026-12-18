@@ -7,7 +7,6 @@ import {
   splitIntoHookChunks,
 } from '../shared/prompt-engine.js';
 import {
-  extractOocExcerptsFromTranscript,
   inspectTranscriptForStartEligibility,
   readTranscriptTelemetry,
   sanitizeHostUserMessage,
@@ -405,11 +404,6 @@ export async function runPreInvocation(
     freshState.conversations[convId] = convState;
     store.saveHookState(freshState);
 
-    const oocExcerpts = extractOocExcerptsFromTranscript(
-      payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
-      payload.conversationId,
-      25,
-    );
     const guide = buildNativeCompactionPreGuide({
       campaign,
       card,
@@ -417,7 +411,6 @@ export async function runPreInvocation(
       arcTurns,
       branch,
       userExtraInstructions: (nativeCompactMatch[1] || '').trim(),
-      oocExcerpts,
     });
     const guideChunks = splitIntoHookChunks(guide);
     const injectSteps: HookInjectStep[] = guideChunks.map((chunk) => ({

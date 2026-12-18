@@ -17,10 +17,7 @@ import {
   matchesLoreKeyword,
   scanTriggeredLoreAdvanced,
 } from './lore-engine.js';
-import {
-  CHECKPOINT_REHYDRATION_MARKER,
-  type TranscriptOocExcerpt,
-} from './telemetry.js';
+import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -540,9 +537,8 @@ export function buildNativeCompactionPreGuide(params: {
   arcTurns: StoryTurn[];
   branch?: CampaignBranch | null;
   userExtraInstructions?: string;
-  oocExcerpts?: TranscriptOocExcerpt[];
 }): string {
-  const { campaign, card, preset, arcTurns, branch, userExtraInstructions, oocExcerpts } = params;
+  const { campaign, card, preset, arcTurns, branch, userExtraInstructions } = params;
   const vars = {
     user: campaign.userName || 'User',
     char: card?.name || campaign.name || 'Character',
@@ -605,18 +601,6 @@ export function buildNativeCompactionPreGuide(params: {
         const note = t.starNote ? `【批注：${t.starNote}】` : '';
         lines.push(`  - [#${t.floor}] ${note}${snippet}`);
       }
-    }
-  }
-
-  if (oocExcerpts && oocExcerpts.length > 0) {
-    lines.push(
-      '',
-      '### 💬 历史 OOC 协商记录（请将已确认的长期规则、人设调整与雷点并入 Commitments 与 Errors & Fixes 防复发清单）',
-    );
-    for (const item of oocExcerpts.slice(-20)) {
-      const u = item.userMessage.replace(/\s+/g, ' ').trim().slice(0, 160);
-      const a = item.assistantReply.replace(/\s+/g, ' ').trim().slice(0, 140);
-      lines.push(`- [OOC #${item.index}] 玩家：${u}${a ? ` → 共识/回复：${a}` : ''}`);
     }
   }
 
