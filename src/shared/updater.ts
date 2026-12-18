@@ -235,6 +235,7 @@ export async function checkForUpdates(params: {
 const SAFE_UPDATE_ENTRIES = [
   '.plugin-dist',
   'scripts',
+  'docs',
   'install.bat',
   'install.command',
   'README.md',

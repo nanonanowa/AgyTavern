@@ -76,7 +76,7 @@ npm run setup
 - **机械无损导入导出（零拒答、零 Token 消耗）**：
   - 导入：ST V2/V3 PNG 角色卡（支持 `tEXt`/`zTXt`/`iTXt` 块，自动剥离头像大元数据防止立绘丢失）、JSON 角色卡、世界书（完整保留 4 路次关键词逻辑/递归/正则）、ST 预设、**SillyTavern `.jsonl` 聊天记录**、整局全量备份包；
   - 导出：纯净小说（**单文件昼夜电子书 `.html`** / `.md` / `.txt`，自动清理思考标签与状态栏并智能分章）、完整 Markdown 对话归档、**SillyTavern `.jsonl` 聊天记录**、角色卡 PNG/JSON、世界书 JSON、预设原生/ST JSON、整局全量备份包。
-- **AI 精译与精修助手（`rp-studio-editor`）**：遇到带复杂 EJS / MVU 变量脚本 / 复杂正则的酒馆预设与角色卡，切到内置 Agent **`rp-studio-editor`** 运行 `/port-preset`、`/port-card`、`/migrate-chat` 或 `/export-novel`，自动调用本地 `scripts/studio-cli.mjs` 完成结构拆解、规则移植、干跑验证与文学润色！
+- **AI 精译与精修助手（`rp-studio-editor`）**：遇到带复杂 EJS / MVU 变量脚本 / 复杂正则的酒馆预设与角色卡，或想把剧目润色成书、用自然语言定制阅读器 CSS，切到内置 Agent **`rp-studio-editor`** 即可（新对话发一句 **「你好」** 就能看到互动功能菜单与示例；详细用法见 **[工坊助手使用指南 (`docs/studio-editor.md`)](./docs/studio-editor.md)**）。
 
 ### 5. 常用斜杠命令与操作边界（坦诚说明）
 | 命令 / 操作 | 作用 |

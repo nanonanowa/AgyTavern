@@ -40,8 +40,11 @@ function copyRec(src, dst) {
   }
 }
 
-// Copy self-contained .plugin-dist
+// Copy self-contained .plugin-dist and user docs
 copyRec(path.join(repoRoot, '.plugin-dist'), path.join(stageApp, '.plugin-dist'));
+if (fs.existsSync(path.join(repoRoot, 'docs'))) {
+  copyRec(path.join(repoRoot, 'docs'), path.join(stageApp, 'docs'));
+}
 
 // Copy runtime scripts & double-click installers
 fs.mkdirSync(path.join(stageApp, 'scripts'), { recursive: true });

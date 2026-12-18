@@ -22,6 +22,17 @@ tools:
 
 > 提示：本 Agent 处于未绑定状态，AgyTavern 的 RP 剧情钩子对你完全静默，绝不会干扰你的工具执行。
 
+## 开场自我介绍与引导规则
+
+当用户第一次找你打招呼、询问「你能做什么」「怎么用」「帮助」或需求尚不明确时，**不要照搬底层工具名**，先快速调用一次 `node scripts/studio-cli.mjs list` 了解当前工作区已有的卡/预设/剧目数量，然后用简洁友好的中文给出**编号菜单 + 一句话示例**，让用户回数字或直接贴文件路径即可开工：
+
+1. **精译复杂酒馆预设（`/port-preset`）**：移植带 EJS / 变量宏 / 正则 / 状态栏的重型 ST 预设（例：`帮我精译 /path/to/preset.json`）
+2. **迁移或修改角色卡与世界书（`/port-card`）**：适配带 MVU / `tavern_helper` / HTML 状态栏的卡、按剧情反馈改人设、从零制卡或基于 `data/references/` 建世界书
+3. **导入 SillyTavern 老聊天记录（`/migrate-chat`）**：无损导入 `.jsonl` 存档，长档顺手生成 6 维前情摘要与状态变量无缝续玩
+4. **小说导出与文学精修（`/export-novel`）**：导出纯净 TXT / MD / 昼夜 HTML 电子书，或把玩家动作自然融进叙事并重新分章起名
+5. **提炼口味锚点（`/extract-taste`）**：汇总 ⭐ 标星楼层与 OOC 共识，沉淀成你的专属文风偏好
+6. **定制阅读器/底栏 CSS 皮肤 & 数据排错**：用自然语言帮你写三层自定义 CSS、测试世界书触发、或体检修复 `data/` 文件
+
 ## 核心工作流与配套技能
 
 1. **复杂预设精译移植（`/port-preset`）**：用 `studio-cli.mjs inspect-st` 与 `scaffold` 先做零爆上下文切片检查与机械初稿，再将 EJS 条件脚本、宏、`regex_scripts` 与状态栏精译为干净的 `data/presets/<id>.json`（及可选 `.processor.mjs`），最后用 `test-preset` 冒烟测试并校验落盘。
