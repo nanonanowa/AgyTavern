@@ -38,6 +38,7 @@ import {
   resolveBranchFromTurnBeacon,
   syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
+import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import {
   buildCompactionAnchorTable,
@@ -911,6 +912,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           mood: { type: 'string' },
           outfit: { type: 'string' },
           summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
+          amend: {
+            type: 'boolean',
+            description:
+              'Set true ONLY when rewriting/amending the previous story floor (e.g. after /ooc feedback) instead of advancing to a new floor. Non-destructively replaces that floor on this branch and preserves revision history.',
+          },
+          amendFloor: {
+            type: 'number',
+            description:
+              'Optional explicit floor number to amend when amend=true (defaults to the latest story floor on this branch).',
+          },
+          amendAfterAnchor: {
+            type: 'string',
+            description:
+              'Optional exact 10-30 char phrase from the original target floor when rewriting ONLY from the middle onward. Everything up to and including this anchor is kept verbatim, and the newly streamed prose replaces everything after it.',
+          },
         },
       },
       _meta: {
@@ -1413,10 +1429,89 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           String(args.userMessage || '').trim() || captured?.userMessage || '',
         );
 
+        // Optional non-destructive amend (full-floor rewrite or partial mid-floor splice)
+        const amendFloorArg = toFiniteNumber(args.amendFloor);
+        const amendAnchorArg =
+          typeof args.amendAfterAnchor === 'string' ? args.amendAfterAnchor.trim() : '';
+        const wantsAmend =
+          Boolean(args.amend) || amendFloorArg !== undefined || Boolean(amendAnchorArg);
+
+        let amendTarget: StoryTurn | undefined;
+        let amendMode: 'replace' | 'splice' | undefined;
+        let amendPrefix: string | undefined;
+        let amendJoiner: string | undefined;
+        let amendAnchor: string | undefined;
+        let amendInstruction: string | undefined;
+        let revisionNumber: number | undefined;
+        let effectiveGame = rawGame;
+        let effectiveUserMsg = rawUserMsg;
+        let commitFloor = nextFloor;
+        let parentTurnId: string | undefined = prevAncestryHead?.id;
+
+        if (wantsAmend) {
+          if (amendFloorArg !== undefined) {
+            amendTarget = liveTurns.find((t) => t.floor === Math.round(amendFloorArg));
+          } else {
+            // Default to latest theater turn on current branch (falling back to prevHead)
+            for (let i = liveTurns.length - 1; i >= 0; i--) {
+              if (liveTurns[i].mode === 'theater') {
+                amendTarget = liveTurns[i];
+                break;
+              }
+            }
+            if (!amendTarget) amendTarget = prevHead;
+          }
+
+          if (!amendTarget) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    amendFloorArg !== undefined
+                      ? `⚠️ 当前分支本段中未找到第 #${Math.round(amendFloorArg)} 楼，无法修订。请检查 amendFloor 或省略 amend 作为新楼层提交。`
+                      : '⚠️ 当前分支尚无可修订的本段楼层，请省略 amend 作为新楼层提交。',
+                },
+              ],
+            };
+          }
+
+          if (amendAnchorArg) {
+            const spliced = spliceAmendedProse(amendTarget.game || '', amendAnchorArg, rawGame);
+            if (!spliced.matched) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: 'text',
+                    text: `⚠️ 未在原第 #${amendTarget.floor} 楼正文中找到锚点「${amendAnchorArg}」（原楼层未被修改）。请从原第 #${amendTarget.floor} 楼复制一段精确连续的 10~25 字原句重试 amendAfterAnchor，或省略 amendAfterAnchor 进行整楼修订。`,
+                  },
+                ],
+              };
+            }
+            amendMode = 'splice';
+            amendPrefix = spliced.prefix;
+            amendJoiner = spliced.joiner;
+            amendAnchor = spliced.matchedAnchorText || amendAnchorArg;
+            effectiveGame = spliced.mergedProse;
+          } else {
+            amendMode = 'replace';
+          }
+
+          commitFloor = amendTarget.floor;
+          parentTurnId = amendTarget.parentTurnId;
+          revisionNumber = (amendTarget.revisionNumber || (amendTarget.previousRevisions?.length || 0) + 1) + 1;
+          effectiveUserMsg = amendTarget.userMessage || rawUserMsg;
+          if (rawUserMsg && rawUserMsg !== amendTarget.userMessage) {
+            amendInstruction = rawUserMsg;
+          }
+        }
+
         const baseDraft = {
           mode,
-          userMessage: rawUserMsg,
-          game: rawGame,
+          userMessage: effectiveUserMsg,
+          game: effectiveGame,
           options,
           comment,
           commentLabel:
@@ -1428,7 +1523,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           status,
         };
 
-        // Run post-commit rules/processors immediately when prose is present;
+        // Run post-commit rules/processors immediately when new prose is present;
         // if prose is deferred to Stop hook backfill, let Stop hook run it once to avoid double side-effects.
         const processed = rawGame
           ? await runPostCommitProcessor({
@@ -1454,11 +1549,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
             branchId: branch.id,
-            ...(prevAncestryHead ? { parentTurnId: prevAncestryHead.id } : {}),
+            ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
             ...(Object.keys(processed.vars).length > 0 ? { varsSnapshot: processed.vars } : {}),
+            ...(amendTarget
+              ? {
+                  amendsTurnId: amendTarget.id,
+                  amendMode,
+                  ...(amendAnchor ? { amendAnchor } : {}),
+                  ...(amendPrefix !== undefined ? { amendPrefix } : {}),
+                  ...(amendJoiner !== undefined ? { amendJoiner } : {}),
+                  ...(amendInstruction ? { amendInstruction } : {}),
+                  revisionNumber,
+                  ...(amendTarget.starred ? { starred: true } : {}),
+                  ...(amendTarget.starNote ? { starNote: amendTarget.starNote } : {}),
+                }
+              : {}),
           },
-          nextFloor,
+          commitFloor,
           branch.arcNumber,
         );
 
@@ -1510,7 +1618,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             : estimateArcContextTokens(staticChars, [...liveTurns, turn], handoffTail);
 
         const branchTag = branch.kind === 'fork' ? ` · ${branch.label}` : '';
-        const commitText = `✦ 第 #${turn.floor} 楼已归档（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
+        const actionVerb = amendTarget
+          ? amendMode === 'splice'
+            ? `已局部修订 v${revisionNumber}`
+            : `已修订 v${revisionNumber}`
+          : '已归档';
+        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
 
         return {
           content: [{ type: 'text', text: commitText }],
@@ -1522,6 +1635,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               arcNumber: branch.arcNumber,
               branchId: branch.id,
               branchLabel: branch.label,
+              ...(amendMode ? { amendMode } : {}),
+              ...(revisionNumber ? { revisionNumber } : {}),
               outputMode,
               estimatedArcTokens,
               warnTokenK: camp.warnTokenK || 110,

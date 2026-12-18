@@ -52,6 +52,7 @@ function AgyTavernApp() {
   const [keepTailDraft, setKeepTailDraft] = useState(15);
   const [warnKDraft, setWarnKDraft] = useState(110);
   const [unfoldedFloors, setUnfoldedFloors] = useState<Record<number, boolean>>({});
+  const [floorRevIdx, setFloorRevIdx] = useState<Record<string, number>>({});
   const [collapsedPriorArcs, setCollapsedPriorArcs] = useState<Record<number, boolean>>({});
   const [activeNavKey, setActiveNavKey] = useState<string>('');
   const [flashNavKey, setFlashNavKey] = useState<string>('');
@@ -324,7 +325,10 @@ function AgyTavernApp() {
         sessionsLen: next.campaignSessions?.length || 0,
         floors: next.totalFloorCount,
         turnSig: [...(next.priorArcTurns || []), ...turns]
-          .map((t) => `${t.id}:${t.starred ? 1 : 0}:${t.folded ? 1 : 0}:${t.starNote?.length || 0}:${t.game?.length || 0}`)
+          .map(
+            (t) =>
+              `${t.id}:${t.starred ? 1 : 0}:${t.folded ? 1 : 0}:${t.starNote?.length || 0}:${t.game?.length || 0}:${t.revisionNumber || 1}:${t.previousRevisions?.length || 0}`,
+          )
           .join(','),
         fontSize: next.config?.fontSizePx,
         lineHeight: next.config?.lineHeight,
@@ -546,6 +550,7 @@ function AgyTavernApp() {
 
     if (campId !== prev.campId || timelineId !== prev.timelineId) {
       setUnfoldedFloors({});
+      setFloorRevIdx({});
       setUnreadFloorNum(null);
       setEditingNoteTurnId(null);
       if (campId !== prev.campId) {
@@ -1669,6 +1674,31 @@ function AgyTavernApp() {
                     const isEditingNote = editingNoteTurnId === turn.id;
                     const commentHeading =
                       turn.commentLabel || state.activePreset?.commentLabel || '💬 导演备注';
+                    const revisions = [
+                      ...(turn.previousRevisions || []),
+                      {
+                        id: turn.id,
+                        timestamp: turn.timestamp,
+                        game: turn.game,
+                        comment: turn.comment,
+                        options: turn.options,
+                        status: turn.status,
+                        tags: turn.tags,
+                        panels: turn.panels,
+                        amendMode: turn.amendMode,
+                        amendAnchor: turn.amendAnchor,
+                        amendInstruction: turn.amendInstruction,
+                        revisionNumber:
+                          turn.revisionNumber || (turn.previousRevisions?.length || 0) + 1,
+                      },
+                    ];
+                    const totalRevs = revisions.length;
+                    const activeRevIdx =
+                      floorRevIdx[turn.id] !== undefined
+                        ? Math.min(totalRevs - 1, Math.max(0, floorRevIdx[turn.id]))
+                        : totalRevs - 1;
+                    const viewingRev = revisions[activeRevIdx];
+                    const isViewingOldRev = activeRevIdx < totalRevs - 1;
 
                     return (
                       <React.Fragment key={turn.id}>
@@ -1713,30 +1743,86 @@ function AgyTavernApp() {
                           <div className="floor-meta">
                             <span className="tag gold">#{turn.floor}</span>
                             <span className="tag">第 {turn.arc} 段</span>
+                            {totalRevs > 1 && (
+                              <span
+                                className="tag gold"
+                                title={
+                                  viewingRev.amendInstruction
+                                    ? `修订说明：${viewingRev.amendInstruction}`
+                                    : viewingRev.amendAnchor
+                                      ? `局部修订锚点：${viewingRev.amendAnchor}`
+                                      : `第 ${activeRevIdx + 1} 版（共 ${totalRevs} 版）`
+                                }
+                              >
+                                {viewingRev.amendMode === 'splice'
+                                  ? `局部修订 v${activeRevIdx + 1}`
+                                  : activeRevIdx > 0
+                                    ? `修订 v${activeRevIdx + 1}`
+                                    : '原稿 v1'}
+                              </span>
+                            )}
                             {turn.mode === 'chat' && <span className="tag">OOC</span>}
-                            {showStatusBadge && turn.status?.timeOfDay && (
-                              <span className="tag">🕒 {turn.status.timeOfDay}</span>
+                            {showStatusBadge && viewingRev.status?.timeOfDay && (
+                              <span className="tag">🕒 {viewingRev.status.timeOfDay}</span>
                             )}
-                            {showStatusBadge && turn.status?.location && (
-                              <span className="tag">📍 {turn.status.location}</span>
+                            {showStatusBadge && viewingRev.status?.location && (
+                              <span className="tag">📍 {viewingRev.status.location}</span>
                             )}
-                            {showStatusBadge && turn.status?.mood && (
-                              <span className="tag">💭 {turn.status.mood}</span>
+                            {showStatusBadge && viewingRev.status?.mood && (
+                              <span className="tag">💭 {viewingRev.status.mood}</span>
                             )}
-                            {showStatusBadge && turn.status?.outfit && (
-                              <span className="tag">👔 {turn.status.outfit}</span>
+                            {showStatusBadge && viewingRev.status?.outfit && (
+                              <span className="tag">👔 {viewingRev.status.outfit}</span>
                             )}
-                            {turn.tags &&
-                              Object.entries(turn.tags).map(([k, v]) => (
+                            {viewingRev.tags &&
+                              Object.entries(viewingRev.tags).map(([k, v]) => (
                                 <span key={k} className="tag">
                                   {k}：{v}
                                 </span>
                               ))}
                           </div>
                           <div className="floor-actions">
+                            {totalRevs > 1 && (
+                              <span
+                                className="rev-switcher"
+                                title="切换查看本楼修订历史（‹ / › 对照旧版）"
+                              >
+                                <button
+                                  type="button"
+                                  className="rev-btn"
+                                  disabled={activeRevIdx <= 0}
+                                  onClick={() =>
+                                    setFloorRevIdx((prev) => ({
+                                      ...prev,
+                                      [turn.id]: Math.max(0, activeRevIdx - 1),
+                                    }))
+                                  }
+                                >
+                                  ‹
+                                </button>
+                                <span className="rev-label">
+                                  v{activeRevIdx + 1}/{totalRevs}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="rev-btn"
+                                  disabled={activeRevIdx >= totalRevs - 1}
+                                  onClick={() =>
+                                    setFloorRevIdx((prev) => ({
+                                      ...prev,
+                                      [turn.id]: Math.min(totalRevs - 1, activeRevIdx + 1),
+                                    }))
+                                  }
+                                >
+                                  ›
+                                </button>
+                              </span>
+                            )}
                             <button
                               className="icon-btn"
-                              onClick={() => copyText(turn.game, `已复制第 #${turn.floor} 楼正文`)}
+                              onClick={() =>
+                                copyText(viewingRev.game, `已复制第 #${turn.floor} 楼正文`)
+                              }
                               title="复制本楼正文"
                             >
                               复制
@@ -1879,15 +1965,34 @@ function AgyTavernApp() {
                           </button>
                         ) : (
                           <>
+                            {isViewingOldRev && (
+                              <div className="rev-history-banner">
+                                <span>
+                                  🕰 正在查看第 #{turn.floor} 楼历史版本 v{activeRevIdx + 1}（非当前定稿）
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() =>
+                                    setFloorRevIdx((prev) => ({
+                                      ...prev,
+                                      [turn.id]: totalRevs - 1,
+                                    }))
+                                  }
+                                >
+                                  回到最新 v{totalRevs}
+                                </button>
+                              </div>
+                            )}
                             {turn.userMessage && <div className="user-quote">{turn.userMessage}</div>}
                             <RpMarkdown
                               className="prose"
                               style={{ fontSize, lineHeight }}
-                              text={turn.game}
+                              text={viewingRev.game}
                             />
-                            {turn.panels && turn.panels.length > 0 && (
+                            {viewingRev.panels && viewingRev.panels.length > 0 && (
                               <div className="turn-panels">
-                                {turn.panels.map((panel, pi) =>
+                                {viewingRev.panels.map((panel, pi) =>
                                   panel.collapsible === false ? (
                                     <div key={panel.key || pi} className="turn-panel">
                                       <div className="turn-panel-summary" style={{ cursor: 'default' }}>
@@ -1908,23 +2013,23 @@ function AgyTavernApp() {
                                 )}
                               </div>
                             )}
-                            {turn.comment &&
+                            {viewingRev.comment &&
                               (showCommentByDefault ? (
                                 <div className="comment-box">
                                   <div className="comment-label">{commentHeading}</div>
-                                  <RpMarkdown text={turn.comment} />
+                                  <RpMarkdown text={viewingRev.comment} />
                                 </div>
                               ) : (
                                 <details className="comment-box comment-details">
                                   <summary className="comment-label">{commentHeading}</summary>
                                   <div style={{ marginTop: 6 }}>
-                                    <RpMarkdown text={turn.comment} />
+                                    <RpMarkdown text={viewingRev.comment} />
                                   </div>
                                 </details>
                               ))}
-                            {isLast && turn.options.length > 0 && (
+                            {isLast && !isViewingOldRev && viewingRev.options.length > 0 && (
                               <div className="options-list">
-                                {turn.options.map((opt, oi) => (
+                                {viewingRev.options.map((opt, oi) => (
                                   <div key={oi} className="option-row">
                                     <button
                                       className="option-btn"

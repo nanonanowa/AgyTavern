@@ -8,6 +8,7 @@ import type {
   StoryTurn,
 } from './types.js';
 import type { TavernStore } from './storage.js';
+import { foldAmendedTurns } from './amend.js';
 
 export interface CommittedTurnRef {
   turnId?: string;
@@ -74,7 +75,7 @@ export function resolveTranscriptPath(
 }
 
 const TURN_ID_RE = /\[id:(turn_[a-zA-Z0-9_-]+)\]/;
-const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档)/;
+const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档|局部修订|修订)/;
 
 export function parseCommittedRefFromText(
   text: string,
@@ -557,7 +558,7 @@ export function projectArcTurnsForTimeline(
     }
   }
 
-  return projected;
+  return foldAmendedTurns(projected);
 }
 
 export interface LatestTurnTranscriptCapture {

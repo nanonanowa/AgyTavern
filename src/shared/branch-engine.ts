@@ -9,6 +9,7 @@ import type {
   StoryTurn,
 } from './types.js';
 import type { TavernStore } from './storage.js';
+import { foldAmendedTurns } from './amend.js';
 import {
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
@@ -463,7 +464,7 @@ function resolveSegmentTurnsForBranch(
     const own = stored.filter((t) =>
       t.branchId ? t.branchId === branch.id : branch.id.startsWith('main_'),
     );
-    return sliceTurnsUpToId(own, cutoffTurnId);
+    return foldAmendedTurns(sliceTurnsUpToId(own, cutoffTurnId));
   }
 
   // Fallback when no transcript file exists (e.g. synthetic unit tests or rotated logs):
@@ -494,7 +495,7 @@ function resolveSegmentTurnsForBranch(
       combined.push(t);
     }
   }
-  return sliceTurnsUpToId(combined, cutoffTurnId);
+  return foldAmendedTurns(sliceTurnsUpToId(combined, cutoffTurnId));
 }
 
 /**

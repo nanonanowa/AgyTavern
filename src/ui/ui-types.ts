@@ -24,6 +24,27 @@ export interface StoryPanel {
   defaultCollapsed?: boolean;
 }
 
+export interface TurnRevisionItem {
+  id: string;
+  timestamp: string;
+  game: string;
+  comment: string;
+  options: string[];
+  status?: {
+    location?: string;
+    timeOfDay?: string;
+    mood?: string;
+    outfit?: string;
+    summary?: string;
+  };
+  tags?: Record<string, string>;
+  panels?: StoryPanel[];
+  amendMode?: 'replace' | 'splice';
+  amendAnchor?: string;
+  amendInstruction?: string;
+  revisionNumber: number;
+}
+
 export interface TurnItem {
   id: string;
   floor: number;
@@ -44,6 +65,12 @@ export interface TurnItem {
   };
   tags?: Record<string, string>;
   panels?: StoryPanel[];
+  amendsTurnId?: string;
+  amendMode?: 'replace' | 'splice';
+  amendAnchor?: string;
+  amendInstruction?: string;
+  revisionNumber?: number;
+  previousRevisions?: TurnRevisionItem[];
   starred?: boolean;
   starNote?: string;
   folded?: boolean;

@@ -7,6 +7,7 @@ import {
 } from '../shared/telemetry.js';
 import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
+import { mergeAmendProse } from '../shared/amend.js';
 
 interface StopPayload {
   conversationId?: string;
@@ -101,15 +102,41 @@ export async function runStop(
   const existingGame = stripLegacyStoryWrappers(target.game || '');
   const existingUserClean = sanitizeHostUserMessage(target.userMessage || '');
 
+  // For partial splice amends (`amendMode === 'splice'`), stitch captured suffix onto the preserved prefix
+  const isSpliceAmend = Boolean(target.amendMode === 'splice' && target.amendPrefix);
+  const candidateGame = isSpliceAmend
+    ? mergeAmendProse(
+        target.amendPrefix!,
+        target.amendJoiner ?? '\n\n',
+        cleanCapturedProse,
+        target.amendAnchor,
+      )
+    : cleanCapturedProse;
+  const isSplicePrefixOnly = Boolean(
+    isSpliceAmend &&
+      existingGame === target.amendPrefix!.trim() &&
+      cleanCapturedProse.length > 0,
+  );
+
   const needsProseBackfill =
     !existingGame ||
+    isSplicePrefixOnly ||
     existingGame !== (target.game || '').trim() ||
-    cleanCapturedProse.length > existingGame.length + 20;
-  const needsUserBackfill =
-    (!existingUserClean && Boolean(cleanCapturedUser)) ||
-    existingUserClean !== (target.userMessage || '').trim();
+    candidateGame.length > existingGame.length + 20;
 
-  if (!needsProseBackfill && !needsUserBackfill) {
+  const isAmendedTurn = Boolean(target.amendsTurnId);
+  const needsUserBackfill = isAmendedTurn
+    ? !existingUserClean && Boolean(cleanCapturedUser)
+    : (!existingUserClean && Boolean(cleanCapturedUser)) ||
+      existingUserClean !== (target.userMessage || '').trim();
+  const needsAmendInstrBackfill = Boolean(
+    isAmendedTurn &&
+      !target.amendInstruction &&
+      cleanCapturedUser &&
+      cleanCapturedUser !== existingUserClean,
+  );
+
+  if (!needsProseBackfill && !needsUserBackfill && !needsAmendInstrBackfill) {
     return {};
   }
 
@@ -120,15 +147,15 @@ export async function runStop(
       ? store.getPreset(cfg.activePresetId)
       : null;
 
-  let nextGame = needsProseBackfill ? cleanCapturedProse || existingGame : target.game;
+  let nextGame = needsProseBackfill ? candidateGame || existingGame : target.game;
   const nextUser = existingUserClean || cleanCapturedUser;
   let nextComment = target.comment;
   let nextTags = target.tags || {};
   let nextPanels = target.panels || [];
   let nextVarsSnapshot = target.varsSnapshot;
 
-  // When backfilling prose for the first time (existingGame was empty), run post-commit rules/processors on THIS branch
-  if (!existingGame && needsProseBackfill) {
+  // When backfilling prose for the first time (empty or splice prefix-only stub), run post-commit rules/processors once
+  if ((!existingGame || isSplicePrefixOnly) && needsProseBackfill) {
     const processed = await runPostCommitProcessor({
       store,
       campaign,
@@ -154,6 +181,7 @@ export async function runStop(
 
   store.updateTurnContent(campaign.id, target.id, {
     ...(needsUserBackfill ? { userMessage: nextUser } : {}),
+    ...(needsAmendInstrBackfill ? { amendInstruction: cleanCapturedUser } : {}),
     game: nextGame,
     comment: nextComment,
     ...(Object.keys(nextTags).length > 0 ? { tags: nextTags } : {}),

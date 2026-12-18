@@ -358,6 +358,8 @@ export function buildPreInvocationTail(params: {
   isSingleTurnOoc?: boolean;
   modeSwitchNotice?: string;
   skipLoreScan?: boolean;
+  /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
+  suggestAmendHint?: boolean;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -378,6 +380,7 @@ export function buildPreInvocationTail(params: {
     isSingleTurnOoc = false,
     modeSwitchNotice,
     skipLoreScan = false,
+    suggestAmendHint = false,
   } = params;
 
   const vars = {
@@ -439,6 +442,11 @@ export function buildPreInvocationTail(params: {
     ruleLines.push(
       `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交 \`options\`（3 条选项）、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
     );
+    if (suggestAmendHint) {
+      ruleLines.push(
+        `[修订提示] 若本轮是按用户反馈重写/修改上一楼而非推进下一楼，调用 \`rp_commit_turn\` 时请传 \`amend: true\`（整楼覆盖）；若仅保留上一楼前半段、从中间某句后重写后半段，**只需流式输出改写后的后半段**，并传 \`amend: true\` 与 \`amendAfterAnchor: "<原楼保留部分末尾 10~25 字精确原句>"\`，系统将自动无缝拼接并保留旧版本。`,
+      );
+    }
   } else if (isSingleTurnOoc) {
     ruleLines.push(
       `[本轮锚点 · 单轮 OOC 讨论] 用户以 \`/ooc\` 发起临时场外交流（下一轮将自动恢复剧场模式）。请直接自然回复讨论，不要推进剧情正文，也无需调用 \`rp_commit_turn\`。`,

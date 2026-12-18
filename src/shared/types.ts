@@ -184,6 +184,21 @@ export interface TurnStatusSnapshot {
   summary?: string;
 }
 
+export interface StoryTurnRevision {
+  id: string;
+  timestamp: string;
+  game: string;
+  comment: string;
+  options: string[];
+  status?: TurnStatusSnapshot;
+  tags?: Record<string, string>;
+  panels?: StoryPanel[];
+  amendMode?: 'replace' | 'splice';
+  amendAnchor?: string;
+  amendInstruction?: string;
+  revisionNumber: number;
+}
+
 export interface StoryTurn {
   id: string;
   floor: number;
@@ -208,6 +223,22 @@ export interface StoryTurn {
   parentTurnId?: string;
   /** Snapshot of branch vars.json right after this turn committed (enables auto-rollback on Revert/Fork) */
   varsSnapshot?: Record<string, unknown>;
+  /** If set, this turn non-destructively amends (supersedes) the referenced turn ID on this timeline */
+  amendsTurnId?: string;
+  /** 'replace' for full-floor rewrite; 'splice' for keeping prefix through amendAnchor + rewriting suffix */
+  amendMode?: 'replace' | 'splice';
+  /** Anchor phrase used for partial-floor splice amend */
+  amendAnchor?: string;
+  /** Preserved prefix from the original floor for Stop-hook lossless backfill on partial splice amends */
+  amendPrefix?: string;
+  /** Exact separator between amendPrefix and new suffix ('', '\n', or '\n\n') */
+  amendJoiner?: string;
+  /** User's rewrite instruction when amending (while userMessage retains the original story action) */
+  amendInstruction?: string;
+  /** 1-based revision number on this timeline (2+ when amended) */
+  revisionNumber?: number;
+  /** Non-destructive revision history populated during timeline projection (oldest v1 first) */
+  previousRevisions?: StoryTurnRevision[];
   starred?: boolean;
   starNote?: string;
   folded?: boolean;
@@ -319,6 +350,8 @@ export interface HookRuntimeState {
       transcriptPath?: string;
       /** True when the latest user turn is an active theater turn expected to finish with rp_commit_turn */
       lastTurnExpectCommit?: boolean;
+      /** True when the previous turn was an /ooc discussion (enables conditional amend reminder on next turn) */
+      lastTurnWasOoc?: boolean;
     }
   >;
 }

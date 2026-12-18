@@ -680,7 +680,12 @@ export class TavernStore {
   updateTurnContent(
     campaignId: string,
     turnId: string,
-    patch: Partial<Pick<StoryTurn, 'userMessage' | 'game' | 'comment' | 'tags' | 'panels' | 'varsSnapshot'>>,
+    patch: Partial<
+      Pick<
+        StoryTurn,
+        'userMessage' | 'game' | 'comment' | 'tags' | 'panels' | 'varsSnapshot' | 'amendInstruction'
+      >
+    >,
   ): StoryTurn | null {
     if (!turnId) return null;
     for (const arc of this.listArcNumbers(campaignId)) {

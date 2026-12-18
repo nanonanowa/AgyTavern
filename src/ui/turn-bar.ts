@@ -33,6 +33,9 @@ interface TurnBarTurn {
   starNote?: string;
   branchId?: string;
   conversationId?: string;
+  amendsTurnId?: string;
+  amendMode?: 'replace' | 'splice';
+  revisionNumber?: number;
 }
 
 interface TurnBarPayload {
@@ -42,6 +45,8 @@ interface TurnBarPayload {
   arcNumber: number;
   branchId?: string;
   branchLabel?: string;
+  amendMode?: 'replace' | 'splice';
+  revisionNumber?: number;
   outputMode: 'chat_inline' | 'side_panel';
   estimatedArcTokens: number;
   warnTokenK: number;
@@ -192,6 +197,13 @@ function render() {
   const head = el('div', 'tb-head');
   const meta = el('div', 'tb-meta');
   meta.appendChild(el('span', 'tb-tag gold', `#${turn.floor}`));
+  const revNum = payload.revisionNumber || turn.revisionNumber || 1;
+  const revMode = payload.amendMode || turn.amendMode;
+  if (revNum > 1 || turn.amendsTurnId) {
+    meta.appendChild(
+      el('span', 'tb-tag gold', revMode === 'splice' ? `局部修订 v${revNum}` : `修订 v${revNum}`),
+    );
+  }
   meta.appendChild(el('span', 'tb-tag', `第 ${turn.arc} 段`));
   if (payload.branchLabel && payload.branchLabel.includes('分支')) {
     meta.appendChild(el('span', 'tb-tag gold', payload.branchLabel));

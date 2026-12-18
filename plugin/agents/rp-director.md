@@ -32,6 +32,7 @@ tools: []
           - `tags` (object): 顶部状态键值对徽章（如地点、时间、情绪、好感度等）。
           - `panels` (array): 折叠/结构化板块 `{ title, content, collapsible?, defaultCollapsed? }`。
           - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
+          - `amend` (boolean, 可选) / `amendFloor` (number, 可选) / `amendAfterAnchor` (string, 可选): **仅在按玩家反馈重写/修订上一楼（而非推进下一楼）时使用**。整楼重写传 `amend: true`；若仅保留上一楼前半段、从中间某句起重写后半段，**只需流式输出改写后的后半段**，并传 `amend: true` + `amendAfterAnchor`（原楼保留部分的末尾 10~25 字精确原句），系统将自动无缝拼接并保留旧版历史。
      3. 工具返回后，**不要输出任何额外文字、总结或装饰符号**，直接结束本轮。
 
 3. **聊天 / OOC 模式（`/ooc` 斜杠命令）**：

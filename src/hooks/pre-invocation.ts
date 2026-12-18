@@ -450,6 +450,11 @@ export async function runPreInvocation(
 
   const nextTurnNum = convState.turnCounter + 1;
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
+  const wasPrevOoc = Boolean(convState.lastTurnWasOoc);
+  const mentionsRewrite =
+    /(重写|改写|重来|重新写|重新生成|改一下|修改一下|微调一下|amend|修订|覆盖上一|前半段.*保留|从.*后面.*写|从.*开始.*重写)/i.test(
+      effectiveUserInput,
+    );
   const tail = buildPreInvocationTail({
     campaign,
     card,
@@ -465,6 +470,8 @@ export async function runPreInvocation(
     effectiveMode,
     isSingleTurnOoc,
     skipLoreScan: effectiveMode === 'chat',
+    suggestAmendHint:
+      effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
   });
 
   convState.campaignId = campaign.id;
@@ -472,6 +479,7 @@ export async function runPreInvocation(
   convState.turnCounter += 1;
   convState.lastInjectedAt = new Date().toISOString();
   convState.lastTurnExpectCommit = effectiveMode === 'theater' && !isSingleTurnOoc;
+  convState.lastTurnWasOoc = effectiveMode === 'chat' || isSingleTurnOoc;
   if (payload.transcriptPath) {
     convState.transcriptPath = payload.transcriptPath;
   }
