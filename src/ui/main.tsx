@@ -7,7 +7,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
 import { RichPanelContent, RpMarkdown } from './markdown';
-import { applyLayeredCustomCssToDocument } from './html-panel';
+import { applyLayeredCustomCssToDocument, syncDocumentColorScheme } from './html-panel';
 import { SetupTab } from './SetupTab';
 import { LogsTab } from './LogsTab';
 import {
@@ -614,6 +614,7 @@ function AgyTavernApp() {
 
     app.onhostcontextchanged = (ctx) => {
       if (ctx.theme) applyDocumentTheme(ctx.theme);
+      syncDocumentColorScheme(document);
       if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     };
 
@@ -625,6 +626,7 @@ function AgyTavernApp() {
         setConnected(true);
         const ctx = app.getHostContext();
         if (ctx?.theme) applyDocumentTheme(ctx.theme);
+        syncDocumentColorScheme(document);
         if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
         const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
         setCanSendMessage(Boolean(caps?.message));

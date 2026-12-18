@@ -365,6 +365,23 @@ export function renderRichContentInto(container: HTMLElement, rawText: string): 
 }
 
 /**
+ * Keep `document.documentElement.style.colorScheme` aligned with the effective theme
+ * (`data-agy-theme` overrides host `data-theme`) so native `<select>` popups and scrollbars
+ * never fall back to light-mode white-on-white in dark mode on Linux/Windows Chromium.
+ */
+export function syncDocumentColorScheme(doc: Document): void {
+  const root = doc.documentElement;
+  const agyTheme = root.getAttribute('data-agy-theme');
+  if (agyTheme === 'dark-ink') {
+    root.style.colorScheme = 'dark';
+  } else if (agyTheme === 'warm-paper' || agyTheme === 'clean-light') {
+    root.style.colorScheme = 'light';
+  } else {
+    root.style.colorScheme = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  }
+}
+
+/**
  * Inject or update the 3 layered `<style data-agy-layer="preset|card|global">` tags
  * and `data-agy-theme` attribute on a target Document (works identically in Sidebar & TurnBar).
  */
@@ -384,6 +401,7 @@ export function applyLayeredCustomCssToDocument(
   } else {
     doc.documentElement.setAttribute('data-agy-theme', theme);
   }
+  syncDocumentColorScheme(doc);
 
   const layers: Array<[string, string]> = [
     ['preset', resolved?.safeMode ? '' : resolved?.presetCss || ''],

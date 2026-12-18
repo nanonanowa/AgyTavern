@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { applyLayeredCustomCssToDocument, renderRichContentInto } from './html-panel';
+import { applyLayeredCustomCssToDocument, renderRichContentInto, syncDocumentColorScheme } from './html-panel';
 
 interface ResolvedCustomCssPayload {
   themePreset: string;
@@ -539,6 +539,7 @@ app.ontoolresult = (result) => {
 
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
+  syncDocumentColorScheme(document);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -548,6 +549,7 @@ app
     connected = true;
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    syncDocumentColorScheme(document);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
     canSendMessage = Boolean(caps?.message);
