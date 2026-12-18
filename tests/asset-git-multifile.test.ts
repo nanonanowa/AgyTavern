@@ -2,17 +2,8 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { TavernStore } from '../src/shared/storage.js';
-import {
-  commitAssetRepo,
-  getAssetGitDiff,
-  getAssetGitLog,
-  getAssetGitStatus,
-  isGitAvailable,
-  rollbackAssetRepo,
-  runAssetGit,
-} from '../src/shared/asset-git.js';
+import { commitAssetRepo, isGitAvailable, runAssetGit } from '../src/shared/asset-git.js';
 import { validateDataDirectory } from '../src/shared/data-guard.js';
 import { createPlaceholderPngBuffer } from '../src/shared/export-import.js';
 import { runPostCommitProcessor } from '../src/shared/processor.js';
@@ -22,7 +13,7 @@ function makeTmpWorkspace(prefix = 'agytavern-git-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
+describe('Per-Asset Multi-File Git Storage', () => {
   it('unpacks card, worldbook, and preset into RP-Studio-style multi-file repos and tracks avatar.png in git', async () => {
     const tmpRoot = makeTmpWorkspace();
     try {
@@ -89,8 +80,7 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
       };
 
       const savedCard = store.saveCard(cardInput);
-      const png = createPlaceholderPngBuffer();
-      store.saveCardAvatar(savedCard.id, png);
+      store.saveCardAvatar(savedCard.id, createPlaceholderPngBuffer());
 
       const cDir = store.cardDir(savedCard.id);
       expect(fs.existsSync(path.join(cDir, 'meta.json'))).toBe(true);
@@ -122,7 +112,7 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
       expect(loadedCard.avatarFile).toBe('avatar.png');
       expect(store.getCardAvatarBuffer(loadedCard)?.length).toBeGreaterThan(20);
 
-      // Verify avatar.png is tracked in the card's own .git repo
+      // Verify avatar.png is tracked in the card's own standalone .git repo
       if (isGitAvailable()) {
         expect(fs.existsSync(path.join(cDir, '.git'))).toBe(true);
         const tracked = runAssetGit(cDir, ['ls-files']);
@@ -241,114 +231,13 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
         },
       });
       expect(post.draft.tags['气象']).toBe('海雾');
-
-      // Validate entire data dir -> 0 issues
-      const issues = validateDataDirectory(store.dataDir);
-      expect(issues).toEqual([]);
+      expect(validateDataDirectory(store.dataDir)).toEqual([]);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('auto-migrates legacy flat JSON assets (+ avatar PNG + processor.mjs) into per-asset git repos while preserving corrupt files for validator', () => {
-    const tmpRoot = makeTmpWorkspace('agytavern-migrate-');
-    try {
-      const dataDir = path.join(tmpRoot, 'data');
-      fs.mkdirSync(path.join(dataDir, 'cards'), { recursive: true });
-      fs.mkdirSync(path.join(dataDir, 'worldbooks'), { recursive: true });
-      fs.mkdirSync(path.join(dataDir, 'presets'), { recursive: true });
-
-      // Legacy flat card + PNG
-      const legacyCard: CharacterCardData = {
-        id: 'legacy_alice',
-        name: '旧版爱丽丝',
-        description: '从旧平铺 JSON 迁移而来。',
-        personality: '好奇',
-        scenario: '图书馆',
-        firstMessage: '你好，旅人。',
-        alternateGreetings: ['第二开场白'],
-        messageExample: '',
-        systemPrompt: '',
-        postHistoryInstructions: '',
-        creatorNotes: '',
-        tags: ['迁移测试'],
-        avatarFile: 'legacy_alice.png',
-        importedAt: '2026-01-01T00:00:00.000Z',
-      };
-      fs.writeFileSync(path.join(dataDir, 'cards', 'legacy_alice.json'), JSON.stringify(legacyCard, null, 2), 'utf8');
-      fs.writeFileSync(path.join(dataDir, 'cards', 'legacy_alice.png'), createPlaceholderPngBuffer());
-
-      // Corrupt flat card (must NOT be deleted or silently swallowed)
-      fs.writeFileSync(path.join(dataDir, 'cards', 'corrupt_card.json'), '{broken json', 'utf8');
-
-      // Legacy flat worldbook
-      const legacyWb: WorldbookData = {
-        id: 'legacy_wb',
-        name: '旧版世界书',
-        importedAt: '2026-01-01T00:00:00.000Z',
-        entries: [
-          {
-            uid: 'u1',
-            comment: '城门',
-            content: '城门日落关闭。',
-            keys: ['城门'],
-            secondaryKeys: [],
-            selective: false,
-            constant: false,
-            enabled: true,
-            order: 100,
-            position: 'after_char',
-            depth: 4,
-            useRegex: false,
-          },
-        ],
-      };
-      fs.writeFileSync(path.join(dataDir, 'worldbooks', 'legacy_wb.json'), JSON.stringify(legacyWb, null, 2), 'utf8');
-
-      // Legacy flat preset + companion processor
-      const legacyPreset: PresetProfile = {
-        id: 'legacy_preset',
-        name: '旧版预设',
-        importedAt: '2026-01-01T00:00:00.000Z',
-        personaRolePrompt: '导演',
-        modules: [{ id: 'm1', name: '规则', category: 'core', content: '正文细腻', enabled: true, placement: 'system' }],
-        outputContractTheater: '剧场协议',
-        outputContractChat: '聊天协议',
-        processorFile: 'legacy_preset.processor.mjs',
-      };
-      fs.writeFileSync(path.join(dataDir, 'presets', 'legacy_preset.json'), JSON.stringify(legacyPreset, null, 2), 'utf8');
-      fs.writeFileSync(path.join(dataDir, 'presets', 'legacy_preset.processor.mjs'), 'export default {};\n', 'utf8');
-
-      // Constructing TavernStore triggers idempotent auto-migration
-      const store = new TavernStore(tmpRoot);
-
-      // Legacy flat valid files removed; new multi-file repos created
-      expect(fs.existsSync(path.join(dataDir, 'cards', 'legacy_alice.json'))).toBe(false);
-      expect(fs.existsSync(path.join(dataDir, 'cards', 'legacy_alice.png'))).toBe(false);
-      expect(fs.existsSync(path.join(dataDir, 'cards', 'legacy_alice', 'description.md'))).toBe(true);
-      expect(fs.existsSync(path.join(dataDir, 'cards', 'legacy_alice', 'avatar.png'))).toBe(true);
-      expect(store.getCard('legacy_alice')!.avatarFile).toBe('avatar.png');
-      expect(store.getCard('legacy_alice')!.alternateGreetings).toEqual(['第二开场白']);
-
-      expect(fs.existsSync(path.join(dataDir, 'worldbooks', 'legacy_wb.json'))).toBe(false);
-      expect(store.getWorldbook('legacy_wb')!.entries[0].content).toBe('城门日落关闭。');
-
-      expect(fs.existsSync(path.join(dataDir, 'presets', 'legacy_preset.json'))).toBe(false);
-      expect(fs.existsSync(path.join(dataDir, 'presets', 'legacy_preset.processor.mjs'))).toBe(false);
-      expect(fs.existsSync(path.join(dataDir, 'presets', 'legacy_preset', 'processor.mjs'))).toBe(true);
-      expect(store.getPreset('legacy_preset')!.processorFile).toBe('processor.mjs');
-
-      // Corrupt flat JSON kept untouched and reported by validator
-      expect(fs.existsSync(path.join(dataDir, 'cards', 'corrupt_card.json'))).toBe(true);
-      const issues = validateDataDirectory(dataDir);
-      expect(issues.some((i) => i.file === 'cards/corrupt_card.json' && i.severity === 'error')).toBe(true);
-      expect(issues.filter((i) => i.file !== 'cards/corrupt_card.json')).toEqual([]);
-    } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  });
-
-  it('isolates per-asset Git repos, diffs dirty edits, rolls back working tree and historical revisions cleanly', () => {
+  it('keeps each card repo strictly isolated for native git diff, commit, and checkout', () => {
     if (!isGitAvailable()) return;
     const tmpRoot = makeTmpWorkspace('agytavern-gitops-');
     try {
@@ -386,102 +275,30 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
 
       const dirA = store.cardDir(cardA.id);
       const dirB = store.cardDir(cardB.id);
-      const v1Log = getAssetGitLog(dirA, 5);
-      expect(v1Log).toHaveLength(1);
-      const v1Hash = v1Log[0].hash;
 
-      // Dirty edit on Card A (like rp-studio-editor direct edit_file + new lore file)
-      fs.writeFileSync(path.join(dirA, 'description.md'), '版本二草稿描述\n第二行不变。', 'utf8');
-      fs.mkdirSync(path.join(dirA, 'lore'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dirA, 'lore', '001_草稿.md'),
-        '---json\n{"uid":"draft1","comment":"草稿","keys":["车票"]}\n---\n车票为铜制。\n',
-        'utf8',
-      );
-
-      // Card A is dirty, Card B stays 100% clean
-      expect(getAssetGitStatus(dirA).dirty).toBe(true);
-      expect(getAssetGitStatus(dirB).dirty).toBe(false);
-
-      const diffA = getAssetGitDiff(dirA);
-      expect(diffA.dirty).toBe(true);
-      expect(diffA.diff).toContain('-版本一描述');
-      expect(diffA.diff).toContain('+版本二草稿描述');
-      expect(diffA.untrackedFiles).toContain('lore/001_草稿.md');
-
-      // Rollback working tree back to HEAD discards modified & untracked files
-      const rbDirty = rollbackAssetRepo(dirA);
-      expect(rbDirty.ok).toBe(true);
-      expect(rbDirty.mode).toBe('discard_working_tree');
-      expect(getAssetGitStatus(dirA).dirty).toBe(false);
-      expect(store.getCard(cardA.id)!.description).toBe('版本一描述\n第二行不变。');
-      expect(fs.existsSync(path.join(dirA, 'lore', '001_草稿.md'))).toBe(false);
-
-      // Commit a v2 that edits description and removes alternate greeting
+      // Direct edit + save --no-commit leaves Card A dirty while Card B stays clean
       store.saveCard(
-        {
-          ...store.getCard(cardA.id)!,
-          description: '正式版本二描述',
-          alternateGreetings: [],
-        },
+        { ...store.getCard(cardA.id)!, description: '版本二草稿描述\n第二行不变。' },
         { autoCommit: false },
       );
-      expect(getAssetGitStatus(dirA).dirty).toBe(true);
-      const c2 = commitAssetRepo(dirA, 'feat: refine character A v2');
-      expect(c2.committed).toBe(true);
-      expect(store.getCard(cardA.id)!.alternateGreetings).toEqual([]);
 
-      // Rollback to v1 commit restores deleted alternate greeting AND preserves full history
-      const rbHist = rollbackAssetRepo(dirA, { rev: v1Hash, commit: true });
-      expect(rbHist.ok).toBe(true);
-      expect(rbHist.mode).toBe('restore_revision');
+      expect(runAssetGit(dirA, ['status', '--porcelain']).trim()).not.toBe('');
+      expect(runAssetGit(dirB, ['status', '--porcelain']).trim()).toBe('');
+
+      const diff = runAssetGit(dirA, ['diff']);
+      expect(diff).toContain('-版本一描述');
+      expect(diff).toContain('+版本二草稿描述');
+
+      // Native git checkout restores Card A cleanly
+      runAssetGit(dirA, ['checkout', '--', '.']);
       expect(store.getCard(cardA.id)!.description).toBe('版本一描述\n第二行不变。');
-      expect(store.getCard(cardA.id)!.alternateGreetings).toEqual(['备选一']);
-      expect(getAssetGitLog(dirA, 10)).toHaveLength(3);
-
-      // CLI smoke test: git-status, diff, commit, history, rollback
-      const cliPath = path.resolve(process.cwd(), 'scripts/studio-cli.mjs');
-      if (fs.existsSync(path.resolve(process.cwd(), 'dist/shared/asset-git.js'))) {
-        const statusOut = JSON.parse(
-          execFileSync(process.execPath, [cliPath, 'git-status', '--workspace', tmpRoot], {
-            encoding: 'utf8',
-          }),
-        );
-        expect(statusOut.total).toBe(2);
-        expect(statusOut.dirtyCount).toBe(0);
-
-        fs.writeFileSync(path.join(dirA, 'personality.md'), '沉静而敏锐', 'utf8');
-        const diffOut = execFileSync(
-          process.execPath,
-          [cliPath, 'diff', 'card', 'card_a', '--workspace', tmpRoot],
-          { encoding: 'utf8' },
-        );
-        expect(diffOut).toContain('+沉静而敏锐');
-
-        const commitOut = JSON.parse(
-          execFileSync(
-            process.execPath,
-            [cliPath, 'commit', 'card', 'card_a', '-m', 'refine personality', '--workspace', tmpRoot],
-            { encoding: 'utf8' },
-          ),
-        );
-        expect(commitOut.committed).toBe(true);
-
-        const histOut = JSON.parse(
-          execFileSync(
-            process.execPath,
-            [cliPath, 'history', 'card', 'card_a', '--workspace', tmpRoot],
-            { encoding: 'utf8' },
-          ),
-        );
-        expect(histOut.commits[0].message).toBe('refine personality');
-      }
+      expect(runAssetGit(dirA, ['status', '--porcelain']).trim()).toBe('');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('catches malformed ---json frontmatter, bad postRegex, and missing processorFile in multi-file validation', () => {
+  it('catches malformed ---json frontmatter, stray flat JSON, bad postRegex, and missing processorFile', () => {
     const tmpRoot = makeTmpWorkspace('agytavern-val-');
     try {
       const store = new TavernStore(tmpRoot);
@@ -509,6 +326,7 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
         JSON.stringify([{ pattern: '[unclosed', flags: 'g', replacement: '' }]),
         'utf8',
       );
+      fs.writeFileSync(path.join(store.dataDir, 'cards', 'stray_flat.json'), '{}', 'utf8');
 
       store.savePreset({
         id: 'val_preset',
@@ -524,6 +342,7 @@ describe('Per-Asset Multi-File Git Storage & Auto-Migration', () => {
       const issues = validateDataDirectory(store.dataDir);
       expect(issues.some((i) => i.file.includes('lore/001_bad.md') && i.severity === 'error')).toBe(true);
       expect(issues.some((i) => i.file.includes('scripts/post_regex.json') && i.severity === 'error')).toBe(true);
+      expect(issues.some((i) => i.file === 'cards/stray_flat.json' && i.severity === 'error')).toBe(true);
       expect(issues.some((i) => i.message.includes('missing.mjs') && i.severity === 'error')).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

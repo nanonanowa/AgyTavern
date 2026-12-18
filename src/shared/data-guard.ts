@@ -248,33 +248,11 @@ function validatePostRegexArray(
           }
         }
       } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const fp = path.join(cardsDir, entry.name);
-        const rel = relPosix(dataDir, fp);
-        const parsed = readAndParseJson(dataDir, fp, issues);
-        if (!parsed.ok) continue;
-        if (!isPlainObject(parsed.value)) {
-          issues.push({ file: rel, severity: 'error', message: 'Card file must be a JSON object' });
-          continue;
-        }
-        if (!isNonEmptyString(parsed.value.id)) {
-          issues.push({ file: rel, severity: 'error', message: 'Card missing required "id" field' });
-        } else {
-          const expectedName = `${sanitizeId(parsed.value.id, 'card')}.json`;
-          validCardIds.add(parsed.value.id);
-          if (entry.name !== expectedName) {
-            issues.push({
-              file: rel,
-              severity: 'error',
-              message: `Card filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
-            });
-          }
-        }
-        if (!isNonEmptyString(parsed.value.name)) {
-          issues.push({ file: rel, severity: 'error', message: 'Card missing required "name" field' });
-        }
-        if (Array.isArray(parsed.value.postRegex)) {
-          validatePostRegexArray(rel, parsed.value.postRegex, issues, 'card');
-        }
+        issues.push({
+          file: relPosix(dataDir, path.join(cardsDir, entry.name)),
+          severity: 'error',
+          message: 'Unexpected flat card JSON; cards must be stored as data/cards/<id>/meta.json',
+        });
       }
     }
   }
@@ -321,49 +299,11 @@ function validatePostRegexArray(
         }
         validateLoreMarkdownFiles(dataDir, path.join(wDir, 'entries'), issues, 'worldbook');
       } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const fp = path.join(wbDir, entry.name);
-        const rel = relPosix(dataDir, fp);
-        const parsed = readAndParseJson(dataDir, fp, issues);
-        if (!parsed.ok) continue;
-        if (!isPlainObject(parsed.value)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Worldbook file must be a JSON object',
-          });
-          continue;
-        }
-        if (!isNonEmptyString(parsed.value.id)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Worldbook missing required "id" field',
-          });
-        } else {
-          const expectedName = `${sanitizeId(parsed.value.id, 'wb')}.json`;
-          validWorldbookIds.add(parsed.value.id);
-          if (entry.name !== expectedName) {
-            issues.push({
-              file: rel,
-              severity: 'error',
-              message: `Worldbook filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
-            });
-          }
-        }
-        if (!isNonEmptyString(parsed.value.name)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Worldbook missing required "name" field',
-          });
-        }
-        if (!Array.isArray(parsed.value.entries)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Worldbook missing required "entries" array',
-          });
-        }
+        issues.push({
+          file: relPosix(dataDir, path.join(wbDir, entry.name)),
+          severity: 'error',
+          message: 'Unexpected flat worldbook JSON; worldbooks must be stored as data/worldbooks/<id>/meta.json',
+        });
       }
     }
   }
@@ -455,12 +395,11 @@ function validatePostRegexArray(
         if (isNonEmptyString(parsed.value.processorFile)) {
           const baseName = path.basename(parsed.value.processorFile);
           const inDirPath = path.join(pDir, baseName);
-          const legacyFlatPath = path.join(presetsDir, baseName);
-          if (!fs.existsSync(inDirPath) && !fs.existsSync(legacyFlatPath)) {
+          if (!fs.existsSync(inDirPath)) {
             issues.push({
               file: rel,
               severity: 'error',
-              message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
+              message: `Referenced processorFile "${parsed.value.processorFile}" does not exist in ${relPosix(dataDir, pDir)}/`,
             });
           }
         }
@@ -468,62 +407,11 @@ function validatePostRegexArray(
           validatePostRegexArray(rel, parsed.value.postRegex, issues, 'preset');
         }
       } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const fp = path.join(presetsDir, entry.name);
-        const rel = relPosix(dataDir, fp);
-        const parsed = readAndParseJson(dataDir, fp, issues);
-        if (!parsed.ok) continue;
-        if (!isPlainObject(parsed.value)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Preset file must be a JSON object',
-          });
-          continue;
-        }
-        if (!isNonEmptyString(parsed.value.id)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Preset missing required "id" field',
-          });
-        } else {
-          const expectedName = `${sanitizeId(parsed.value.id, 'preset')}.json`;
-          validPresetIds.add(parsed.value.id);
-          if (entry.name !== expectedName) {
-            issues.push({
-              file: rel,
-              severity: 'error',
-              message: `Preset filename "${entry.name}" does not match sanitizeId(id) "${expectedName}"`,
-            });
-          }
-        }
-        if (!isNonEmptyString(parsed.value.name)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Preset missing required "name" field',
-          });
-        }
-        if (!Array.isArray(parsed.value.modules)) {
-          issues.push({
-            file: rel,
-            severity: 'error',
-            message: 'Preset missing required "modules" array',
-          });
-        }
-        if (isNonEmptyString(parsed.value.processorFile)) {
-          const procPath = path.join(presetsDir, path.basename(parsed.value.processorFile));
-          if (!fs.existsSync(procPath)) {
-            issues.push({
-              file: rel,
-              severity: 'error',
-              message: `Referenced processorFile "${parsed.value.processorFile}" does not exist`,
-            });
-          }
-        }
-        if (parsed.value.postRegex !== undefined) {
-          validatePostRegexArray(rel, parsed.value.postRegex, issues, 'preset');
-        }
+        issues.push({
+          file: relPosix(dataDir, path.join(presetsDir, entry.name)),
+          severity: 'error',
+          message: 'Unexpected flat preset JSON; presets must be stored as data/presets/<id>/meta.json',
+        });
       }
     }
   }

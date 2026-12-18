@@ -394,22 +394,30 @@ describe('Data Guard & Campaign Radar Index', () => {
       fs.writeFileSync(path.join(dataDir, 'config.json'), '{bad json', 'utf8');
       // Invalid personas.json
       fs.writeFileSync(path.join(dataDir, 'personas.json'), JSON.stringify([{ id: '' }]), 'utf8');
-      // Card missing required name
+      // Card directory missing required name
+      fs.mkdirSync(path.join(dataDir, 'cards', 'broken_card'), { recursive: true });
       fs.writeFileSync(
-        path.join(dataDir, 'cards', 'broken_card.json'),
+        path.join(dataDir, 'cards', 'broken_card', 'meta.json'),
         JSON.stringify({ id: 'broken_card' }),
         'utf8',
       );
-      // Worldbook missing entries array
+      // Worldbook directory with malformed entry frontmatter
+      fs.mkdirSync(path.join(dataDir, 'worldbooks', 'broken_wb', 'entries'), { recursive: true });
       fs.writeFileSync(
-        path.join(dataDir, 'worldbooks', 'broken_wb.json'),
+        path.join(dataDir, 'worldbooks', 'broken_wb', 'meta.json'),
         JSON.stringify({ id: 'broken_wb', name: 'Bad WB' }),
         'utf8',
       );
-      // Preset missing modules array
       fs.writeFileSync(
-        path.join(dataDir, 'presets', 'broken_preset.json'),
-        JSON.stringify({ id: 'broken_preset', name: 'Bad Preset' }),
+        path.join(dataDir, 'worldbooks', 'broken_wb', 'entries', '001_bad.md'),
+        'missing frontmatter',
+        'utf8',
+      );
+      // Preset directory missing name
+      fs.mkdirSync(path.join(dataDir, 'presets', 'broken_preset'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dataDir, 'presets', 'broken_preset', 'meta.json'),
+        JSON.stringify({ id: 'broken_preset' }),
         'utf8',
       );
 
@@ -435,9 +443,9 @@ describe('Data Guard & Campaign Radar Index', () => {
       const issues = validateDataDirectory(dataDir);
       expect(issues.some((i) => i.file === 'config.json' && i.severity === 'error')).toBe(true);
       expect(issues.some((i) => i.file === 'personas.json' && i.severity === 'error')).toBe(true);
-      expect(issues.some((i) => i.file === 'cards/broken_card.json' && i.message.includes('name'))).toBe(true);
-      expect(issues.some((i) => i.file === 'worldbooks/broken_wb.json' && i.message.includes('entries'))).toBe(true);
-      expect(issues.some((i) => i.file === 'presets/broken_preset.json' && i.message.includes('modules'))).toBe(true);
+      expect(issues.some((i) => i.file === 'cards/broken_card/meta.json' && i.message.includes('name'))).toBe(true);
+      expect(issues.some((i) => i.file === 'worldbooks/broken_wb/entries/001_bad.md' && i.severity === 'error')).toBe(true);
+      expect(issues.some((i) => i.file === 'presets/broken_preset/meta.json' && i.message.includes('name'))).toBe(true);
       expect(issues.some((i) => i.file === 'campaigns/camp_alpha/vars.json' && i.severity === 'error')).toBe(true);
       expect(issues.some((i) => i.file === 'campaigns/camp_alpha/handoff-tail.json' && i.severity === 'error')).toBe(true);
       expect(
@@ -593,9 +601,9 @@ describe('Data Guard & Campaign Radar Index', () => {
         { advanceArc: false },
       );
 
-      // Write global and campaign taste-anchors.md + referenced processor stub
+      // Write global and campaign taste-anchors.md + referenced processor stub inside preset repo
       fs.writeFileSync(
-        path.join(store.dataDir, 'presets', 'studio.processor.mjs'),
+        path.join(store.presetDir(preset.id), 'studio.processor.mjs'),
         'export default {};\n',
         'utf8',
       );

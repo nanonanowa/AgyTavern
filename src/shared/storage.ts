@@ -188,7 +188,6 @@ export class TavernStore {
     this.rootDir = path.resolve(workspaceRoot || resolveWorkspaceRoot());
     this.dataDir = path.join(this.rootDir, 'data');
     this.ensureDirs();
-    this.migrateFlatAssetsToDirs();
   }
 
   private ensureDirs(): void {
@@ -213,159 +212,6 @@ export class TavernStore {
     if (kind === 'card') return this.cardDir(id);
     if (kind === 'worldbook') return this.worldbookDir(id);
     return this.presetDir(id);
-  }
-
-  /**
-   * Idempotently migrate legacy flat JSON assets (cards/<id>.json, worldbooks/<id>.json, presets/<id>.json)
-   * into per-asset multi-file Git directories without losing avatars, processors, or corrupt files.
-   */
-  private migrateFlatAssetsToDirs(): void {
-    // 1. Legacy flat cards/*.json (+ companion *.png)
-    const cardsRoot = path.join(this.dataDir, 'cards');
-    if (fs.existsSync(cardsRoot)) {
-      for (const name of fs.readdirSync(cardsRoot)) {
-        if (!name.endsWith('.json')) continue;
-        const fp = path.join(cardsRoot, name);
-        try {
-          if (!fs.statSync(fp).isFile()) continue;
-          const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as unknown;
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-          const card = raw as CharacterCardData;
-          if (typeof card.id !== 'string' || !card.id.trim() || typeof card.name !== 'string' || !card.name.trim()) {
-            continue;
-          }
-          const safeId = sanitizeId(card.id, 'card');
-          const targetDir = this.cardDir(safeId);
-          if (fs.existsSync(path.join(targetDir, 'meta.json'))) {
-            continue;
-          }
-
-          // Locate legacy flat avatar PNG if present
-          const legacyAvatarCandidates = [
-            card.avatarFile ? path.join(cardsRoot, path.basename(card.avatarFile)) : '',
-            path.join(cardsRoot, `${safeId}.png`),
-            path.join(cardsRoot, `${name.slice(0, -5)}.png`),
-          ].filter(Boolean);
-          let movedAvatarSource: string | null = null;
-          let normalizedCard: CharacterCardData = { ...card, id: safeId };
-          fs.mkdirSync(targetDir, { recursive: true });
-          for (const candidate of legacyAvatarCandidates) {
-            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-              const dstAvatar = this.assertInDataDir(path.join(targetDir, 'avatar.png'));
-              this.writeFileAtomic(dstAvatar, fs.readFileSync(candidate));
-              normalizedCard = { ...normalizedCard, avatarFile: 'avatar.png' };
-              movedAvatarSource = candidate;
-              break;
-            }
-          }
-
-          writeCardDirectory(targetDir, normalizedCard, (p, c) => this.writeFileAtomic(p, c));
-          ensureAssetGitRepo(targetDir, `migrate: unpack card "${normalizedCard.name}" to per-asset git repo`);
-          fs.unlinkSync(fp);
-          if (movedAvatarSource && fs.existsSync(movedAvatarSource)) {
-            try {
-              fs.unlinkSync(movedAvatarSource);
-            } catch {
-              // ignore legacy avatar cleanup error
-            }
-          }
-        } catch {
-          // Leave malformed legacy JSON untouched so validateDataDirectory surfaces it cleanly
-        }
-      }
-    }
-
-    // 2. Legacy flat worldbooks/*.json
-    const wbRoot = path.join(this.dataDir, 'worldbooks');
-    if (fs.existsSync(wbRoot)) {
-      for (const name of fs.readdirSync(wbRoot)) {
-        if (!name.endsWith('.json')) continue;
-        const fp = path.join(wbRoot, name);
-        try {
-          if (!fs.statSync(fp).isFile()) continue;
-          const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as unknown;
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-          const wb = raw as WorldbookData;
-          if (
-            typeof wb.id !== 'string' ||
-            !wb.id.trim() ||
-            typeof wb.name !== 'string' ||
-            !wb.name.trim() ||
-            !Array.isArray(wb.entries)
-          ) {
-            continue;
-          }
-          const safeId = sanitizeId(wb.id, 'wb');
-          const targetDir = this.worldbookDir(safeId);
-          if (fs.existsSync(path.join(targetDir, 'meta.json'))) {
-            continue;
-          }
-          const normalizedWb: WorldbookData = { ...wb, id: safeId };
-          writeWorldbookDirectory(targetDir, normalizedWb, (p, c) => this.writeFileAtomic(p, c));
-          ensureAssetGitRepo(targetDir, `migrate: unpack worldbook "${normalizedWb.name}" to per-asset git repo`);
-          fs.unlinkSync(fp);
-        } catch {
-          // Leave malformed legacy JSON untouched
-        }
-      }
-    }
-
-    // 3. Legacy flat presets/*.json (+ companion processorFile)
-    const presetsRoot = path.join(this.dataDir, 'presets');
-    if (fs.existsSync(presetsRoot)) {
-      for (const name of fs.readdirSync(presetsRoot)) {
-        if (!name.endsWith('.json')) continue;
-        const fp = path.join(presetsRoot, name);
-        try {
-          if (!fs.statSync(fp).isFile()) continue;
-          const raw = JSON.parse(fs.readFileSync(fp, 'utf8')) as unknown;
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-          const preset = raw as PresetProfile;
-          if (
-            typeof preset.id !== 'string' ||
-            !preset.id.trim() ||
-            typeof preset.name !== 'string' ||
-            !preset.name.trim() ||
-            !Array.isArray(preset.modules)
-          ) {
-            continue;
-          }
-          const safeId = sanitizeId(preset.id, 'preset');
-          const targetDir = this.presetDir(safeId);
-          if (fs.existsSync(path.join(targetDir, 'meta.json'))) {
-            continue;
-          }
-          fs.mkdirSync(targetDir, { recursive: true });
-
-          let movedProcSource: string | null = null;
-          let normalizedPreset: PresetProfile = { ...preset, id: safeId };
-          if (typeof preset.processorFile === 'string' && preset.processorFile.trim()) {
-            const baseProc = path.basename(preset.processorFile.trim());
-            const legacyProcPath = path.join(presetsRoot, baseProc);
-            if (fs.existsSync(legacyProcPath) && fs.statSync(legacyProcPath).isFile()) {
-              const dstProcName = baseProc.endsWith('.js') && !baseProc.endsWith('.mjs') ? 'processor.js' : 'processor.mjs';
-              const dstProcPath = this.assertInDataDir(path.join(targetDir, dstProcName));
-              this.writeFileAtomic(dstProcPath, fs.readFileSync(legacyProcPath));
-              normalizedPreset = { ...normalizedPreset, processorFile: dstProcName };
-              movedProcSource = legacyProcPath;
-            }
-          }
-
-          writePresetDirectory(targetDir, normalizedPreset, (p, c) => this.writeFileAtomic(p, c));
-          ensureAssetGitRepo(targetDir, `migrate: unpack preset "${normalizedPreset.name}" to per-asset git repo`);
-          fs.unlinkSync(fp);
-          if (movedProcSource && fs.existsSync(movedProcSource)) {
-            try {
-              fs.unlinkSync(movedProcSource);
-            } catch {
-              // ignore legacy processor cleanup error
-            }
-          }
-        } catch {
-          // Leave malformed legacy JSON untouched
-        }
-      }
-    }
   }
 
   /** Enforce strict path jail inside dataDir (cross-platform, win32 case-safe) */
@@ -439,30 +285,18 @@ export class TavernStore {
   listPresets(): PresetProfile[] {
     const dir = path.join(this.dataDir, 'presets');
     if (!fs.existsSync(dir)) return [];
-    const byId = new Map<string, PresetProfile>();
+    const out: PresetProfile[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        const parsed = readPresetDirectory(path.join(dir, entry.name));
-        if (parsed) byId.set(parsed.id, parsed);
-      } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const parsed = this.readJsonSafe<PresetProfile | null>(path.join(dir, entry.name), null);
-        if (parsed && parsed.id && !byId.has(parsed.id)) {
-          byId.set(parsed.id, parsed);
-        }
-      }
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const parsed = readPresetDirectory(path.join(dir, entry.name));
+      if (parsed) out.push(parsed);
     }
-    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   getPreset(id: string): PresetProfile | null {
     if (!id) return null;
-    const safeId = sanitizeId(id, 'preset');
-    const fromDir = readPresetDirectory(this.presetDir(safeId));
-    if (fromDir) return fromDir;
-    return this.readJsonSafe<PresetProfile | null>(
-      path.join(this.dataDir, 'presets', `${safeId}.json`),
-      null,
-    );
+    return readPresetDirectory(this.presetDir(id));
   }
 
   savePreset(preset: PresetProfile, options?: SaveAssetOptions): PresetProfile {
@@ -489,26 +323,10 @@ export class TavernStore {
   deletePreset(id: string): boolean {
     const safeId = sanitizeId(id, 'preset');
     const dir = this.presetDir(safeId);
-    const legacyFp = this.assertInDataDir(path.join(this.dataDir, 'presets', `${safeId}.json`));
-    const existing = this.getPreset(safeId);
     let removed = false;
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
       removed = true;
-    }
-    if (fs.existsSync(legacyFp)) {
-      fs.unlinkSync(legacyFp);
-      removed = true;
-    }
-    if (existing?.processorFile) {
-      const legacyProc = path.join(this.dataDir, 'presets', path.basename(existing.processorFile));
-      if (fs.existsSync(legacyProc)) {
-        try {
-          fs.unlinkSync(legacyProc);
-        } catch {
-          // ignore companion unlink failure
-        }
-      }
     }
     const remaining = this.listPresets();
     const fallbackId = remaining[0]?.id || '';
@@ -525,84 +343,31 @@ export class TavernStore {
   }
 
   resolvePresetProcessorPath(processorFile?: string, presetId?: string): string | null {
-    if (!processorFile || !processorFile.trim()) return null;
-    const raw = processorFile.trim();
-    const baseName = path.basename(raw);
+    if (!processorFile || !processorFile.trim() || !presetId || !presetId.trim()) return null;
+    const baseName = path.basename(processorFile.trim());
     if (!/\.(mjs|js)$/i.test(baseName)) return null;
-    const presetsRoot = path.resolve(this.dataDir, 'presets');
-
-    if (presetId && presetId.trim()) {
-      const pDir = this.presetDir(presetId);
-      const inPresetDir = path.resolve(pDir, baseName);
-      if (isPathInside(pDir, inPresetDir) && inPresetDir !== pDir) {
-        if (fs.existsSync(inPresetDir)) return inPresetDir;
-      }
-      const legacyFlat = path.resolve(presetsRoot, baseName);
-      if (isPathInside(presetsRoot, legacyFlat) && fs.existsSync(legacyFlat)) {
-        return legacyFlat;
-      }
-      return isPathInside(pDir, inPresetDir) && inPresetDir !== pDir ? inPresetDir : null;
-    }
-
-    // Legacy 1-arg lookup: allow relative `<presetId>/<file>` or flat `<file>`, or scan subdirs
-    const directCandidate = path.resolve(presetsRoot, raw);
-    if (
-      isPathInside(presetsRoot, directCandidate) &&
-      directCandidate !== presetsRoot &&
-      fs.existsSync(directCandidate)
-    ) {
-      return directCandidate;
-    }
-    const flatCandidate = path.resolve(presetsRoot, baseName);
-    if (
-      isPathInside(presetsRoot, flatCandidate) &&
-      flatCandidate !== presetsRoot &&
-      fs.existsSync(flatCandidate)
-    ) {
-      return flatCandidate;
-    }
-    if (fs.existsSync(presetsRoot)) {
-      for (const entry of fs.readdirSync(presetsRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        const subCandidate = path.resolve(presetsRoot, entry.name, baseName);
-        if (isPathInside(presetsRoot, subCandidate) && fs.existsSync(subCandidate)) {
-          return subCandidate;
-        }
-      }
-    }
-    return isPathInside(presetsRoot, flatCandidate) && flatCandidate !== presetsRoot
-      ? flatCandidate
-      : null;
+    const pDir = this.presetDir(presetId);
+    const candidate = path.resolve(pDir, baseName);
+    if (!isPathInside(pDir, candidate) || candidate === pDir) return null;
+    return candidate;
   }
 
   // ---- Character Cards ----
   listCards(): CharacterCardData[] {
     const dir = path.join(this.dataDir, 'cards');
     if (!fs.existsSync(dir)) return [];
-    const byId = new Map<string, CharacterCardData>();
+    const out: CharacterCardData[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        const parsed = readCardDirectory(path.join(dir, entry.name));
-        if (parsed) byId.set(parsed.id, parsed);
-      } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const parsed = this.readJsonSafe<CharacterCardData | null>(path.join(dir, entry.name), null);
-        if (parsed && parsed.id && !byId.has(parsed.id)) {
-          byId.set(parsed.id, parsed);
-        }
-      }
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const parsed = readCardDirectory(path.join(dir, entry.name));
+      if (parsed) out.push(parsed);
     }
-    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   getCard(id: string): CharacterCardData | null {
     if (!id) return null;
-    const safeId = sanitizeId(id, 'card');
-    const fromDir = readCardDirectory(this.cardDir(safeId));
-    if (fromDir) return fromDir;
-    return this.readJsonSafe<CharacterCardData | null>(
-      path.join(this.dataDir, 'cards', `${safeId}.json`),
-      null,
-    );
+    return readCardDirectory(this.cardDir(id));
   }
 
   saveCard(card: CharacterCardData, options?: SaveAssetOptions): CharacterCardData {
@@ -622,52 +387,20 @@ export class TavernStore {
     return normalized;
   }
 
-  private resolveCardAvatarPath(filename?: string, cardId?: string): string | null {
-    if (!filename || !filename.trim()) return null;
-    const baseName = path.basename(filename.trim());
-    if (
-      !baseName ||
-      baseName === '.' ||
-      baseName === '..' ||
-      baseName.includes('/') ||
-      baseName.includes('\\')
-    ) {
-      return null;
-    }
-    if (cardId && cardId.trim()) {
-      const cDir = this.cardDir(cardId);
-      const candidate = this.assertInDataDir(path.join(cDir, baseName));
-      if (isPathInside(cDir, candidate) && candidate !== cDir) {
-        return candidate;
-      }
-      return null;
-    }
-    const cardsDir = path.resolve(this.dataDir, 'cards');
-    const candidate = this.assertInDataDir(path.join(cardsDir, baseName));
-    if (!isPathInside(cardsDir, candidate) || candidate === cardsDir) return null;
-    return candidate;
-  }
-
   public resolveCardAvatarFilePath(card: CharacterCardData): string | null {
     if (!card) return null;
     const safeId = sanitizeId(card.id || card.name, 'card');
-    const candidates: string[] = [];
-    if (card.avatarFile) {
-      const inDir = this.resolveCardAvatarPath(card.avatarFile, safeId);
-      if (inDir) candidates.push(inDir);
-    }
-    const standardInDir = this.resolveCardAvatarPath('avatar.png', safeId);
-    if (standardInDir && !candidates.includes(standardInDir)) {
-      candidates.push(standardInDir);
-    }
-    const legacyFlat = this.resolveCardAvatarPath(`${safeId}.png`);
-    if (legacyFlat && !candidates.includes(legacyFlat)) {
-      candidates.push(legacyFlat);
-    }
-    for (const fp of candidates) {
+    const cDir = this.cardDir(safeId);
+    const names = [
+      card.avatarFile ? path.basename(card.avatarFile.trim()) : '',
+      'avatar.png',
+    ].filter((n, idx, arr) => Boolean(n && n !== '.' && n !== '..') && arr.indexOf(n) === idx);
+    for (const baseName of names) {
+      const candidate = this.assertInDataDir(path.join(cDir, baseName));
+      if (!isPathInside(cDir, candidate) || candidate === cDir) continue;
       try {
-        if (fs.existsSync(fp) && fs.statSync(fp).isFile()) {
-          return fp;
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
         }
       } catch {
         // continue
@@ -775,33 +508,11 @@ export class TavernStore {
       return { removed: false, deletedCampaignIds: [], detachedCampaignIds: [] };
     }
     const safeId = sanitizeId(cardId, 'card');
-    const existing = this.getCard(safeId);
     const dir = this.cardDir(safeId);
-    const legacyJsonPath = this.assertInDataDir(path.join(this.dataDir, 'cards', `${safeId}.json`));
     let removed = false;
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
       removed = true;
-    }
-    if (fs.existsSync(legacyJsonPath)) {
-      fs.unlinkSync(legacyJsonPath);
-      removed = true;
-    }
-    const legacyAvatars = new Set<string>();
-    const flatDefault = this.resolveCardAvatarPath(`${safeId}.png`);
-    if (flatDefault) legacyAvatars.add(flatDefault);
-    if (existing?.avatarFile) {
-      const flatField = this.resolveCardAvatarPath(existing.avatarFile);
-      if (flatField) legacyAvatars.add(flatField);
-    }
-    for (const avatarPath of legacyAvatars) {
-      if (fs.existsSync(avatarPath)) {
-        try {
-          fs.unlinkSync(avatarPath);
-        } catch {
-          // ignore companion avatar unlink failure
-        }
-      }
     }
 
     const mode = options?.cascadeCampaigns ?? 'empty';
@@ -917,30 +628,18 @@ export class TavernStore {
   listWorldbooks(): WorldbookData[] {
     const dir = path.join(this.dataDir, 'worldbooks');
     if (!fs.existsSync(dir)) return [];
-    const byId = new Map<string, WorldbookData>();
+    const out: WorldbookData[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.name.startsWith('.')) {
-        const parsed = readWorldbookDirectory(path.join(dir, entry.name));
-        if (parsed) byId.set(parsed.id, parsed);
-      } else if (entry.isFile() && entry.name.endsWith('.json')) {
-        const parsed = this.readJsonSafe<WorldbookData | null>(path.join(dir, entry.name), null);
-        if (parsed && parsed.id && !byId.has(parsed.id)) {
-          byId.set(parsed.id, parsed);
-        }
-      }
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const parsed = readWorldbookDirectory(path.join(dir, entry.name));
+      if (parsed) out.push(parsed);
     }
-    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
   getWorldbook(id: string): WorldbookData | null {
     if (!id) return null;
-    const safeId = sanitizeId(id, 'wb');
-    const fromDir = readWorldbookDirectory(this.worldbookDir(safeId));
-    if (fromDir) return fromDir;
-    return this.readJsonSafe<WorldbookData | null>(
-      path.join(this.dataDir, 'worldbooks', `${safeId}.json`),
-      null,
-    );
+    return readWorldbookDirectory(this.worldbookDir(id));
   }
 
   saveWorldbook(wb: WorldbookData, options?: SaveAssetOptions): WorldbookData {
@@ -963,14 +662,9 @@ export class TavernStore {
   deleteWorldbook(id: string): boolean {
     const safeId = sanitizeId(id, 'wb');
     const dir = this.worldbookDir(safeId);
-    const legacyFp = this.assertInDataDir(path.join(this.dataDir, 'worldbooks', `${safeId}.json`));
     let removed = false;
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
-      removed = true;
-    }
-    if (fs.existsSync(legacyFp)) {
-      fs.unlinkSync(legacyFp);
       removed = true;
     }
     for (const camp of this.listCampaigns()) {

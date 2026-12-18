@@ -80,7 +80,7 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 - **绝不篡改原酒馆文件**：只读扫描的 SillyTavern 目录与 `data/references/` 下的参考书绝不会被修改。
 - **每资产独立多文件 Git 仓库（可逐行审阅 Diff & 随时回滚）**：
   - 每张角色卡（`data/cards/<id>/`）、每本世界书（`data/worldbooks/<id>/`）、每个预设（`data/presets/<id>/`）都是独立目录 + 独立 `.git/`（与主仓库严格隔离，含 `avatar.png` 立绘追踪），所有长文本（人设、开场白、世界书条目 `lore/*.md` / `entries/*.md`、预设模块 `modules/*.md`、三层 CSS `css/*.css`、伴生脚本 `processor.mjs`）全部拆为原生 `.md`/`.css`/`.mjs` 文件。
-  - 修改已有资产时，`rp-studio-editor` 会先把改动留在工作区未提交，并做完校验后展示 `diff`，你可以在 Antigravity 里逐行审阅后再让它 **提交（`commit`）** 或一句话 **回滚（`rollback`）**。
+  - 修改已有资产时，`rp-studio-editor` 会先把改动留在工作区未提交，并做完校验后用原生 `git -C data/<kind>s/<id> diff` 展示变更，你可以直接在 Antigravity 里逐行审阅后再让它 `git commit` 或一句话回滚。
 - **冷门格式也能兜底**：如果遇到非标准社区导出包，`rp-studio-editor` 可以在终端里现写临时转换脚本帮你处理好。
 
 ---
@@ -90,17 +90,15 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 `rp-studio-editor` 底层使用的是仓库自带的零依赖命令行工具 `scripts/studio-cli.mjs`（同样支持零构建 Release 压缩包环境）：
 
 ```bash
-node scripts/studio-cli.mjs list                                          # 总览本地卡/世界书/预设（含目录与 gitDirty）与 ST 目录
+node scripts/studio-cli.mjs list                                          # 总览本地卡/世界书/预设（含各自独立仓库路径）与 ST 目录
 node scripts/studio-cli.mjs inspect-st <file> [--section regex]           # 切片体检大体积 ST 预设/卡/聊天记录
 node scripts/studio-cli.mjs scaffold <file> [--out draft.json]            # 机械解析并列出未译 EJS/宏告警
 node scripts/studio-cli.mjs save <card|worldbook|preset> <file> [--no-commit] # 原子拆包落盘到多文件资产仓库
-node scripts/studio-cli.mjs git-status [card|worldbook|preset] [id]       # 查看单个或全部资产独立 Git 状态
-node scripts/studio-cli.mjs diff <card|worldbook|preset> <id> [--rev REV] # 查看逐行 Markdown/CSS/JS diff
-node scripts/studio-cli.mjs commit <card|worldbook|preset> <id> -m "..."  # 审阅认可后提交版本
-node scripts/studio-cli.mjs history <card|worldbook|preset> <id>          # 查看单资产历史版本
-node scripts/studio-cli.mjs rollback <card|worldbook|preset> <id> [--rev] # 放弃未提交改动或恢复到指定历史版本
 node scripts/studio-cli.mjs test-preset <presetId>                        # 干跑冒烟测试预设规则与处理器
 node scripts/studio-cli.mjs test-lore <campaignId> --text "..."           # 干跑测试世界书关键词与递归触发
 node scripts/studio-cli.mjs export <kind> <id> [--out path]               # 导出小说/酒馆聊天/卡/预设/备份包
 node scripts/studio-cli.mjs validate                                      # 校验全盘 data/ 数据完整性
+# 版本审阅与回滚直接使用原生 git（每个资产目录都是独立仓库）：
+git -C data/cards/<id> -c core.quotePath=false diff                       # 查看未提交改动
+git -C data/cards/<id> log --oneline                                      # 查看历史版本
 ```

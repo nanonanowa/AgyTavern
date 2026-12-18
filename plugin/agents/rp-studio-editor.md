@@ -49,27 +49,22 @@ tools:
 
 ## 每资产独立 Git 审阅与回滚规范（必守）
 
-每张角色卡（`data/cards/<id>/`）、每本世界书（`data/worldbooks/<id>/`）、每个预设（`data/presets/<id>/`）均自带独立 `.git/`（与主仓库完全隔离，且包含立绘 `avatar.png`）：
-1. **改前查干净**：修改已有资产前先跑 `node scripts/studio-cli.mjs git-status <kind> <id>`；若该资产仓库已有未提交改动，先告知用户选择「先提交基线 / 继续叠加 / 先回滚」，绝不静默覆盖。
+每张角色卡（`data/cards/<id>/`）、每本世界书（`data/worldbooks/<id>/`）、每个预设（`data/presets/<id>/`）均自带独立 `.git/`（含立绘 `avatar.png`），直接用原生 `git -C <资产目录> -c core.quotePath=false ...` 操作即可：
+1. **改前查干净**：修改已有资产前先跑 `git -C <资产目录> status --short`；若已有未提交改动，先请用户决定「先提交基线 / 继续叠加 / 先回滚」，绝不静默覆盖。
 2. **改后留待审阅**：
    - 局部修改优先直接 `edit_file` 对应 `.md` / `.css` / `.mjs` 文件（天然留在工作区未提交）；
    - 整包导入/覆写现有资产时使用 `save <kind> <file> --no-commit`；
-   - 改完后跑 `node scripts/studio-cli.mjs validate` 确认零 error，再跑 `node scripts/studio-cli.mjs diff <kind> <id>` 汇总变更要点，请用户在 Antigravity 中审阅 diff 后决定 **提交（`commit`）** 还是 **回滚（`rollback`）**。
+   - 改完后跑 `node scripts/studio-cli.mjs validate` 确认零 error，再跑 `git -C <资产目录> -c core.quotePath=false diff`（以及 `status --short`）汇总变更要点，请用户在 Antigravity 中审阅 diff 后决定 **提交（`git -C <dir> add -A && git -C <dir> commit -m "..."`）** 还是 **回滚（`git -C <dir> checkout -- .` / 恢复指定历史版本）**。
 3. **全新新建资产**：首次导入或从零创建完成并校验通过后，可直接 `commit` 建立首个基线版本。
 
 ## 内置 Studio CLI 工具速查（通过 `run_command` 调用）
 
 在仓库根目录执行 `node scripts/studio-cli.mjs <子命令>`（遵循用户在 Antigravity 中选择的权限档位），遇到未覆盖的冷门格式也可直接写临时 Node/Python 脚本灵活处理：
 
-- `list`：总览工作区全部卡/世界书/预设（含目录路径与 `gitDirty` 状态）、剧目及只读 ST 目录（含 `chats/`）。
+- `list`：总览工作区全部卡/世界书/预设（含各资产独立仓库路径 `dir`）、剧目及只读 ST 目录（含 `chats/`）。
 - `inspect-st <file> [--index N] [--section prompts|regex|extensions|lore]`：无需硬读 1–2MB 大文件，按目录/索引切片检查 ST 预设、PNG/JSON 卡与 `.jsonl` 聊天。
 - `scaffold <file> [--kind auto|card|worldbook|preset|chat|bundle] [--out <path>]`：先跑统一机械编解码并输出未翻译的 EJS/宏/扩展清单。
 - `save <card|worldbook|preset|bundle|chat> <jsonFile> [--activate] [--no-commit] [--message "..."]`：经由 `TavernStore` 原子拆包写入多文件资产仓库（自动保证 `sanitizeId(id) === 目录名`）。
-- `git-status [card|worldbook|preset] [id]`：查看单个或全部资产独立 Git 仓库的干净/未提交状态。
-- `diff <card|worldbook|preset> <id> [--rev <hash>]`：查看该资产的未提交改动或指定历史提交的逐行 diff。
-- `commit <card|worldbook|preset> <id> --message "..."`：在用户审阅认可后提交新版本。
-- `history <card|worldbook|preset> <id> [--limit N]`：查看该资产的提交历史。
-- `rollback <card|worldbook|preset> <id> [--rev <hash>] [--no-commit]`：丢弃未提交改动回到 `HEAD`，或无损恢复到任意历史版本。
 - `test-preset <presetId> [--input "..."] [--sample-output "..."]`：干跑冒烟测试 `preRules`、`postRegex`、`postExtractTags` 与 `processor.mjs`。
 - `test-lore <campaignId> --text "..."`：干跑测试世界书关键词、次关键词与递归触发。
 - `export <card-png|card-json|worldbook|preset-native|preset-st|st-chat|novel-txt|novel-md|novel-html|campaign-md|bundle> <id> [--out <path>]`：导出任意格式到本地文件。

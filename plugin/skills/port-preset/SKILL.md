@@ -32,7 +32,7 @@ description: >-
    - 新预设：`node scripts/studio-cli.mjs save preset <file> --activate`；改已有预设：直接 `edit_file` 对应 `modules/*.md` / `output_theater.md` / `css/*.css` / `processor.mjs`（或 `save preset <file> --no-commit`）；
    - `node scripts/studio-cli.mjs test-preset <presetId>`（验证 `preRules`、`postRegex`、`postExtractTags` 及 `processor.mjs` 零报错）
    - `node scripts/studio-cli.mjs validate`（确认零 error）
-   - 若修改了已有预设，展示 `node scripts/studio-cli.mjs diff preset <presetId>`，用户确认后 `commit` 或按需 `rollback`。
+   - 若修改了已有预设，运行 `git -C data/presets/<presetId> -c core.quotePath=false diff` 请用户审阅，确认后 `git commit` 或按需回滚。
 
 ## 汇报与收尾
 

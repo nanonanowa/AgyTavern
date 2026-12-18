@@ -21,4 +21,4 @@ description: >-
    - **内嵌世界书审计**：检查常驻/关键词/递归配置，清理与外挂世界书重复或冲突的词条。
 4. **原子落盘、Diff 审阅与校验**：
    - 新卡导入：若源文件是 PNG，保留立绘（写入 `data/cards/<id>/avatar.png` 并纳入该卡 `.git` 追踪），用 `node scripts/studio-cli.mjs save card /tmp/card-draft.json` 拆包落盘为多文件独立 Git 仓库（`meta.json`、`description.md`、`first_message.md`、`alternate_greetings/*.md`、`lore/*.md`、`scripts/post_regex.json`、`css/*.css`）；
-   - 改已有卡：优先直接 `edit_file` 对应的 `.md` / `.css` 文件（或 `save card ... --no-commit`），运行 `node scripts/studio-cli.mjs validate` 确认零 error，再展示 `diff card <id>` 给用户审阅，确认后 `commit card <id>` 或按需 `rollback card <id>`。
+   - 改已有卡：优先直接 `edit_file` 对应的 `.md` / `.css` 文件（或 `save card ... --no-commit`），运行 `node scripts/studio-cli.mjs validate` 确认零 error，再通过 `git -C data/cards/<id> -c core.quotePath=false diff` 展示改动请用户审阅，确认后直接 `git commit` 或按需 `git checkout` 回滚。

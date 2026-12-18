@@ -296,7 +296,9 @@ describe('AgyTavern Core & Hooks', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-proc-'));
     try {
       const store = new TavernStore(tmpRoot);
-      const procPath = path.join(tmpRoot, 'data', 'presets', 'demo_preset.processor.mjs');
+      const procDir = store.presetDir('demo_preset');
+      fs.mkdirSync(procDir, { recursive: true });
+      const procPath = path.join(procDir, 'demo_preset.processor.mjs');
       fs.writeFileSync(
         procPath,
         `export default {
