@@ -141,6 +141,27 @@ export function splitIntoHookChunks(text: string, maxBytes = 18000): string[] {
   return chunks;
 }
 
+const MAX_PROMPT_VARS_CHARS = 6000;
+
+/**
+ * Filter out `_`-prefixed extension internal runtime keys (such as `_dice`)
+ * before injecting `vars.json` into SessionStart or post-`/compact` rehydration.
+ */
+export function filterPromptVisibleCampaignVars(
+  campaignVars?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!campaignVars || typeof campaignVars !== 'object' || Array.isArray(campaignVars)) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(campaignVars)) {
+    if (!k.startsWith('_')) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function buildSessionStartSections(params: {
   campaign: CampaignMeta;
   card: CharacterCardData | null;
@@ -279,10 +300,17 @@ export function buildSessionStartSections(params: {
     );
   }
 
-  if (campaignVars && Object.keys(campaignVars).length > 0) {
+  const visibleVars = filterPromptVisibleCampaignVars(campaignVars);
+  if (Object.keys(visibleVars).length > 0) {
+    let serializedVars = JSON.stringify(visibleVars, null, 2);
+    if (serializedVars.length > MAX_PROMPT_VARS_CHARS) {
+      serializedVars =
+        serializedVars.slice(0, MAX_PROMPT_VARS_CHARS - 40) +
+        '\n…[变量内容较长，其余字段已省略]';
+    }
     sections.push(
       '## 当前持久化状态变量（Campaign Vars）\n```json\n' +
-        JSON.stringify(campaignVars, null, 2) +
+        serializedVars +
         '\n```',
     );
   }

@@ -14,6 +14,11 @@ import {
   getBranchAncestryTurns,
   reconcileBranchVarsOnRevert,
 } from '../src/shared/branch-engine.js';
+import {
+  buildPostCheckpointRehydrationSections,
+  buildSessionStartSections,
+  filterPromptVisibleCampaignVars,
+} from '../src/shared/prompt-engine.js';
 import { validateDataDirectory } from '../src/shared/data-guard.js';
 
 function createTempStore() {
@@ -570,6 +575,54 @@ export default {
       store.saveConfig({ defaultExtensionIds: [] });
       const c4 = store.createCampaign({ name: '局四', cardId: 'card_d' });
       expect(c4.activeExtensionIds).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('excludes _-prefixed internal extension vars (e.g. _dice) from SessionStart and post-/compact rehydration', () => {
+    const { tmpRoot, store } = createTempStore();
+    try {
+      const camp = store.createCampaign({ name: '变量过滤测试', cardId: 'c_filter' });
+
+      expect(
+        filterPromptVisibleCampaignVars({ _dice: { recentRolls: [{ total: 99 }] }, hp: 80 }),
+      ).toEqual({ hp: 80 });
+
+      // Only internal `_dice` -> omit Campaign Vars section completely
+      const onlyInternal = buildSessionStartSections({
+        campaign: camp,
+        card: null,
+        preset: null,
+        worldbooks: [],
+        archiveMarkdown: '',
+        handoffTail: [],
+        campaignVars: { _dice: { pendingRolls: [], recentRolls: [{ total: 42 }] } },
+      });
+      const onlyInternalText = onlyInternal.sections.join('\n');
+      expect(onlyInternalText).not.toContain('当前持久化状态变量');
+      expect(onlyInternalText).not.toContain('_dice');
+
+      // Mixed `_dice` + gameplay vars on post-/compact rehydration -> inject ONLY gameplay vars
+      const rehyd = buildPostCheckpointRehydrationSections({
+        campaign: camp,
+        card: null,
+        preset: null,
+        worldbooks: [],
+        archiveMarkdown: '',
+        handoffTail: [],
+        arcTurns: [],
+        campaignVars: {
+          _dice: { pendingRolls: [], recentRolls: [{ total: 77 }] },
+          gold: 250,
+        },
+        checkpointStepIndex: 12,
+      });
+      const rehydText = rehyd.sections.join('\n');
+      expect(rehydText).toContain('当前持久化状态变量');
+      expect(rehydText).toContain('"gold": 250');
+      expect(rehydText).not.toContain('_dice');
+      expect(rehydText).not.toContain('recentRolls');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
