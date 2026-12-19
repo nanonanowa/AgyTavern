@@ -692,3 +692,93 @@ export function buildPostCheckpointRehydrationSections(params: {
     rehydratedTailCount: mergedTail.length,
   };
 }
+
+const DEFAULT_IMPORTER_PERSONA_LINE_RE =
+  /^(?:你是一名专注长篇互动叙事与角色扮演的叙事导演与(?:写手|小说作者)。|请严格以本会话提供的角色(?:卡)?设定、.*为准进行创作。|(?:全程沉浸在故事语境中，)?严禁代入编程助手身份，严禁在故事正文中提及代码.*)$/;
+
+/**
+ * Build a full writing preset bundle for `rp-studio-editor`
+ * (injected via its dedicated per-agent `SessionStart` hook or `/rp-preset`).
+ * Preserves ALL enabled preset modules verbatim (zero heuristic stripping) plus
+ * optional Taste Anchors, omits only AgyTavern's `rp-director` turn-commit shell,
+ * and adds crisp editor workflow rules.
+ */
+export function buildEditorPresetBundle(params: {
+  preset: PresetProfile | null;
+  tasteAnchors?: string;
+  campaignName?: string;
+  isOverride?: boolean;
+}): {
+  chunks: string[];
+  enabledModuleCount: number;
+  estimatedTokens: number;
+} {
+  const { preset, tasteAnchors, campaignName, isOverride = false } = params;
+  const enabledMods = (preset?.modules || []).filter((m) => m.enabled && m.content.trim());
+  const cleanTaste = stripVolatileMacrosForStaticPrefix((tasteAnchors || '').trim()).trim();
+
+  const customPersonaLines = (preset?.personaRolePrompt || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !DEFAULT_IMPORTER_PERSONA_LINE_RE.test(line));
+  const customPersona = stripVolatileMacrosForStaticPrefix(customPersonaLines.join('\n')).trim();
+
+  if (!preset && !cleanTaste) {
+    return { chunks: [], enabledModuleCount: 0, estimatedTokens: 0 };
+  }
+
+  const sections: string[] = [];
+  const headerParts = [
+    preset
+      ? `工坊写作预设：${preset.name} | id:${preset.id} | 启用模块：${enabledMods.length} 个`
+      : '工坊写作偏好（未绑定预设）',
+  ];
+  if (campaignName) headerParts.push(`剧目 Taste：${campaignName}`);
+  sections.push(`[AgyTavern · ${headerParts.join(' | ')}]`);
+
+  if (isOverride) {
+    sections.push(
+      '[预设已切换 / 重载] 请以本次新载入的写作预设与锚点为准，覆盖本对话此前载入的旧预设。',
+    );
+  }
+
+  sections.push(
+    [
+      '## 工坊模式前置说明（rp-studio-editor）',
+      '以下是当前工作区激活的创作预设（原样完整载入）。你当前担任 **AgyTavern 资产工坊（`rp-studio-editor`）** 的执笔与维护助手：',
+      '- 照常调用 `read_file` / `edit_file` / `write_file` / `run_command` 与 `git` 维护资产；写入磁盘的 JSON、CSS、脚本、命令与 `---json` 元数据必须保持严格准确的语法与技术事实。',
+      '- **严禁调用 `rp_commit_turn`**，也不要在角色卡文本、世界书条目或小说精修正文中额外附带剧场回合的 `<options>`、`<comment>`、`<summary>` 等回合交互外壳（除非用户明确要求编写示例）。',
+    ].join('\n'),
+  );
+
+  if (customPersona) {
+    sections.push(`## 预设导语与角色定位\n${customPersona}`);
+  }
+
+  if (enabledMods.length > 0) {
+    sections.push(
+      '## 当前激活预设全部启用模块（原样完整载入）\n' +
+        enabledMods
+          .map(
+            (m) =>
+              `### ${m.name}\n${stripVolatileMacrosForStaticPrefix(m.content).trim()}`,
+          )
+          .join('\n\n'),
+    );
+  }
+
+  if (cleanTaste) {
+    sections.push(`## 玩家口味与文风锚点（Taste Anchors）\n${cleanTaste}`);
+  }
+
+  sections.push(
+    '## 工坊执笔与互动准则\n请自然遵循上方预设确立的语气风格与写作规范与用户互动，并在撰写、改写或润色角色卡描述、开场白、世界书条目与小说正文时完整落实上方文风与叙事要求（写卡/世界书时规范保留 `{{user}}`、`{{char}}` 占位符，不要把聊天口癖误写入代码/配置字段或非对应人设的卡正文里）。',
+  );
+
+  const fullText = sections.join('\n\n---\n\n');
+  return {
+    chunks: splitIntoHookChunks(fullText),
+    enabledModuleCount: enabledMods.length,
+    estimatedTokens: Math.round(fullText.length * 0.68),
+  };
+}
