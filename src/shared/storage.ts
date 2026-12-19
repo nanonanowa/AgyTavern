@@ -191,9 +191,25 @@ export class TavernStore {
   }
 
   private ensureDirs(): void {
-    for (const rel of ['cards', 'worldbooks', 'presets', 'campaigns', 'runtime', 'references']) {
+    for (const rel of [
+      'cards',
+      'worldbooks',
+      'presets',
+      'campaigns',
+      'extensions',
+      'runtime',
+      'references',
+    ]) {
       fs.mkdirSync(path.join(this.dataDir, rel), { recursive: true });
     }
+  }
+
+  public extensionsRootDir(): string {
+    return this.assertInDataDir(path.join(this.dataDir, 'extensions'));
+  }
+
+  public extensionDir(id: string): string {
+    return this.assertInDataDir(path.join(this.dataDir, 'extensions', sanitizeId(id, 'ext')));
   }
 
   public cardDir(id: string): string {
@@ -721,9 +737,18 @@ export class TavernStore {
     userName?: string;
     userPersona?: string;
     activeWorldbookIds?: string[];
+    activeExtensionIds?: string[];
   }): CampaignMeta {
     const now = new Date().toISOString();
     const cfg = this.getConfig();
+    const prevCamp = cfg.activeCampaignId ? this.getCampaign(cfg.activeCampaignId) : null;
+    const resolvedExtensionIds = Array.isArray(input.activeExtensionIds)
+      ? Array.from(new Set(input.activeExtensionIds.map((x) => String(x).trim()).filter(Boolean)))
+      : Array.isArray(cfg.defaultExtensionIds)
+        ? [...cfg.defaultExtensionIds]
+        : Array.isArray(prevCamp?.activeExtensionIds)
+          ? [...prevCamp.activeExtensionIds]
+          : [];
     const id = sanitizeId(`${input.name}_${Date.now().toString(36).slice(-4)}`, 'camp');
     const meta: CampaignMeta = {
       id,
@@ -731,6 +756,7 @@ export class TavernStore {
       cardId: input.cardId,
       presetId: input.presetId || cfg.activePresetId || '',
       activeWorldbookIds: input.activeWorldbookIds || [],
+      ...(resolvedExtensionIds.length > 0 ? { activeExtensionIds: resolvedExtensionIds } : {}),
       greetingIndex: 0,
       userName: input.userName || 'User',
       userPersona: input.userPersona || '',

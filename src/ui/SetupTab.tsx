@@ -22,7 +22,14 @@ import {
   type UserPersonaProfile,
 } from './ui-types';
 
-type SetupSubTab = 'campaigns' | 'persona' | 'worldbooks' | 'presets' | 'appearance' | 'io';
+type SetupSubTab =
+  | 'campaigns'
+  | 'persona'
+  | 'worldbooks'
+  | 'extensions'
+  | 'presets'
+  | 'appearance'
+  | 'io';
 
 export interface SetupTabProps {
   state: StudioState;
@@ -2267,6 +2274,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             ['campaigns', '剧目与卡'],
             ['persona', '玩家与口味'],
             ['worldbooks', '世界书'],
+            ['extensions', '扩展与变量'],
             ['presets', '预设模块'],
             ['appearance', '外观与 CSS'],
             ['io', '导入与导出'],
@@ -2374,6 +2382,9 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     )}
                     <span className="tag">预设：{state.activePreset?.name || '未选'}</span>
                     <span className="tag">世界书 {camp.activeWorldbookIds.length} 本</span>
+                    {(camp.activeExtensionIds?.length || 0) > 0 && (
+                      <span className="tag gold">扩展 {camp.activeExtensionIds!.length} 个</span>
+                    )}
                     <span className="tag">玩家：{camp.userName || 'User'}</span>
                   </div>
                   <div className="row" style={{ gap: 6, marginTop: 6 }}>
@@ -3458,6 +3469,224 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         </>
       )}
 
+      {/* SUB-TAB 3.5: 扩展与变量 */}
+      {subTab === 'extensions' && (
+        <>
+          <div className="panel-section">
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>
+                剧目扩展（Extensions）{' '}
+                {camp && (
+                  <span className="tag gold">
+                    已挂载 {camp.activeExtensionIds?.length || 0} 个
+                  </span>
+                )}
+              </h3>
+              <button
+                className="btn sm"
+                disabled={busy}
+                onClick={() => callTool('rp_app_get_state', { forceRefresh: true })}
+                title="重新扫描 data/extensions/ 目录"
+              >
+                ↻ 重新扫描
+              </button>
+            </div>
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0, marginBottom: 10 }}>
+              每个剧目可独立开关扩展；点击「★ 新局默认」记住你的常用扩展（未显式设置时，新开剧目/导入新卡也会自动继承上一局已启用的扩展）。自定义扩展放于{' '}
+              <code>data/extensions/&lt;id&gt;/</code>，热加载无需重启 MCP 服务。
+            </p>
+
+            {(state.extensions || []).length > 0 ? (
+              <div className="module-stack">
+                {(state.extensions || []).map((ext) => {
+                  const attached = Boolean(camp && (camp.activeExtensionIds || []).includes(ext.id));
+                  const isDefault = Boolean(
+                    Array.isArray(state.config.defaultExtensionIds) &&
+                      state.config.defaultExtensionIds.includes(ext.id),
+                  );
+                  return (
+                    <div key={ext.id} className="module-card">
+                      <div className="module-card-head">
+                        <span style={{ minWidth: 0, flex: 1 }}>
+                          <span className="row" style={{ gap: 6 }}>
+                            <strong>
+                              {ext.icon || '🧩'} {ext.name}
+                            </strong>
+                            <span className={`tag ${ext.builtin ? 'gold' : ''}`}>
+                              {ext.builtin ? '内置' : '自定义'}
+                            </span>
+                            {ext.version && <span className="tag">v{ext.version}</span>}
+                            <span className="tag">{ext.id}</span>
+                          </span>
+                          <span
+                            style={{
+                              display: 'block',
+                              fontSize: 11.5,
+                              color: 'var(--text-muted)',
+                              marginTop: 4,
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {ext.description || '无简介'}
+                          </span>
+                          {((ext.slashCommands && ext.slashCommands.length > 0) ||
+                            (ext.actions && ext.actions.length > 0)) && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 3,
+                                marginTop: 6,
+                                fontSize: 11,
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              {(ext.slashCommands || []).map((sc) => (
+                                <div key={sc.name}>
+                                  <span className="tag">/{sc.name}</span>{' '}
+                                  <code>{sc.usage}</code> — {sc.description}
+                                </div>
+                              ))}
+                              {(ext.actions || []).length > 0 && (
+                                <div>
+                                  <span className="tag">AI 动作</span>{' '}
+                                  {(ext.actions || []).map((a) => (
+                                    <code key={a.name} style={{ marginRight: 6 }}>
+                                      {ext.id}.{a.name}
+                                    </code>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </span>
+                        <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className={`btn sm ${isDefault ? 'primary' : ''}`}
+                            disabled={busy}
+                            title={
+                              isDefault
+                                ? '已记住为新剧目默认启用（点击取消默认）'
+                                : '设为新剧目默认启用（之后新开剧目/导入新卡自动挂载）'
+                            }
+                            onClick={() =>
+                              callTool('rp_app_update_campaign', {
+                                action: 'toggle_default_extension',
+                                extensionId: ext.id,
+                                enabled: !isDefault,
+                              })
+                            }
+                          >
+                            {isDefault ? '★ 新局默认' : '☆ 设为默认'}
+                          </button>
+                          {camp && (
+                            <input
+                              type="checkbox"
+                              checked={attached}
+                              disabled={busy}
+                              title="挂载/取消挂载到当前剧目"
+                              onChange={(e) =>
+                                callTool('rp_app_update_campaign', {
+                                  action: 'toggle_extension',
+                                  extensionId: ext.id,
+                                  attached: e.target.checked,
+                                })
+                              }
+                            />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无可用扩展。</div>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>
+                当前分支状态变量（<code>vars.json</code>）
+              </h3>
+              {camp && (
+                <div className="row" style={{ gap: 5 }}>
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    onClick={() =>
+                      copyText(
+                        JSON.stringify(state.campaignVars || {}, null, 2),
+                        '已复制当前分支 vars.json',
+                      )
+                    }
+                  >
+                    复制 JSON
+                  </button>
+                  <button
+                    className={`btn sm ${confirmKey === 'setup:vars:clear' ? 'danger' : ''}`}
+                    disabled={busy || Object.keys(state.campaignVars || {}).length === 0}
+                    onClick={() =>
+                      requestConfirm('setup:vars:clear', () =>
+                        callTool('rp_app_update_campaign', {
+                          action: 'update_vars',
+                          vars: {},
+                        }),
+                      )
+                    }
+                  >
+                    {confirmKey === 'setup:vars:clear' ? '确认清空？' : '清空变量'}
+                  </button>
+                </div>
+              )}
+            </div>
+            <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 0, marginBottom: 8, lineHeight: 1.55 }}>
+              每个分支独立保存在 <code>data/campaigns/&lt;剧目&gt;/branches/&lt;分支&gt;/vars.json</code>，每楼自动留存{' '}
+              <code>varsSnapshot</code>，Revert 或 Fork 时自动回滚到精确楼层；扩展（如 <code>dice</code>）会自动读写各自命名空间，你也可以在下方直接手改初始数值（如 HP、SAN、金币等）。
+            </p>
+            {camp ? (
+              <VarsInlineEditor
+                vars={state.campaignVars || {}}
+                busy={busy}
+                onSave={async (nextVars) => {
+                  await callTool('rp_app_update_campaign', {
+                    action: 'update_vars',
+                    vars: nextVars,
+                  });
+                }}
+              />
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>请先激活一个剧目。</div>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+              <h3 style={{ margin: 0 }}>编写自定义扩展</h3>
+              <button
+                className="btn sm"
+                onClick={() =>
+                  copyText(
+                    '请帮我在 data/extensions/ 下编写一个新的 AgyTavern 扩展（包含 extension.json、prompt.md 和 index.mjs），实现以下玩法功能：',
+                    '已复制扩展创作指令，请切到 rp-studio-editor 粘贴发送',
+                  )
+                }
+              >
+                复制给 rp-studio-editor 编写扩展
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.6 }}>
+              在 <code>data/extensions/&lt;你的扩展ID&gt;/</code> 放入 <code>extension.json</code>、可选{' '}
+              <code>prompt.md</code> 与 <code>index.mjs</code>（导出 <code>beforeSessionStart</code> /{' '}
+              <code>onSlashCommand</code> / <code>beforeTurn</code> / <code>actions</code> /{' '}
+              <code>afterCommitTurn</code>），点上方「↻ 重新扫描」即可挂载。
+            </div>
+          </div>
+        </>
+      )}
+
       {/* SUB-TAB 4: 预设模块 */}
       {subTab === 'presets' && (
         <div className="panel-section">
@@ -4326,6 +4555,103 @@ export const SetupTab: React.FC<SetupTabProps> = ({
           </div>
         </>
       )}
+    </div>
+  );
+};
+
+const VarsInlineEditor: React.FC<{
+  vars: Record<string, unknown>;
+  busy: boolean;
+  onSave: (nextVars: Record<string, unknown>) => Promise<void>;
+}> = ({ vars, busy, onSave }) => {
+  const serialized = useMemo(() => JSON.stringify(vars || {}, null, 2), [vars]);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(serialized);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(serialized);
+      setErr('');
+    }
+  }, [serialized, editing]);
+
+  const count = Object.keys(vars || {}).length;
+
+  if (!editing) {
+    return (
+      <div>
+        {count > 0 ? (
+          <pre className="popover-vars-pre" style={{ maxHeight: 220, marginBottom: 8 }}>
+            {serialized}
+          </pre>
+        ) : (
+          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>
+            当前分支 <code>vars.json</code> 为空（<code>{'{}'}</code>）。
+          </div>
+        )}
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy}
+          onClick={() => {
+            setDraft(serialized);
+            setErr('');
+            setEditing(true);
+          }}
+        >
+          编辑 vars.json
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <textarea
+        rows={8}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        style={{
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontSize: 11.5,
+          lineHeight: 1.5,
+        }}
+      />
+      {err && <div style={{ color: 'var(--danger)', fontSize: 11.5, marginTop: 4 }}>{err}</div>}
+      <div className="row" style={{ gap: 6, marginTop: 8 }}>
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={busy}
+          onClick={async () => {
+            try {
+              const parsed = JSON.parse(draft);
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                setErr('vars.json 顶层必须是一个 JSON 对象（{ ... }）');
+                return;
+              }
+              setErr('');
+              await onSave(parsed as Record<string, unknown>);
+              setEditing(false);
+            } catch (e) {
+              setErr(`JSON 语法错误：${e instanceof Error ? e.message : String(e)}`);
+            }
+          }}
+        >
+          保存 vars.json
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          onClick={() => {
+            setEditing(false);
+            setErr('');
+          }}
+        >
+          取消
+        </button>
+      </div>
     </div>
   );
 };

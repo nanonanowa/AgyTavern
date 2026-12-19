@@ -477,6 +477,16 @@ function validatePostRegexArray(
                 message: 'Campaign meta field "activeWorldbookIds" must be an array',
               });
             }
+            if (
+              parsed.value.activeExtensionIds !== undefined &&
+              !Array.isArray(parsed.value.activeExtensionIds)
+            ) {
+              issues.push({
+                file: rel,
+                severity: 'error',
+                message: 'Campaign meta field "activeExtensionIds" must be an array',
+              });
+            }
             if (isNonEmptyString(parsed.value.cardId) && validCardIds.size > 0 && !validCardIds.has(parsed.value.cardId)) {
               issues.push({
                 file: rel,
@@ -626,6 +636,60 @@ function validatePostRegexArray(
                 file: rel,
                 severity: 'error',
                 message: `Line ${lineNum}: Turn entry missing required "id" or numeric "floor"`,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 7. data/extensions/<id>/extension.json
+  const extensionsDir = path.join(dataDir, 'extensions');
+  if (fs.existsSync(extensionsDir)) {
+    for (const dirent of fs.readdirSync(extensionsDir, { withFileTypes: true })) {
+      if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
+      const extDir = path.join(extensionsDir, dirent.name);
+      const manifestPath = path.join(extDir, 'extension.json');
+      if (!fs.existsSync(manifestPath)) {
+        issues.push({
+          file: relPosix(dataDir, extDir),
+          severity: 'warn',
+          message: 'Extension directory is missing extension.json manifest',
+        });
+        continue;
+      }
+      const parsed = readAndParseJson(dataDir, manifestPath, issues);
+      if (parsed.ok) {
+        const rel = relPosix(dataDir, manifestPath);
+        if (!isPlainObject(parsed.value)) {
+          issues.push({
+            file: rel,
+            severity: 'error',
+            message: 'Extension manifest must be a JSON object',
+          });
+        } else {
+          if (!isNonEmptyString(parsed.value.id)) {
+            issues.push({
+              file: rel,
+              severity: 'warn',
+              message: 'Extension manifest missing "id" field (falling back to directory name)',
+            });
+          }
+          if (!isNonEmptyString(parsed.value.name)) {
+            issues.push({
+              file: rel,
+              severity: 'warn',
+              message: 'Extension manifest missing "name" field',
+            });
+          }
+          if (typeof parsed.value.entry === 'string' && parsed.value.entry.trim()) {
+            const entryPath = path.resolve(extDir, parsed.value.entry.trim());
+            if (!fs.existsSync(entryPath)) {
+              issues.push({
+                file: rel,
+                severity: 'error',
+                message: `Extension entry module "${parsed.value.entry}" not found`,
               });
             }
           }

@@ -295,6 +295,7 @@ export interface StudioState {
     allowCardCss?: boolean;
     allowedImageDomains?: string[];
     autoCheckUpdates?: boolean;
+    defaultExtensionIds?: string[];
   };
   campaigns: Array<{
     id: string;
@@ -313,6 +314,7 @@ export interface StudioState {
     cardId: string;
     presetId: string;
     activeWorldbookIds: string[];
+    activeExtensionIds?: string[];
     greetingIndex: number;
     personaId?: string;
     userName: string;
@@ -380,6 +382,26 @@ export interface StudioState {
     importedAt?: string;
   }>;
   worldbooks: Array<{ id: string; name: string; entryCount: number }>;
+  extensions?: Array<{
+    id: string;
+    name: string;
+    version?: string;
+    description: string;
+    icon?: string;
+    builtin?: boolean;
+    dir?: string;
+    slashCommands?: Array<{
+      name: string;
+      aliases?: string[];
+      usage: string;
+      description: string;
+    }>;
+    actions?: Array<{
+      name: string;
+      description: string;
+      parameters?: string;
+    }>;
+  }>;
   presets: Array<{
     id: string;
     name: string;

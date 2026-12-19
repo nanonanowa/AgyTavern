@@ -28,6 +28,7 @@ import {
   discoverAllCampaignSessions,
   extractLatestTurnFromTranscript,
   extractOocExcerptsFromTranscript,
+  readTranscriptTelemetry,
   sanitizeHostUserMessage,
   stripLegacyStoryWrappers,
   type CampaignTimelineSummary,
@@ -36,11 +37,13 @@ import {
   buildBranchTreeSummaries,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
+  reconcileBranchVarsOnRevert,
   resolveBranchFromTurnBeacon,
   syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
 import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
+import { invokeExtensionAction, listAvailableExtensions } from '../shared/extensions.js';
 import {
   MAX_SAFE_MCP_RECALL_CHARS,
   parseFloorCoordString,
@@ -197,6 +200,7 @@ function computeQuickStateVersion(
     String(getAssetTreeMtimeSig(path.join(dataDir, 'cards'))),
     String(getAssetTreeMtimeSig(path.join(dataDir, 'worldbooks'))),
     String(getAssetTreeMtimeSig(path.join(dataDir, 'presets'))),
+    String(getAssetTreeMtimeSig(path.join(dataDir, 'extensions'))),
     String(statMtimeMsSafe(path.join(dataDir, 'personas'))),
     String(statMtimeMsSafe(path.join(dataDir, 'campaigns'))),
     campDir ? String(statMtimeMsSafe(campDir)) : '0',
@@ -212,8 +216,18 @@ function computeQuickStateVersion(
   if (campDir) {
     const camp = store.getCampaign(effCampId);
     if (camp) {
-      const arcFile = path.join(campDir, `arc-${String(camp.arcNumber || 1).padStart(3, '0')}.jsonl`);
+      const br =
+        (reqBranchId ? store.getBranch(camp.id, reqBranchId) : null) ||
+        store.getActiveBranch(camp.id);
+      const effArc = br?.arcNumber || camp.arcNumber || 1;
+      const arcFile = path.join(campDir, 'turns', `arc-${String(effArc).padStart(3, '0')}.jsonl`);
       parts.push(String(statMtimeMsSafe(arcFile)));
+      if (br) {
+        parts.push(String(statMtimeMsSafe(path.join(campDir, 'branches', br.id, 'vars.json'))));
+        if (br.transcriptPath) {
+          parts.push(String(statMtimeMsSafe(br.transcriptPath)));
+        }
+      }
     }
   }
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
@@ -674,6 +688,18 @@ function buildStatePayload(
 
   const priorArcTurns = ancestry ? ancestry.priorArcTurns : [];
   const currentArcTurns = ancestry ? ancestry.currentArcTurns : [];
+  if (activeCampaign && activeBranch && ancestry) {
+    const reconciled = reconcileBranchVarsOnRevert({
+      store,
+      campaign: activeCampaign,
+      branch: activeBranch,
+      currentArcTurns,
+      priorArcTurns,
+      liveTelemetry: ancestry.liveTelemetry,
+      mode: 'poll',
+    });
+    activeBranch = reconciled.branch;
+  }
   const storedArcTurnCount =
     activeCampaign && activeBranch
       ? store.readArcTurns(activeCampaign.id, activeBranch.arcNumber).length
@@ -850,6 +876,7 @@ function buildStatePayload(
       name: w.name,
       entryCount: w.entries.length,
     })),
+    extensions: listAvailableExtensions(store),
     presets,
     personas,
     arcNumbers,
@@ -1197,6 +1224,29 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       _meta: { 'antigravity/alwaysLoad': true },
     },
     {
+      name: 'rp_ext_call',
+      description:
+        'Invoke an action exposed by a mounted AgyTavern campaign extension (e.g. built-in `dice` extension for true CSPRNG Anko/COC/D&D rolls, or hot-loaded custom extensions under data/extensions/<id>/). Omit `extension` or pass `extension: "list"` to inspect mounted extensions.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          extension: {
+            type: 'string',
+            description: 'Mounted extension ID (e.g. "dice", or "list" to inspect active extensions).',
+          },
+          action: {
+            type: 'string',
+            description: 'Action name defined by the extension (e.g. "roll", "history", "clear_history").',
+          },
+          args: {
+            type: 'object',
+            description: 'Action parameters object (e.g. { expr: "1d10", reason: "...", options: [...] }).',
+          },
+        },
+      },
+      _meta: { 'antigravity/alwaysLoad': true },
+    },
+    {
       name: 'rp_list_sessions',
       description:
         'List all Antigravity conversations linked to the active campaign (or all campaigns) grouped by compaction arc and Fork branches, returning clickable conversation:// jump links.',
@@ -1379,20 +1429,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
         // Reconcile active branch ancestry before computing nextFloor & per-branch vars rollback
         const ancestry = getBranchAncestryTurns({ store, campaign: camp, branch });
+        const reconciledCommit = reconcileBranchVarsOnRevert({
+          store,
+          campaign: camp,
+          branch,
+          currentArcTurns: ancestry.currentArcTurns,
+          priorArcTurns: ancestry.priorArcTurns,
+          liveTelemetry: ancestry.liveTelemetry,
+          mode: 'commit',
+        });
         const liveTurns = ancestry.currentArcTurns;
         const allAncestry = ancestry.allAncestryTurns;
         const prevHead = liveTurns[liveTurns.length - 1];
         const prevAncestryHead = allAncestry[allAncestry.length - 1];
-        const prevHeadId = prevHead?.id || '__root__';
-        if (branch.lastSyncedHeadTurnId && branch.lastSyncedHeadTurnId !== prevHeadId) {
-          if (prevHead?.varsSnapshot) {
-            store.saveCampaignVars(camp.id, prevHead.varsSnapshot, branch.id);
-          } else if (!prevHead && prevAncestryHead?.varsSnapshot) {
-            store.saveCampaignVars(camp.id, prevAncestryHead.varsSnapshot, branch.id);
-          } else if (!prevHead && branch.arcNumber === 1) {
-            store.saveCampaignVars(camp.id, {}, branch.id);
-          }
-        }
         const nextFloor = prevAncestryHead ? prevAncestryHead.floor + 1 : 1;
 
         // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
@@ -1531,7 +1580,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             branchId: branch.id,
             ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
-            ...(Object.keys(processed.vars).length > 0 ? { varsSnapshot: processed.vars } : {}),
+            varsSnapshot: { ...processed.vars },
             ...(amendTarget
               ? {
                   amendsTurnId: amendTarget.id,
@@ -1551,8 +1600,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         );
 
         store.saveBranch(camp.id, {
-          ...branch,
+          ...reconciledCommit.branch,
           lastSyncedHeadTurnId: turn.id,
+          lastVarsWriteUserTurns: undefined,
+          lastVarsWriteAt: undefined,
         });
         store.saveCampaign({
           ...camp,
@@ -1603,7 +1654,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? `已局部修订 v${revisionNumber}`
             : `已修订 v${revisionNumber}`
           : '已归档';
-        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请勿再输出任何正文、总结或装饰符号，直接结束本轮即可） [id:${turn.id}]`;
+        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请仅输出单个 \`✦\` 结束本轮，不要再输出任何正文、总结或道歉） [id:${turn.id}]`;
 
         bumpStateMutationNonce();
         return {
@@ -1765,6 +1816,48 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           text = text.slice(0, MAX_SAFE_MCP_RECALL_CHARS - 36) + '\n…[结果较长，请缩小关键词范围重试]';
         }
         return { content: [{ type: 'text', text }] };
+      }
+
+      case 'rp_ext_call': {
+        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const cfg = store.getConfig();
+        const card = camp.cardId ? store.getCard(camp.cardId) : null;
+        const preset = camp.presetId
+          ? store.getPreset(camp.presetId)
+          : cfg.activePresetId
+            ? store.getPreset(cfg.activePresetId)
+            : null;
+        const extId = typeof args.extension === 'string' ? args.extension.trim() : '';
+        const actionName = typeof args.action === 'string' ? args.action.trim() : '';
+        const actionArgs =
+          args.args && typeof args.args === 'object' && !Array.isArray(args.args)
+            ? (args.args as Record<string, unknown>)
+            : {};
+        const res = await invokeExtensionAction({
+          store,
+          campaign: camp,
+          branchId: branch.id,
+          card,
+          preset,
+          extensionId: extId,
+          actionName,
+          args: actionArgs,
+        });
+        if (res.varsPatch && typeof res.varsPatch === 'object') {
+          const tel = readTranscriptTelemetry(branch.transcriptPath, branch.conversationId);
+          if (tel && tel.totalUserTurns > 0) {
+            store.saveBranch(camp.id, {
+              ...branch,
+              lastVarsWriteUserTurns: tel.totalUserTurns,
+              lastVarsWriteAt: new Date().toISOString(),
+            });
+          }
+        }
+        return {
+          ...(res.isError ? { isError: true } : {}),
+          content: [{ type: 'text', text: res.text }],
+          ...(res.data !== undefined ? { structuredContent: { extension: extId, action: actionName, result: res.data } } : {}),
+        };
       }
 
       case 'rp_list_sessions': {
@@ -2114,6 +2207,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             activeWorldbookIds: Array.isArray(args.activeWorldbookIds)
               ? args.activeWorldbookIds.map(String)
               : [],
+            ...(Array.isArray(args.activeExtensionIds)
+              ? { activeExtensionIds: args.activeExtensionIds.map(String) }
+              : {}),
           });
           if (prevCamp) {
             store.saveCampaign({
@@ -2146,6 +2242,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             userName: prev.userName,
             userPersona: prev.userPersona,
             activeWorldbookIds: [...prev.activeWorldbookIds],
+            activeExtensionIds: [...(prev.activeExtensionIds || [])],
           });
           store.saveCampaign({
             ...created,
@@ -2266,6 +2363,27 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? (args.vars as Record<string, unknown>)
               : {};
           store.saveCampaignVars(camp.id, nextVars, activeBranch?.id);
+          if (activeBranch) {
+            const anc = getBranchAncestryTurns({ store, campaign: camp, branch: activeBranch });
+            const curHead = anc.currentArcTurns[anc.currentArcTurns.length - 1];
+            if (curHead) {
+              store.updateTurnContent(camp.id, curHead.id, { varsSnapshot: { ...nextVars } });
+              store.saveBranch(camp.id, {
+                ...activeBranch,
+                lastSyncedHeadTurnId: curHead.id,
+                lastVarsWriteUserTurns: undefined,
+                lastVarsWriteAt: undefined,
+              });
+            } else {
+              store.saveBranch(camp.id, {
+                ...activeBranch,
+                initialVars: { ...nextVars },
+                lastSyncedHeadTurnId: '__root__',
+                lastVarsWriteUserTurns: undefined,
+                lastVarsWriteAt: undefined,
+              });
+            }
+          }
         } else if (action === 'toggle_module') {
           const cfg = store.getConfig();
           const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
@@ -2320,6 +2438,55 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...camp,
             activeWorldbookIds: nextIds,
           });
+        } else if (action === 'toggle_extension') {
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
+          const extId = String(args.extensionId || '').trim();
+          if (!extId) throw new Error('extensionId 不能为空');
+          const attach = Boolean(args.attached);
+          const prevIds = Array.isArray(camp.activeExtensionIds) ? camp.activeExtensionIds : [];
+          const nextIds = attach
+            ? Array.from(new Set([...prevIds, extId]))
+            : prevIds.filter((id) => id !== extId);
+          store.saveCampaign({
+            ...camp,
+            activeExtensionIds: nextIds,
+          });
+          invalidateDataWarningsCache();
+          const extMeta = listAvailableExtensions(store).find((e) => e.id === extId);
+          const extLabel = extMeta ? extMeta.name : extId;
+          const state = buildStatePayload({ campaignId: camp.id });
+          return {
+            content: [{ type: 'text', text: `extension:${extId}:${attach ? 'on' : 'off'}` }],
+            structuredContent: {
+              ...state,
+              toast: attach
+                ? `已为当前剧目挂载扩展「${extLabel}」（新开对话后生效静态规则，工具与斜杠命令立即可用）`
+                : `已取消挂载扩展「${extLabel}」`,
+            },
+          };
+        } else if (action === 'toggle_default_extension') {
+          const extId = String(args.extensionId || '').trim();
+          if (!extId) throw new Error('extensionId 不能为空');
+          const enabled = Boolean(args.enabled);
+          const cfg = store.getConfig();
+          const prevDefaults = Array.isArray(cfg.defaultExtensionIds) ? cfg.defaultExtensionIds : [];
+          const nextDefaults = enabled
+            ? Array.from(new Set([...prevDefaults, extId]))
+            : prevDefaults.filter((id) => id !== extId);
+          store.saveConfig({ defaultExtensionIds: nextDefaults });
+          invalidateDataWarningsCache();
+          const extMeta = listAvailableExtensions(store).find((e) => e.id === extId);
+          const extLabel = extMeta ? extMeta.name : extId;
+          const state = buildStatePayload();
+          return {
+            content: [{ type: 'text', text: `default_extension:${extId}:${enabled ? 'on' : 'off'}` }],
+            structuredContent: {
+              ...state,
+              toast: enabled
+                ? `已将「${extLabel}」设为新剧目默认启用（之后新建剧目/导入新卡自动挂载）`
+                : `已取消「${extLabel}」的新剧目默认启用`,
+            },
+          };
         } else if (action === 'delete_worldbook') {
           const wbId = String(args.worldbookId || '').trim();
           if (!wbId) throw new Error('worldbookId 不能为空');
@@ -2356,6 +2523,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(typeof args.presetId === 'string' ? { presetId: args.presetId } : {}),
             ...(Array.isArray(args.activeWorldbookIds)
               ? { activeWorldbookIds: args.activeWorldbookIds.map(String) }
+              : {}),
+            ...(Array.isArray(args.activeExtensionIds)
+              ? { activeExtensionIds: args.activeExtensionIds.map(String) }
               : {}),
             ...(typeof args.personaId === 'string'
               ? { personaId: args.personaId.trim() || undefined }

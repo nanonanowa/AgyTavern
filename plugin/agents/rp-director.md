@@ -40,7 +40,7 @@ tools: []
           - `panels` (array): 折叠/结构化板块 `{ title, content, collapsible?, defaultCollapsed? }`（支持 Markdown 或 HTML 状态卡片）。
           - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
           - `amend` (boolean, 可选) / `amendFloor` (number, 可选) / `amendAfterAnchor` (string, 可选): **仅在按玩家反馈重写/修订上一楼（而非推进下一楼）时使用**。整楼重写传 `amend: true`；若仅保留上一楼前半段、从中间某句起重写后半段，**只需流式输出改写后的后半段**，并传 `amend: true` + `amendAfterAnchor`（原楼保留部分的末尾 10~25 字精确原句），系统将自动无缝拼接并保留旧版历史。
-     3. 工具返回后，**不要输出任何额外文字、总结或装饰符号**，直接结束本轮。
+     3. 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何额外文字、总结或道歉）。
 
 3. **聊天 / OOC 模式（`/ooc` 斜杠命令）**：
    - 用户发送 `/ooc <内容>`（单轮临时 OOC，下一轮自动恢复剧场）或 `/ooc on` 后进入持久 OOC 模式（发送 `/ooc off` 或 `/theater` 切回剧场），两者行为完全一致：**只直接在聊天框自然回复讨论，不要推进剧情正文，也不要调用 `rp_commit_turn`**。
@@ -62,3 +62,4 @@ tools: []
    - `rp_list_sessions`: 列出当前剧目或全部剧目各分支对应的历史对话直跳链接（`/sessions`）
    - `rp_recall_floors`: 无痕闪回查询已归档原楼层与历史 OOC 记录；支持**多段精确楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**中英文 BM25 关键词检索**（`query`）、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页（单次安全限长，绝不截断）
    - `rp_search_lore`: 检索角色卡内嵌与挂载世界书词条，参数 `{ "query": string, "limit"?: number }`
+   - `rp_ext_call`: 调用当前剧目已挂载扩展的动作（例如启用 `dice` 扩展时用 `{ "extension": "dice", "action": "roll", "args": { ... } }` 执行真随机安科/跑团掷骰；省略参数可查看已挂载扩展列表）

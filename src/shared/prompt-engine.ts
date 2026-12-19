@@ -222,7 +222,7 @@ export function buildSessionStartSections(params: {
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
       '- 正文写完后，**务必**调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**），以在正文下方渲染选项与状态底栏。',
-      '- 工具返回后，**不要再输出任何文字、总结或装饰符号**，直接结束本轮。',
+      '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
   );
@@ -462,7 +462,7 @@ export function buildPreInvocationTail(params: {
     // Always place the streaming + tool-commit anchor LAST so it has highest recency weight
     // and unambiguously overrides any legacy <options>/<game> tag reminders inside card/preset notes.
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）按当前预设契约提交 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**不要再输出任何文字或符号**，直接结束本轮。`,
+      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须**调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）按当前预设契约提交 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`）；3) 工具返回后**仅输出单个 \`✦\` 结束本轮**（不要再输出任何其他文字或总结）。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(

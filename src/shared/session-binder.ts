@@ -6,6 +6,7 @@ import {
   substituteBasicMacros,
 } from './prompt-engine.js';
 import { runSessionStartProcessor } from './processor.js';
+import { listAvailableExtensions } from './extensions.js';
 import { buildBranchTreeSummaries } from './branch-engine.js';
 import type { CampaignBranch, CampaignMeta } from './types.js';
 
@@ -166,6 +167,13 @@ export async function bindConversationAndBuildSessionStart(params: {
     branchId,
   });
 
+  if (targetBranch.initialVars === undefined) {
+    targetBranch = store.saveBranch(campaign.id, {
+      ...targetBranch,
+      initialVars: { ...processed.vars },
+    });
+  }
+
   const chunks = splitIntoHookChunks(processed.sections.join('\n\n---\n\n'));
 
   if (conversationId) {
@@ -215,10 +223,19 @@ export async function bindConversationAndBuildSessionStart(params: {
       ? card.alternateGreetings[campaign.greetingIndex - 1]
       : card?.firstMessage || '';
   const greeting = rawGreeting.trim() ? substituteBasicMacros(rawGreeting.trim(), vars) : '';
+  const activeExtIds = Array.isArray(campaign.activeExtensionIds) ? campaign.activeExtensionIds : [];
+  const allExtsById = new Map(listAvailableExtensions(store).map((e) => [e.id, e]));
+  const activeExtLabels = activeExtIds
+    .map((id) => {
+      const m = allExtsById.get(id);
+      return m ? `${m.icon || '🧩'}${m.name}` : id;
+    })
+    .filter(Boolean);
   const metaBadges = [
     `剧目：**${campaign.name}**（${targetBranch.label || `第 ${effectiveArc} 段`}）`,
     preset ? `预设：${preset.name}` : '',
     worldbooks.length > 0 ? `世界书：${worldbooks.length} 本` : '',
+    activeExtLabels.length > 0 ? `扩展：${activeExtLabels.join(' / ')}` : '',
     archiveMarkdown.trim()
       ? `已衔接本分支压缩档案 + 最近 ${handoffTail.length} 轮原文`
       : '',

@@ -12,6 +12,11 @@ import type {
   StoryTurn,
 } from './types.js';
 import type { TavernStore } from './storage.js';
+import {
+  runExtensionsAfterCommit,
+  runExtensionsBeforeTurn,
+  runExtensionsSessionStart,
+} from './extensions.js';
 
 export interface PresetProcessorModule {
   beforeSessionStart?: (ctx: {
@@ -286,6 +291,17 @@ export async function runSessionStartProcessor(params: {
     }
   }
 
+  const extRes = await runExtensionsSessionStart({
+    store,
+    campaign,
+    branchId,
+    card,
+    preset,
+    sections,
+  });
+  sections = extRes.sections;
+  vars = extRes.vars;
+
   return { sections, vars };
 }
 
@@ -297,16 +313,21 @@ export async function runPreTurnProcessor(params: {
   lastUserInput: string;
   turnCount: number;
   branchId?: string;
+  mode?: RpMode;
 }): Promise<{ extraBlocks: string[]; vars: Record<string, unknown> }> {
   const { store, campaign, card, preset, lastUserInput, turnCount, branchId } = params;
+  const effectiveMode = params.mode || campaign.mode;
   let vars = store.getCampaignVars(campaign.id, branchId);
-  const extraBlocks = evaluateDeclarativePreRules(preset?.preRules, {
-    mode: campaign.mode,
-    turnCount,
-    lastUserInput,
-  });
+  const extraBlocks =
+    effectiveMode === 'theater'
+      ? evaluateDeclarativePreRules(preset?.preRules, {
+          mode: effectiveMode,
+          turnCount,
+          lastUserInput,
+        })
+      : [];
 
-  const proc = await loadCompanionProcessor(store, preset);
+  const proc = effectiveMode === 'theater' ? await loadCompanionProcessor(store, preset) : null;
   if (proc?.beforeTurn && preset) {
     try {
       const res = await proc.beforeTurn({
@@ -316,7 +337,7 @@ export async function runPreTurnProcessor(params: {
         vars,
         lastUserInput,
         turnCount,
-        mode: campaign.mode,
+        mode: effectiveMode,
       });
       if (res) {
         if (typeof res.extraTail === 'string' && res.extraTail.trim()) {
@@ -332,6 +353,21 @@ export async function runPreTurnProcessor(params: {
       );
     }
   }
+
+  const extPre = await runExtensionsBeforeTurn({
+    store,
+    campaign,
+    branchId,
+    card,
+    preset,
+    lastUserInput,
+    turnCount,
+    mode: effectiveMode,
+  });
+  if (extPre.extraBlocks.length > 0) {
+    extraBlocks.push(...extPre.extraBlocks);
+  }
+  vars = extPre.vars;
 
   return { extraBlocks, vars };
 }
@@ -374,6 +410,17 @@ export async function runPostCommitProcessor(params: {
       );
     }
   }
+
+  const extPost = await runExtensionsAfterCommit({
+    store,
+    campaign,
+    branchId,
+    card,
+    preset,
+    draft,
+  });
+  draft = extPost.draft;
+  vars = extPost.vars;
 
   return { draft, vars };
 }

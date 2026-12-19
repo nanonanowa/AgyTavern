@@ -16,6 +16,7 @@ import {
   buildBranchTreeSummaries,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
+  reconcileBranchVarsOnRevert,
   resolveOrRegisterConversationBranch,
 } from '../shared/branch-engine.js';
 import {
@@ -23,6 +24,7 @@ import {
   type HookInjectStep,
 } from '../shared/session-binder.js';
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
+import { runExtensionsSlashCommand } from '../shared/extensions.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -384,7 +386,7 @@ export async function runPreInvocation(
   };
 
   // Compute branch-isolated turns strictly for THIS branch (Fork / Revert aware across all arcs!)
-  const { currentArcTurns: arcTurns } = getBranchAncestryTurns({
+  const { currentArcTurns: arcTurns, priorArcTurns } = getBranchAncestryTurns({
     store,
     campaign,
     branch,
@@ -439,19 +441,19 @@ export async function runPreInvocation(
     payload.conversationId,
   );
 
-  // Automatic rollback on Revert / Fork:
+  // Automatic rollback on Revert / Fork (handles empty-vars floors AND uncommitted /r or rp_ext_call writes!):
   if (liveTelemetry) {
-    const headTurn = arcTurns[arcTurns.length - 1];
-    const headId = headTurn?.id || '__root__';
-    const syncedHead = branch.lastSyncedHeadTurnId || campaign.lastSyncedHeadTurnId;
-    if (syncedHead && syncedHead !== headId) {
-      if (headTurn?.varsSnapshot) {
-        store.saveCampaignVars(campaign.id, headTurn.varsSnapshot, branch.id);
-      } else if (!headTurn) {
-        store.saveCampaignVars(campaign.id, {}, branch.id);
-      }
-      branch = store.saveBranch(campaign.id, { ...branch, lastSyncedHeadTurnId: headId });
-    }
+    const reconciled = reconcileBranchVarsOnRevert({
+      store,
+      campaign,
+      branch,
+      currentArcTurns: arcTurns,
+      priorArcTurns,
+      liveTelemetry,
+      mode: 'pre_invocation',
+    });
+    branch = reconciled.branch;
+
     const currentTurnNum =
       liveTelemetry.lastRecordType === 'USER_INPUT'
         ? liveTelemetry.totalUserTurns
@@ -548,18 +550,88 @@ export async function runPreInvocation(
     effectiveUserInput = rest;
   }
 
-  const preProc =
-    effectiveMode === 'theater'
-      ? await runPreTurnProcessor({
-          store,
-          campaign,
-          card,
-          preset,
-          lastUserInput: effectiveUserInput,
-          turnCount: convState.turnCounter + 1,
-          branchId: branch.id,
-        })
-      : { extraBlocks: [] as string[] };
+  // Extension-registered slash commands (e.g. `/r`, `/roll` from built-in `dice` or custom extensions)
+  let extSlashSteps: HookInjectStep[] = [];
+  const extSlashRes = await runExtensionsSlashCommand({
+    store,
+    campaign,
+    branchId: branch.id,
+    card,
+    preset,
+    rawInput,
+    cmdInput: effectiveRawCmdInput,
+    mode: campaign.mode,
+    turnCount: convState.turnCounter + 1,
+  });
+  if (extSlashRes) {
+    if (extSlashRes.varsPatch && typeof extSlashRes.varsPatch === 'object') {
+      const writeTurnNum = liveTelemetry
+        ? liveTelemetry.lastRecordType === 'USER_INPUT'
+          ? liveTelemetry.totalUserTurns
+          : liveTelemetry.totalUserTurns + 1
+        : convState.turnCounter + 1;
+      branch = store.saveBranch(campaign.id, {
+        ...branch,
+        lastVarsWriteUserTurns: writeTurnNum,
+        lastVarsWriteAt: new Date().toISOString(),
+      });
+    }
+    if (extSlashRes.terminate) {
+      if (extSlashRes.varsPatch && typeof extSlashRes.varsPatch === 'object') {
+        convState.campaignId = campaign.id;
+        convState.arcNumber = branch.arcNumber;
+        convState.turnCounter = Math.max(
+          convState.turnCounter + 1,
+          branch.lastVarsWriteUserTurns || 0,
+        );
+        convState.lastInjectedAt = new Date().toISOString();
+        freshState.conversations[convId] = convState;
+        store.saveHookState(freshState);
+      }
+      const termSteps: HookInjectStep[] = [
+        ...(startupInjectSteps.length > 0 ? startupInjectSteps : []),
+        ...(forkNoticeStep ? [forkNoticeStep] : []),
+      ];
+      if (extSlashRes.systemMessage || extSlashRes.userMarkdown) {
+        termSteps.push({
+          systemMessage: {
+            systemMessage: extSlashRes.systemMessage || '',
+            ...(extSlashRes.userMarkdown
+              ? { metadata: { user_markdown: extSlashRes.userMarkdown } }
+              : {}),
+          },
+        });
+      }
+      return {
+        injectSteps: termSteps,
+        terminationBehavior: 'terminate',
+      };
+    }
+    if (extSlashRes.systemMessage) {
+      extSlashSteps.push({
+        systemMessage: { systemMessage: extSlashRes.systemMessage },
+      });
+    }
+    if (extSlashRes.userMarkdown) {
+      extSlashSteps.push({
+        systemMessage: {
+          systemMessage: '',
+          metadata: { user_markdown: extSlashRes.userMarkdown },
+        },
+      });
+    }
+  }
+
+  const preProc = await runPreTurnProcessor({
+    store,
+    campaign,
+    card,
+    preset,
+    lastUserInput: effectiveUserInput,
+    turnCount: convState.turnCounter + 1,
+    branchId: branch.id,
+    mode: effectiveMode,
+  });
 
   const nextTurnNum = convState.turnCounter + 1;
   const alreadyInjected = new Set<string>(Object.keys(convState.injectedLoreUids));
@@ -621,10 +693,19 @@ export async function runPreInvocation(
     });
   }
 
-  if (!tail.text.trim() && rehydrationSteps.length === 0 && startupInjectSteps.length === 0) {
+  if (
+    !tail.text.trim() &&
+    rehydrationSteps.length === 0 &&
+    startupInjectSteps.length === 0 &&
+    extSlashSteps.length === 0
+  ) {
     return {};
   }
-  const injectSteps: HookInjectStep[] = [...startupInjectSteps, ...rehydrationSteps];
+  const injectSteps: HookInjectStep[] = [
+    ...startupInjectSteps,
+    ...rehydrationSteps,
+    ...extSlashSteps,
+  ];
   if (tail.text.trim()) {
     injectSteps.push({ systemMessage: { systemMessage: tail.text } });
   }

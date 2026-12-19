@@ -297,6 +297,12 @@ export interface CampaignBranch {
   createdAt: string;
   updatedAt: string;
   lastSyncedHeadTurnId?: string;
+  /** Baseline vars when this branch had 0 turns (preserved if user Reverts all the way to floor 0) */
+  initialVars?: Record<string, unknown>;
+  /** User-turn count when an uncommitted extension/slash write last modified vars.json */
+  lastVarsWriteUserTurns?: number;
+  /** ISO timestamp of the last uncommitted vars write (grace window against poll race) */
+  lastVarsWriteAt?: string;
 }
 
 export interface ActiveTurnContext {
@@ -308,12 +314,49 @@ export interface ActiveTurnContext {
   updatedAt: string;
 }
 
+export interface ExtensionSlashCommandSpec {
+  /** Primary slash command without leading '/' (e.g. 'r') */
+  name: string;
+  /** Optional alias names without leading '/' (e.g. ['roll']) */
+  aliases?: string[];
+  /** Human-readable usage hint (e.g. '/r 1d100<=65 [行动]') */
+  usage: string;
+  description: string;
+}
+
+export interface ExtensionActionSpec {
+  /** Action name invoked via rp_ext_call({ extension, action, args }) */
+  name: string;
+  description: string;
+  /** Compact argument hint for AI & UI display */
+  parameters?: string;
+}
+
+export interface AgyExtensionManifest {
+  id: string;
+  name: string;
+  version?: string;
+  description: string;
+  icon?: string;
+  builtin?: boolean;
+  /** Relative workspace directory for custom extensions under data/extensions/<id>/ */
+  dir?: string;
+  /** Optional static prompt file inside extension dir (default: prompt.md) */
+  promptFile?: string;
+  /** Optional ESM entry module inside extension dir (default: index.mjs) */
+  entry?: string;
+  slashCommands?: ExtensionSlashCommandSpec[];
+  actions?: ExtensionActionSpec[];
+}
+
 export interface CampaignMeta {
   id: string;
   name: string;
   cardId: string;
   presetId: string;
   activeWorldbookIds: string[];
+  /** Campaign-mounted lightweight extensions (built-in or data/extensions/<id>/) */
+  activeExtensionIds?: string[];
   greetingIndex: number;
   personaId?: string;
   userName: string;
@@ -377,6 +420,8 @@ export interface GlobalConfig {
   allowedImageDomains?: string[];
   /** Non-blocking startup update check against GitHub Releases (default: true) */
   autoCheckUpdates?: boolean;
+  /** Remembered default extensions automatically mounted onto every newly created campaign */
+  defaultExtensionIds?: string[];
 }
 
 export interface HookRuntimeState {

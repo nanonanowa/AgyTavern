@@ -102,6 +102,8 @@ function AgyTavernApp() {
   // Reader polish state
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [lorePopoverOpen, setLorePopoverOpen] = useState(false);
+  const [editingPopoverVars, setEditingPopoverVars] = useState<string | null>(null);
+  const [popoverVarsErr, setPopoverVarsErr] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -423,6 +425,9 @@ function AgyTavernApp() {
         mode: next.activeCampaign?.mode,
         greeting: next.activeCampaign?.greetingIndex,
         wbIds: next.activeCampaign?.activeWorldbookIds,
+        extIds: next.activeCampaign?.activeExtensionIds || [],
+        defExts: next.config?.defaultExtensionIds ?? null,
+        exts: (next.extensions || []).map((e) => e.id).join(','),
         personaId: next.activeCampaign?.personaId || '',
         loreScanDepth: next.activeCampaign?.loreScanDepth,
         loreMaxRecursion: next.activeCampaign?.loreMaxRecursion,
@@ -474,6 +479,7 @@ function AgyTavernApp() {
         activePreset: next.activePreset?.id,
         enabledMods: next.activePreset?.modules?.filter((m) => m.enabled).length || 0,
         varsLen: Object.keys(next.campaignVars || {}).length,
+        varsJson: JSON.stringify(next.campaignVars || {}),
         realTok: next.liveTelemetry?.realContextTokens || 0,
         userTurns: next.liveTelemetry?.totalUserTurns || 0,
         triggeredLore: next.triggeredLore?.length || 0,
@@ -1514,7 +1520,6 @@ function AgyTavernApp() {
   }, [state?.branches, state?.config?.branchSortOrder]);
 
   const campaignVarsCount = Object.keys(state?.campaignVars || {}).length;
-  const loreAndVarsTotal = triggeredLore.length + campaignVarsCount;
 
   return (
     <div className={`app-shell ${immersiveMode ? 'immersive' : ''}`}>
@@ -2059,89 +2064,157 @@ function AgyTavernApp() {
                             : ''}
                         </button>
 
-                        {loreAndVarsTotal > 0 && (
-                          <div className="popover-anchor" ref={lorePopoverRef}>
-                            <button
-                              type="button"
-                              className={`btn sm ${lorePopoverOpen ? 'primary' : ''}`}
-                              onClick={() => {
-                                setLorePopoverOpen((v) => !v);
-                                setTypographyOpen(false);
-                              }}
-                              title={`查看本段已触发世界书（${triggeredLore.length}）与状态变量（${campaignVarsCount}）`}
-                              aria-expanded={lorePopoverOpen}
-                            >
-                              📚 {triggeredLore.length}
-                              {campaignVarsCount > 0 ? ` · 📊${campaignVarsCount}` : ''}
-                            </button>
-                            {lorePopoverOpen && (
-                              <div className="lore-vars-popover" role="dialog" aria-label="世界书触发与状态变量">
-                                {triggeredLore.length > 0 && (
-                                  <div className="popover-section">
-                                    <div className="popover-section-head">
-                                      <strong>📚 本段已触发世界书 ({triggeredLore.length})</strong>
-                                      <span className="row" style={{ gap: 4 }}>
-                                        {constantLoreHits.length > 0 && (
-                                          <span className="tag">常驻 {constantLoreHits.length}</span>
-                                        )}
-                                        {dynamicLoreHits.length > 0 && (
-                                          <span className="tag gold">动态 {dynamicLoreHits.length}</span>
-                                        )}
-                                      </span>
-                                    </div>
-                                    <div className="triggered-lore-list">
+                        <div className="popover-anchor" ref={lorePopoverRef}>
+                          <button
+                            type="button"
+                            className={`btn sm ${lorePopoverOpen ? 'primary' : ''}`}
+                            onClick={() => {
+                              setLorePopoverOpen((v) => !v);
+                              setTypographyOpen(false);
+                              setEditingPopoverVars(null);
+                              setPopoverVarsErr('');
+                            }}
+                            title={`查看本段已触发世界书（${triggeredLore.length}）与状态变量（${campaignVarsCount}）`}
+                            aria-expanded={lorePopoverOpen}
+                          >
+                            📚 {triggeredLore.length}
+                            {campaignVarsCount > 0 ? ` · 📊${campaignVarsCount}` : ''}
+                          </button>
+                          {lorePopoverOpen && (
+                            <div className="lore-vars-popover" role="dialog" aria-label="世界书触发与状态变量">
+                              {triggeredLore.length > 0 ? (
+                                <div className="popover-section">
+                                  <div className="popover-section-head">
+                                    <strong>📚 本段已触发世界书 ({triggeredLore.length})</strong>
+                                    <span className="row" style={{ gap: 4 }}>
+                                      {constantLoreHits.length > 0 && (
+                                        <span className="tag">常驻 {constantLoreHits.length}</span>
+                                      )}
                                       {dynamicLoreHits.length > 0 && (
-                                        <div className="triggered-lore-group">
-                                          <div className="triggered-lore-group-title">
-                                            动态触发（{dynamicLoreHits.length}）
-                                          </div>
-                                          {dynamicLoreHits.map((item, idx) => (
-                                            <div key={`dyn-${item.key}-${idx}`} className="triggered-lore-row">
-                                              <div className="row" style={{ gap: 5 }}>
-                                                <strong>{item.comment || item.key}</strong>
-                                                <span className="tag">{item.source}</span>
-                                                <span className="tag">第 {item.turnNum} 轮</span>
-                                                {item.recursionDepth > 0 && (
-                                                  <span className="tag gold">递归 #{item.recursionDepth}</span>
-                                                )}
-                                              </div>
-                                              {item.matchedKeys && item.matchedKeys.length > 0 && (
-                                                <div className="key-chips" style={{ padding: '4px 0 0' }}>
-                                                  {item.matchedKeys.map((mk, mi) => (
-                                                    <span key={mi} className="key-chip">
-                                                      {mk}
-                                                    </span>
-                                                  ))}
-                                                </div>
+                                        <span className="tag gold">动态 {dynamicLoreHits.length}</span>
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div className="triggered-lore-list">
+                                    {dynamicLoreHits.length > 0 && (
+                                      <div className="triggered-lore-group">
+                                        <div className="triggered-lore-group-title">
+                                          动态触发（{dynamicLoreHits.length}）
+                                        </div>
+                                        {dynamicLoreHits.map((item, idx) => (
+                                          <div key={`dyn-${item.key}-${idx}`} className="triggered-lore-row">
+                                            <div className="row" style={{ gap: 5 }}>
+                                              <strong>{item.comment || item.key}</strong>
+                                              <span className="tag">{item.source}</span>
+                                              <span className="tag">第 {item.turnNum} 轮</span>
+                                              {item.recursionDepth > 0 && (
+                                                <span className="tag gold">递归 #{item.recursionDepth}</span>
                                               )}
                                             </div>
-                                          ))}
-                                        </div>
-                                      )}
-                                      {constantLoreHits.length > 0 && (
-                                        <div className="triggered-lore-group">
-                                          <div className="triggered-lore-group-title">
-                                            常驻注入（{constantLoreHits.length}）
-                                          </div>
-                                          {constantLoreHits.map((item, idx) => (
-                                            <div key={`con-${item.key}-${idx}`} className="triggered-lore-row">
-                                              <div className="row" style={{ gap: 5 }}>
-                                                <strong>{item.comment || item.key}</strong>
-                                                <span className="tag">{item.source}</span>
-                                                <span className="tag gold">常驻</span>
+                                            {item.matchedKeys && item.matchedKeys.length > 0 && (
+                                              <div className="key-chips" style={{ padding: '4px 0 0' }}>
+                                                {item.matchedKeys.map((mk, mi) => (
+                                                  <span key={mi} className="key-chip">
+                                                    {mk}
+                                                  </span>
+                                                ))}
                                               </div>
-                                            </div>
-                                          ))}
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {constantLoreHits.length > 0 && (
+                                      <div className="triggered-lore-group">
+                                        <div className="triggered-lore-group-title">
+                                          常驻注入（{constantLoreHits.length}）
                                         </div>
-                                      )}
-                                    </div>
+                                        {constantLoreHits.map((item, idx) => (
+                                          <div key={`con-${item.key}-${idx}`} className="triggered-lore-row">
+                                            <div className="row" style={{ gap: 5 }}>
+                                              <strong>{item.comment || item.key}</strong>
+                                              <span className="tag">{item.source}</span>
+                                              <span className="tag gold">常驻</span>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
-                                )}
+                                </div>
+                              ) : (
+                                <div className="popover-section">
+                                  <div className="popover-section-head">
+                                    <strong>📚 本段已触发世界书 (0)</strong>
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                    本段暂未触发世界书词条。
+                                  </div>
+                                </div>
+                              )}
 
-                                {campaignVarsCount > 0 && (
-                                  <div className="popover-section">
-                                    <div className="popover-section-head">
-                                      <strong>📊 持久化状态变量 ({campaignVarsCount})</strong>
+                              <div className="popover-section">
+                                <div className="popover-section-head">
+                                  <strong>📊 持久化状态变量 ({campaignVarsCount})</strong>
+                                  <div className="row" style={{ gap: 4 }}>
+                                    {editingPopoverVars === null ? (
+                                      <button
+                                        type="button"
+                                        className="btn sm"
+                                        disabled={busy}
+                                        onClick={() => {
+                                          setPopoverVarsErr('');
+                                          setEditingPopoverVars(
+                                            JSON.stringify(state.campaignVars || {}, null, 2),
+                                          );
+                                        }}
+                                      >
+                                        编辑
+                                      </button>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="btn sm primary"
+                                          disabled={busy}
+                                          onClick={async () => {
+                                            try {
+                                              const parsed = JSON.parse(editingPopoverVars);
+                                              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                                                setPopoverVarsErr('必须是 JSON 对象（{ ... }）');
+                                                return;
+                                              }
+                                              setPopoverVarsErr('');
+                                              const res = await callTool('rp_app_update_campaign', {
+                                                action: 'update_vars',
+                                                vars: parsed,
+                                              });
+                                              if (res && !res.isError) {
+                                                setEditingPopoverVars(null);
+                                                showToast('已保存当前分支 vars.json', 'ok');
+                                              }
+                                            } catch (err) {
+                                              setPopoverVarsErr(
+                                                `JSON 语法错误：${err instanceof Error ? err.message : String(err)}`,
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          保存
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn sm"
+                                          onClick={() => {
+                                            setEditingPopoverVars(null);
+                                            setPopoverVarsErr('');
+                                          }}
+                                        >
+                                          取消
+                                        </button>
+                                      </>
+                                    )}
+                                    {campaignVarsCount > 0 && editingPopoverVars === null && (
                                       <button
                                         className={`btn sm ${confirmKey === 'vars:clear' ? 'danger' : ''}`}
                                         disabled={busy}
@@ -2156,16 +2229,40 @@ function AgyTavernApp() {
                                       >
                                         {confirmKey === 'vars:clear' ? '确认清空？' : '清空'}
                                       </button>
-                                    </div>
-                                    <pre className="popover-vars-pre">
-                                      {JSON.stringify(state.campaignVars, null, 2)}
-                                    </pre>
+                                    )}
+                                  </div>
+                                </div>
+                                {editingPopoverVars !== null ? (
+                                  <div>
+                                    <textarea
+                                      rows={7}
+                                      value={editingPopoverVars}
+                                      onChange={(e) => setEditingPopoverVars(e.target.value)}
+                                      style={{
+                                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                                        fontSize: 11,
+                                        lineHeight: 1.45,
+                                      }}
+                                    />
+                                    {popoverVarsErr && (
+                                      <div style={{ color: 'var(--danger)', fontSize: 11, marginTop: 4 }}>
+                                        {popoverVarsErr}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : campaignVarsCount > 0 ? (
+                                  <pre className="popover-vars-pre">
+                                    {JSON.stringify(state.campaignVars, null, 2)}
+                                  </pre>
+                                ) : (
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                    当前分支暂无状态变量；点「编辑」可手动写入初始 JSON（如 HP、SAN、金币等），扩展也会自动维护各自数据。
                                   </div>
                                 )}
                               </div>
-                            )}
-                          </div>
-                        )}
+                            </div>
+                          )}
+                        </div>
 
                         <div className="popover-anchor" ref={typographyPopoverRef}>
                           <button

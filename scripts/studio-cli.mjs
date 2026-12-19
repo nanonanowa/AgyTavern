@@ -63,6 +63,7 @@ const {
 const { collectAllLoreEntriesAnnotated, scanTriggeredLoreAdvanced } = await importDist('lore-engine.js');
 const { getBranchAncestryTurns } = await importDist('branch-engine.js');
 const { validateDataDirectory } = await importDist('data-guard.js');
+const { listAvailableExtensions } = await importDist('extensions.js');
 
 function parseFlags(argv) {
   const positional = [];
@@ -140,7 +141,16 @@ switch (cmd) {
         cardId: c.cardId,
         presetId: c.presetId,
         arcNumber: c.arcNumber,
+        activeExtensionIds: c.activeExtensionIds || [],
         branchCount: store.listBranches(c.id).length,
+      })),
+      extensions: listAvailableExtensions(store).map((e) => ({
+        id: e.id,
+        name: e.name,
+        builtin: Boolean(e.builtin),
+        dir: e.dir || null,
+        slashCommands: (e.slashCommands || []).map((s) => `/${s.name}`),
+        actions: (e.actions || []).map((a) => a.name),
       })),
       stCatalog: {
         stRoot: st.stRoot,

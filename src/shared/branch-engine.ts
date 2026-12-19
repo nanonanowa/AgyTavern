@@ -254,8 +254,13 @@ function registerForkBranchFromTranscript(params: {
   });
 
   // Seed starting archive/handoffTail from parentBranch (same arc start!) + varsSnapshot from exact fork point
-  const seedVars = forkHead?.varsSnapshot ?? (survivingTurns.length === 0 ? store.getCampaignVars(campaign.id, parentBranch.id) : {});
+  const seedVars = forkHead
+    ? { ...(forkHead.varsSnapshot ?? {}) }
+    : { ...(parentBranch.initialVars ?? store.getCampaignVars(campaign.id, parentBranch.id)) };
   store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
+  if (survivingTurns.length === 0) {
+    store.saveBranch(campaign.id, { ...forkBranch, initialVars: seedVars });
+  }
 
   store.upsertCampaignSession(campaign.id, {
     conversationId,
@@ -807,4 +812,112 @@ export function resolveBranchFromTurnBeacon(params: {
     }
   }
   return null;
+}
+
+/**
+ * Reconcile a branch's `vars.json` whenever Antigravity Revert rewinds the conversation
+ * trajectory — covering:
+ * 1. Reverting from Turn N back to Turn K (including when Turn K had empty `{}` vars!)
+ * 2. Reverting all the way back to 0 floors (restoring `branch.initialVars ?? {}`)
+ * 3. Reverting an uncommitted turn that wrote to `vars.json` (e.g. local `/r 1d100` or
+ *    mid-turn `rp_ext_call` before `rp_commit_turn`).
+ *
+ * - `mode: 'pre_invocation'`: runs right before a new user turn executes (checks both head rewind & uncommitted rewind).
+ * - `mode: 'poll'`: runs in `buildStudioState` so clicking Revert updates `vars.json` + UI within 2.5s before any new message.
+ * - `mode: 'commit'`: runs in `rp_commit_turn` (checks head rewind only so mid-turn `rp_ext_call` writes on the active turn are preserved).
+ */
+export function reconcileBranchVarsOnRevert(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  branch: CampaignBranch;
+  currentArcTurns: StoryTurn[];
+  priorArcTurns: StoryTurn[];
+  liveTelemetry: LiveTranscriptTelemetry | null;
+  mode: 'poll' | 'pre_invocation' | 'commit';
+}): {
+  rolledBack: boolean;
+  branch: CampaignBranch;
+  vars: Record<string, unknown>;
+} {
+  const { store, campaign, currentArcTurns, priorArcTurns, liveTelemetry, mode } = params;
+  let { branch } = params;
+  if (!liveTelemetry) {
+    return {
+      rolledBack: false,
+      branch,
+      vars: store.getCampaignVars(campaign.id, branch.id),
+    };
+  }
+
+  const headTurn = currentArcTurns[currentArcTurns.length - 1];
+  const priorHead = priorArcTurns[priorArcTurns.length - 1];
+  const headId = headTurn?.id || '__root__';
+  const syncedHead =
+    branch.lastSyncedHeadTurnId ||
+    (branch.kind === 'root' ? campaign.lastSyncedHeadTurnId : undefined);
+
+  // If syncedHead is still an ancestor of headTurn, timeline moved forward (not reverted)
+  const syncedStillInTimeline = Boolean(
+    syncedHead &&
+      syncedHead !== '__root__' &&
+      currentArcTurns.some((t) => t.id === syncedHead),
+  );
+  if (syncedHead && syncedHead !== headId && syncedStillInTimeline) {
+    branch = store.saveBranch(campaign.id, { ...branch, lastSyncedHeadTurnId: headId });
+    return {
+      rolledBack: false,
+      branch,
+      vars: store.getCampaignVars(campaign.id, branch.id),
+    };
+  }
+
+  const headRewound = Boolean(syncedHead && syncedHead !== headId && !syncedStillInTimeline);
+
+  let uncommittedRewound = false;
+  if (
+    mode !== 'commit' &&
+    typeof branch.lastVarsWriteUserTurns === 'number' &&
+    branch.lastVarsWriteUserTurns > 0
+  ) {
+    if (mode === 'pre_invocation') {
+      const currentTurnNum =
+        liveTelemetry.lastRecordType === 'USER_INPUT'
+          ? liveTelemetry.totalUserTurns
+          : liveTelemetry.totalUserTurns + 1;
+      uncommittedRewound = currentTurnNum <= branch.lastVarsWriteUserTurns;
+    } else {
+      const writeMs = branch.lastVarsWriteAt ? Date.parse(branch.lastVarsWriteAt) : 0;
+      const pastGrace = !Number.isFinite(writeMs) || Date.now() - writeMs > 4000;
+      uncommittedRewound =
+        pastGrace && liveTelemetry.totalUserTurns < branch.lastVarsWriteUserTurns;
+    }
+  }
+
+  if (!headRewound && !uncommittedRewound) {
+    return {
+      rolledBack: false,
+      branch,
+      vars: store.getCampaignVars(campaign.id, branch.id),
+    };
+  }
+
+  const targetVars: Record<string, unknown> = headTurn
+    ? { ...(headTurn.varsSnapshot ?? {}) }
+    : priorHead?.varsSnapshot
+      ? { ...priorHead.varsSnapshot }
+      : { ...(branch.initialVars ?? {}) };
+
+  const savedVars = store.saveCampaignVars(campaign.id, targetVars, branch.id);
+  branch = store.saveBranch(campaign.id, {
+    ...branch,
+    lastSyncedHeadTurnId: headId,
+    lastVarsWriteUserTurns: undefined,
+    lastVarsWriteAt: undefined,
+  });
+
+  return {
+    rolledBack: true,
+    branch,
+    vars: savedVars,
+  };
 }

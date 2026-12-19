@@ -203,12 +203,7 @@ export function readTranscriptTelemetry(
       }
     }
 
-    if (
-      !hasResponse &&
-      totalUserTurns === 0 &&
-      committedRefs.length === 0 &&
-      checkpointCount === 0
-    ) {
+    if (activeSteps.length === 0) {
       return null;
     }
 
