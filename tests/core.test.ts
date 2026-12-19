@@ -715,6 +715,20 @@ describe('AgyTavern Core & Hooks', () => {
             depth: 1,
             useRegex: false,
           },
+          {
+            uid: 'l2',
+            comment: '铜钥匙设定',
+            content: '铜钥匙可以打开地下室暗门。',
+            keys: ['铜钥匙'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 20,
+            position: 'in_chat',
+            depth: 1,
+            useRegex: false,
+          },
         ],
         importedAt: new Date().toISOString(),
       });
@@ -766,23 +780,24 @@ describe('AgyTavern Core & Hooks', () => {
       expect(jumpMd).toContain('conversation://conv-stream-arc2');
       expect(jumpMd).toContain('当前对话');
 
-      // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and skips dynamic lore scan
+      // 2. Single-turn `/ooc <msg>` switches ONLY that turn to OOC and DOES trigger dynamic lore so AI can discuss canon accurately
       const preOocSingle = await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc 先聊一下怀表这个伏笔怎么埋' },
         tmpRoot,
       );
+      expect(preOocSingle.injectSteps?.length).toBe(1);
       expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('单轮 OOC 讨论');
-      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).not.toContain('怀表会在午夜停摆');
+      expect(preOocSingle.injectSteps?.[0].systemMessage.systemMessage).toContain('怀表会在午夜停摆');
       expect(store.getCampaign(camp.id)?.mode).toBe('theater');
 
-      // 3. Next normal turn automatically returns to Theater, triggers dynamic lore, and hides user notice by default
+      // 3. Next normal turn automatically returns to Theater and does NOT re-inject lore already triggered in OOC
       const preTheater = await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '我拿出银怀表。' },
         tmpRoot,
       );
       expect(preTheater.injectSteps?.length).toBe(1);
       expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('正文流式模式');
-      expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).toContain('怀表会在午夜停摆');
+      expect(preTheater.injectSteps?.[0].systemMessage.systemMessage).not.toContain('怀表会在午夜停摆');
 
       // Enabling showLoreTriggerNotice adds the user_markdown notice when lore triggers
       store.saveConfig({ showLoreTriggerNotice: true });
@@ -797,12 +812,18 @@ describe('AgyTavern Core & Hooks', () => {
       expect(preWithNotice.injectSteps?.length).toBe(2);
       expect(String(preWithNotice.injectSteps?.[1].systemMessage.metadata?.user_markdown)).toContain('银怀表设定');
 
-      // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode
+      // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode, and persistent OOC also triggers dynamic lore
       await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc on' },
         tmpRoot,
       );
       expect(store.getCampaign(camp.id)?.mode).toBe('chat');
+      const preOocPersistent = await runPreInvocation(
+        { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '铜钥匙的设定后面要怎么衔接？' },
+        tmpRoot,
+      );
+      expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).toContain('持久 OOC 模式');
+      expect(preOocPersistent.injectSteps?.[0].systemMessage.systemMessage).toContain('铜钥匙可以打开地下室暗门');
       await runPreInvocation(
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/ooc off' },
         tmpRoot,

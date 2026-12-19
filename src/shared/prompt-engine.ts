@@ -413,17 +413,16 @@ export function buildPreInvocationTail(params: {
   const sub = (s: string) => substituteBasicMacros(s, vars);
 
   const allLore = collectAllLoreEntriesAnnotated(card, worldbooks);
-  const triggered =
-    skipLoreScan || effectiveMode === 'chat'
-      ? []
-      : scanTriggeredLoreAdvanced({
-          allEntries: allLore,
-          lastUserInput,
-          recentTurns,
-          alreadyInjectedKeys,
-          defaultScanDepth: campaign.loreScanDepth ?? 3,
-          maxRecursion: campaign.loreMaxRecursion ?? 2,
-        });
+  const triggered = skipLoreScan
+    ? []
+    : scanTriggeredLoreAdvanced({
+        allEntries: allLore,
+        lastUserInput,
+        recentTurns,
+        alreadyInjectedKeys,
+        defaultScanDepth: campaign.loreScanDepth ?? 3,
+        maxRecursion: campaign.loreMaxRecursion ?? 2,
+      });
 
   const parts: string[] = [];
 

@@ -1736,7 +1736,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_search_lore': {
-        const camp = getActiveCampaignOrThrow();
+        const { campaign: camp } = resolveBranchForModelTool();
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const wbs = camp.activeWorldbookIds
           .map((id) => store.getWorldbook(id))

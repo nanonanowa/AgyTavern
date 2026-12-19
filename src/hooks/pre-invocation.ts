@@ -293,7 +293,7 @@ export async function runPreInvocation(
                 '[本地状态变更：已切换为持久 OOC 模式；请忽略上一条 /ooc on 命令本身，后续消息按 OOC 场外讨论响应即可]',
               metadata: {
                 user_markdown:
-                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，不触发世界书、不推进楼层；发送 `/ooc off` 或 `/theater` 随时切回剧场）。',
+                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，正常按关键词触发世界书以便核对设定、不推进楼层；发送 `/ooc off` 或 `/theater` 随时切回剧场）。',
               },
             },
           },
@@ -582,7 +582,6 @@ export async function runPreInvocation(
     outputMode: 'chat_inline',
     effectiveMode,
     isSingleTurnOoc,
-    skipLoreScan: effectiveMode === 'chat',
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
   });
