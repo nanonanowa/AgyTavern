@@ -372,6 +372,24 @@ export interface StudioState {
     updatedAt: string;
     inCurrentArc?: boolean;
   } | null;
+  turnBlurEvent?: {
+    campaignId: string;
+    branchId?: string;
+    updatedAt: string;
+  } | null;
+  foregroundPresence?: {
+    campaignId: string;
+    branchId?: string;
+    source: 'lease' | 'live_turn';
+    updatedAt: string;
+  } | null;
+  foregroundConversation?: {
+    conversationId: string;
+    campaignId: string;
+    bindable: boolean;
+    sessionInjected: boolean;
+  } | null;
+  silentBound?: boolean;
   activeCard: {
     id: string;
     name: string;

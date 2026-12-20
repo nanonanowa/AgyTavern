@@ -42,6 +42,7 @@ import {
   resolveBranchFromTurnBeacon,
   syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
+import { preBindConversationToCampaign } from '../shared/session-binder.js';
 import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import { invokeExtensionAction, listAvailableExtensions } from '../shared/extensions.js';
@@ -93,6 +94,12 @@ import {
   applySafeUpdate,
   checkForUpdates,
 } from '../shared/updater.js';
+import {
+  COLD_BOOT_LEASE_TTL_MS,
+  FOREGROUND_LEASE_TTL_MS,
+  ForegroundLeaseTracker,
+  type TurnLeaseEntry,
+} from '../shared/foreground-lease.js';
 import {
   AGY_TAVERN_VERSION,
   type CampaignBranch,
@@ -215,7 +222,17 @@ function computeQuickStateVersion(
     campDir ? String(statMtimeMsSafe(path.join(campDir, 'taste-anchors.md'))) : '0',
     campDir ? String(statMtimeMsSafe(path.join(campDir, 'vars.json'))) : '0',
     String(latestFreshForkEvent?.atMs || 0),
-    String(latestTurnBeaconEvent?.atMs || 0),
+    ...(() => {
+      const fg = resolveStandbyForegroundCampaign(store.getActiveTurnContext(), Date.now());
+      return [
+        fg.campaign?.id || '',
+        fg.branchId || '',
+        fg.source || '',
+        fg.leader?.conversationId || '',
+        String(fg.leader?.atMs || 0),
+        String(foregroundLeaseTracker.getLatestBlur()?.atMs || 0),
+      ];
+    })(),
     // Periodic 10s tick so live telemetry & brain Fork discovery still refresh cleanly
     String(Math.floor(Date.now() / BRAIN_SYNC_TTL_MS)),
   ];
@@ -251,13 +268,17 @@ interface BranchFocusEvent {
   conversationId?: string;
   updatedAt: string;
   atMs: number;
+  /** Refreshed every 2.8s by zero-I/O foreground lease heartbeats without bumping stateVersion */
+  leaseAtMs?: number;
 }
 
 const FRESH_FORK_EVENT_TTL_MS = 120_000;
-const TURN_BEACON_EVENT_TTL_MS = 60_000;
-const TURN_BEACON_BURST_MS = 600;
 let latestFreshForkEvent: BranchFocusEvent | null = null;
-let latestTurnBeaconEvent: BranchFocusEvent | null = null;
+const foregroundLeaseTracker = new ForegroundLeaseTracker();
+
+function effectiveLeaseTtlMs(): number {
+  return process.uptime() < 20 ? COLD_BOOT_LEASE_TTL_MS : FOREGROUND_LEASE_TTL_MS;
+}
 
 const DEFAULT_PERSONA_ROLE_PROMPT = [
   '你是一名专注长篇互动叙事与角色扮演的叙事导演与写手。',
@@ -484,130 +505,209 @@ function readTurnBarHtmlCached(): string {
   return html;
 }
 
-let cachedMostRecentDiskBound: {
-  atMs: number;
-  campaignId: string;
-  branchId: string;
-} | null = null;
-
 /**
- * Scan bound RP branches' `transcript.jsonl` / `transcript_full.jsonl` mtimes (cached 1.5s, zero file reads)
- * so cold app launches and post-`/compact` side-pane opens (where historical turn-bars are collapsed/virtualized)
- * immediately lock onto the most recently active bound RP conversation & branch.
+ * Resolve campaign & branch for a cold-opened sidebar (`standby: true`):
+ * 1. Active foreground `turn-bar` lease (`latestTurnBeaconEvent` <= 5.5s, refreshed every 2.8s ONLY while
+ *    an RP conversation is visible on screen, and cleared in <20ms on `blur` when clicking `+ New Conversation`!).
+ * 2. Actively executing / streaming RP turn (`active-turn.json` <= 12s or `transcript_full.jsonl` streaming <= 10s,
+ *    covering `#0` right after `/rp-start` and mid-generation right after `/compact`).
+ * 3. Otherwise returns `null` (Standby Lobby) so `+ New Conversation` and non-RP coding chats NEVER inherit old campaigns!
  */
-function findMostRecentBoundCampaignOnDisk(
-  campaigns: CampaignMeta[],
-  hookState: ReturnType<TavernStore['getHookState']>,
-  nowMs: number,
-): { campaign: CampaignMeta; branchId?: string } | null {
-  if (cachedMostRecentDiskBound && nowMs - cachedMostRecentDiskBound.atMs < 1_500) {
-    const c = store.getCampaign(cachedMostRecentDiskBound.campaignId);
-    if (c) return { campaign: c, branchId: cachedMostRecentDiskBound.branchId || undefined };
-  }
-
-  let bestMtime = 0;
-  let bestCamp: CampaignMeta | null = null;
-  let bestBranchId = '';
-
-  const campById = new Map(campaigns.map((c) => [c.id, c]));
-
-  for (const camp of campaigns) {
-    const branches = store.listBranches(camp.id);
-    for (const br of branches) {
-      if (!br.conversationId && !br.transcriptPath) continue;
-      const baseFp = resolveTranscriptPath(br.transcriptPath, br.conversationId);
-      if (!baseFp) continue;
-      const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
-      const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
-      if (mt > bestMtime) {
-        bestMtime = mt;
-        bestCamp = camp;
-        bestBranchId = br.id;
-      }
-    }
-  }
-
-  for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
-    if (!meta?.campaignId) continue;
-    const camp = campById.get(meta.campaignId);
-    if (!camp) continue;
-    const baseFp = resolveTranscriptPath(meta.transcriptPath, convId);
-    if (!baseFp) continue;
-    const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
-    const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
-    if (mt > bestMtime) {
-      bestMtime = mt;
-      bestCamp = camp;
-      const matchedBr = store.findBranchByConversation(camp.id, convId);
-      bestBranchId = matchedBr?.id || camp.activeBranchId || '';
-    }
-  }
-
-  if (bestCamp) {
-    cachedMostRecentDiskBound = {
-      atMs: nowMs,
-      campaignId: bestCamp.id,
-      branchId: bestBranchId,
-    };
-    return { campaign: bestCamp, branchId: bestBranchId || undefined };
-  }
-  return null;
-}
-
-function resolveAutoDetectedCampaign(
-  campaigns: CampaignMeta[],
-  config: ReturnType<TavernStore['getConfig']>,
-  hookState: ReturnType<TavernStore['getHookState']>,
+function resolveStandbyForegroundCampaign(
   activeTurnCtx: ReturnType<TavernStore['getActiveTurnContext']>,
   nowMs: number,
-): { campaign: CampaignMeta | null; branchId?: string } {
-  // 1. Fresh inline turn-bar mount/reveal/resize beacon (<= 15s) vs live PreInvocation turn (<= 60s)
-  const beaconMs =
-    latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000
-      ? latestTurnBeaconEvent.atMs
-      : -1;
-  let liveTurnMs = -1;
-  if (activeTurnCtx?.campaignId) {
+): {
+  campaign: CampaignMeta | null;
+  branchId?: string;
+  source?: 'lease' | 'live_turn';
+  updatedAt?: string;
+  leader?: TurnLeaseEntry;
+} {
+  const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+  if (leader) {
+    // An unbound `/rp` `#0` anchor in the foreground explicitly declares Standby Lobby!
+    if (!leader.campaignId) {
+      return { campaign: null, leader };
+    }
+    const camp = store.getCampaign(leader.campaignId);
+    if (camp) {
+      return {
+        campaign: camp,
+        branchId: leader.branchId,
+        source: 'lease',
+        updatedAt: leader.updatedAt,
+        leader,
+      };
+    }
+  }
+
+  const blurAtMs = foregroundLeaseTracker.getLatestBlur()?.atMs ?? 0;
+  if (activeTurnCtx) {
     const parsed = activeTurnCtx.updatedAt ? Date.parse(activeTurnCtx.updatedAt) : NaN;
-    if (Number.isFinite(parsed) && nowMs - parsed < 60_000) {
-      liveTurnMs = parsed;
-    } else {
+    // Bare `/rp` just ran on an unbound conversation (< 15s ago) — stay cleanly in Standby!
+    if (
+      !activeTurnCtx.campaignId &&
+      Number.isFinite(parsed) &&
+      parsed > blurAtMs &&
+      nowMs - parsed >= -5_000 &&
+      nowMs - parsed < 15_000
+    ) {
+      return { campaign: null };
+    }
+    if (activeTurnCtx.campaignId) {
+      if (
+        Number.isFinite(parsed) &&
+        parsed > blurAtMs &&
+        nowMs - parsed >= -5_000 &&
+        nowMs - parsed < 15_000
+      ) {
+        const camp = store.getCampaign(activeTurnCtx.campaignId);
+        if (camp) {
+          return {
+            campaign: camp,
+            branchId: activeTurnCtx.branchId,
+            source: 'live_turn',
+            updatedAt: activeTurnCtx.updatedAt,
+          };
+        }
+      }
       const baseFp = resolveTranscriptPath(activeTurnCtx.transcriptPath, activeTurnCtx.conversationId);
       if (baseFp) {
         const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
         const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
-        if (mt > 0 && nowMs - mt < 30_000) {
-          liveTurnMs = mt;
+        if (mt > 0 && mt > blurAtMs && nowMs - mt < 12_000) {
+          const camp = store.getCampaign(activeTurnCtx.campaignId);
+          if (camp) {
+            return {
+              campaign: camp,
+              branchId: activeTurnCtx.branchId,
+              source: 'live_turn',
+              updatedAt: activeTurnCtx.updatedAt || new Date(mt).toISOString(),
+            };
+          }
         }
       }
     }
   }
 
-  if (beaconMs >= liveTurnMs && beaconMs > 0 && latestTurnBeaconEvent) {
-    const camp = store.getCampaign(latestTurnBeaconEvent.campaignId);
-    if (camp) return { campaign: camp, branchId: latestTurnBeaconEvent.branchId };
-  }
-  if (liveTurnMs > beaconMs && liveTurnMs > 0 && activeTurnCtx) {
-    const camp = store.getCampaign(activeTurnCtx.campaignId);
-    if (camp) return { campaign: camp, branchId: activeTurnCtx.branchId };
-  }
+  return { campaign: null };
+}
 
-  // 2. Active configured campaign (e.g. freshly created 0-turn campaign or last selected campaign)
-  //    cross-checked against the most recently active bound RP transcript on disk!
-  const cfgCamp = config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null;
-  const diskRecent = findMostRecentBoundCampaignOnDisk(campaigns, hookState, nowMs);
-  if (cfgCamp) {
-    // If config.activeCampaignId is a brand-new 0-turn unstarted campaign created more recently than disk transcript, keep it
-    const cfgUpdatedMs = Date.parse(cfgCamp.updatedAt || cfgCamp.createdAt || '') || 0;
-    if (store.countCampaignTurns(cfgCamp.id) === 0 && cfgUpdatedMs > 0) {
-      return { campaign: cfgCamp, branchId: cfgCamp.activeBranchId };
+function buildAnchorLiveStatus(
+  conversationId?: string,
+  fallbackCampId?: string,
+  fallbackBranchId?: string,
+  bindable = true,
+) {
+  const hookState = store.getHookState();
+  let camp: CampaignMeta | null = null;
+  let branch: CampaignBranch | null = null;
+  if (conversationId) {
+    const convMeta = hookState.conversations?.[conversationId];
+    if (convMeta?.campaignId) {
+      camp = store.getCampaign(convMeta.campaignId);
+      if (camp) {
+        branch =
+          store.findBranchByConversation(camp.id, conversationId) ||
+          store.getActiveBranch(camp.id);
+      }
+    }
+    if (!camp) {
+      for (const c of store.listCampaigns()) {
+        const byConv = store.findBranchByConversation(c.id, conversationId);
+        if (byConv) {
+          camp = c;
+          branch = byConv;
+          break;
+        }
+      }
     }
   }
-  if (diskRecent) {
-    return diskRecent;
+  if (!camp && fallbackCampId) {
+    camp = store.getCampaign(fallbackCampId);
+    if (camp) {
+      branch =
+        (fallbackBranchId ? store.getBranch(camp.id, fallbackBranchId) : null) ||
+        store.getActiveBranch(camp.id);
+    }
   }
-  const fallback = cfgCamp || campaigns[0] || null;
-  return { campaign: fallback, branchId: fallback?.activeBranchId };
+  if (!camp) {
+    return { bound: false, bindable };
+  }
+  const floorCount = store.countCampaignTurns(camp.id);
+  const convMeta = conversationId ? hookState.conversations?.[conversationId] : undefined;
+  return {
+    bound: true,
+    bindable: convMeta?.sessionInjected === false,
+    campaignId: camp.id,
+    campaignName: camp.name,
+    branchId: branch?.id || '',
+    branchLabel: branch?.label || `第 ${camp.arcNumber} 段`,
+    arcNumber: branch?.arcNumber || camp.arcNumber || 1,
+    mode: camp.mode,
+    floorCount,
+    warnTokenK: camp.warnTokenK || 110,
+  };
+}
+
+function trySilentBindForegroundConversation(
+  targetCampId: string,
+  opts?: { initialMode?: RpMode },
+): {
+  silentBound: boolean;
+  reason?: string;
+  campaign?: CampaignMeta;
+  branch?: CampaignBranch;
+} {
+  let camp = store.getCampaign(targetCampId);
+  if (!camp) return { silentBound: false, reason: 'campaign_not_found' };
+  if (opts?.initialMode && camp.mode !== opts.initialMode) {
+    camp = store.saveCampaign({ ...camp, mode: opts.initialMode });
+  }
+  const nowMs = Date.now();
+  const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+  const activeTurnCtx = store.getActiveTurnContext();
+  let convId = '';
+  let transcriptPath: string | undefined;
+  let bindable = false;
+
+  if (leader?.conversationId) {
+    convId = leader.conversationId;
+    bindable = leader.bindable !== false;
+    if (activeTurnCtx?.conversationId === convId && activeTurnCtx.transcriptPath) {
+      transcriptPath = activeTurnCtx.transcriptPath;
+    }
+  } else if (
+    activeTurnCtx?.conversationId &&
+    Number.isFinite(Date.parse(activeTurnCtx.updatedAt || '')) &&
+    nowMs - Date.parse(activeTurnCtx.updatedAt) < 20_000
+  ) {
+    convId = activeTurnCtx.conversationId;
+    transcriptPath = activeTurnCtx.transcriptPath;
+    bindable = activeTurnCtx.eligibleForBind !== false;
+  }
+
+  if (!convId || !bindable) {
+    return { silentBound: false, reason: convId ? 'not_bindable' : 'no_anchor' };
+  }
+
+  const res = preBindConversationToCampaign({
+    store,
+    conversationId: convId,
+    transcriptPath,
+    campaignId: camp.id,
+  });
+  if (!res.ok) {
+    return { silentBound: false, reason: res.reason };
+  }
+  foregroundLeaseTracker.rebindConversationLeases({
+    conversationId: convId,
+    campaignId: res.campaign.id,
+    branchId: res.branch.id,
+    label: res.branch.label,
+    nowMs,
+  });
+  return { silentBound: true, campaign: res.campaign, branch: res.branch };
 }
 
 function resolveCampaignAndBranchForApp(args: Record<string, unknown>): {
@@ -666,12 +766,10 @@ function buildStatePayload(
   if (latestFreshForkEvent && nowMs - latestFreshForkEvent.atMs > FRESH_FORK_EVENT_TTL_MS) {
     latestFreshForkEvent = null;
   }
-  if (latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs > TURN_BEACON_EVENT_TTL_MS) {
-    latestTurnBeaconEvent = null;
-  }
 
   const activeTurnCtx = store.getActiveTurnContext();
   const hookState = store.getHookState();
+  const foreground = resolveStandbyForegroundCampaign(activeTurnCtx, nowMs);
 
   let activeCampaign: CampaignMeta | null = null;
   let autoDetectedBranchId: string | undefined;
@@ -679,16 +777,14 @@ function buildStatePayload(
     activeCampaign = null;
   } else if (reqCampId) {
     activeCampaign = store.getCampaign(reqCampId) || null;
+  } else if (opts.standby) {
+    activeCampaign = foreground.campaign;
+    autoDetectedBranchId = foreground.branchId;
   } else {
-    const detected = resolveAutoDetectedCampaign(
-      campaigns,
-      config,
-      hookState,
-      activeTurnCtx,
-      nowMs,
-    );
-    activeCampaign = detected.campaign;
-    autoDetectedBranchId = detected.branchId;
+    activeCampaign =
+      (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
+      campaigns[0] ||
+      null;
   }
 
   const cards = store.listCards();
@@ -764,12 +860,11 @@ function buildStatePayload(
     if (
       !activeBranch &&
       !reqBranchId &&
-      latestTurnBeaconEvent &&
-      latestTurnBeaconEvent.campaignId === activeCampaign.id &&
-      nowMs - latestTurnBeaconEvent.atMs < 15_000
+      foreground.leader &&
+      foreground.leader.campaignId === activeCampaign.id
     ) {
-      const fromBeacon = store.getBranch(activeCampaign.id, latestTurnBeaconEvent.branchId);
-      if (fromBeacon && fromBeacon.id === latestTurnBeaconEvent.branchId) {
+      const fromBeacon = store.getBranch(activeCampaign.id, foreground.leader.branchId);
+      if (fromBeacon && fromBeacon.id === foreground.leader.branchId) {
         activeBranch = fromBeacon;
       }
     }
@@ -916,11 +1011,13 @@ function buildStatePayload(
       ? liveTelemetry.realContextTokens
       : fallbackEstimatedTokens;
 
+  const activeLeaseLeader = foreground.leader ?? null;
+  const latestBlur = foregroundLeaseTracker.getLatestBlur();
   const beaconInCurrentArc = Boolean(
-    latestTurnBeaconEvent?.turnId &&
+    activeLeaseLeader?.turnId &&
       activeCampaign &&
-      latestTurnBeaconEvent.campaignId === activeCampaign.id &&
-      currentArcTurns.some((t) => t.id === latestTurnBeaconEvent!.turnId),
+      activeLeaseLeader.campaignId === activeCampaign.id &&
+      currentArcTurns.some((t) => t.id === activeLeaseLeader.turnId),
   );
 
   // Enrich each campaign with true latest activity timestamp (max of meta.updatedAt, branch updatedAt, hookState lastInjectedAt)
@@ -985,16 +1082,62 @@ function buildStatePayload(
           updatedAt: latestFreshForkEvent.updatedAt,
         }
       : null,
-    turnBeaconEvent: latestTurnBeaconEvent
+    turnBeaconEvent:
+      activeLeaseLeader && activeLeaseLeader.campaignId
+        ? {
+            campaignId: activeLeaseLeader.campaignId,
+            branchId: activeLeaseLeader.branchId,
+            turnId: activeLeaseLeader.turnId,
+            floor: activeLeaseLeader.floor,
+            updatedAt: activeLeaseLeader.updatedAt,
+            inCurrentArc: beaconInCurrentArc,
+          }
+        : null,
+    turnBlurEvent: latestBlur
       ? {
-          campaignId: latestTurnBeaconEvent.campaignId,
-          branchId: latestTurnBeaconEvent.branchId,
-          turnId: latestTurnBeaconEvent.turnId,
-          floor: latestTurnBeaconEvent.floor,
-          updatedAt: latestTurnBeaconEvent.updatedAt,
-          inCurrentArc: beaconInCurrentArc,
+          campaignId: latestBlur.campaignId,
+          branchId: latestBlur.branchId,
+          updatedAt: latestBlur.updatedAt,
         }
       : null,
+    foregroundPresence: foreground.campaign
+      ? {
+          campaignId: foreground.campaign.id,
+          branchId: foreground.branchId,
+          source: foreground.source || 'lease',
+          updatedAt: foreground.updatedAt || new Date(nowMs).toISOString(),
+        }
+      : null,
+    foregroundConversation: (() => {
+      const fgLeader = foreground.leader;
+      if (fgLeader?.conversationId) {
+        const cMeta = hookState.conversations?.[fgLeader.conversationId];
+        const effCampId = cMeta?.campaignId || fgLeader.campaignId || '';
+        const injected = effCampId ? cMeta?.sessionInjected !== false : false;
+        return {
+          conversationId: fgLeader.conversationId,
+          campaignId: effCampId,
+          bindable: fgLeader.bindable !== false && !injected,
+          sessionInjected: injected,
+        };
+      }
+      if (
+        activeTurnCtx?.conversationId &&
+        Number.isFinite(Date.parse(activeTurnCtx.updatedAt || '')) &&
+        nowMs - Date.parse(activeTurnCtx.updatedAt) < 15_000
+      ) {
+        const cMeta = hookState.conversations?.[activeTurnCtx.conversationId];
+        const effCampId = cMeta?.campaignId || activeTurnCtx.campaignId || '';
+        const injected = effCampId ? cMeta?.sessionInjected !== false : false;
+        return {
+          conversationId: activeTurnCtx.conversationId,
+          campaignId: effCampId,
+          bindable: activeTurnCtx.eligibleForBind !== false && !injected,
+          sessionInjected: injected,
+        };
+      }
+      return null;
+    })(),
     activeCard: activeCard
       ? { ...activeCard, avatarDataUrl: getCachedCardAvatarDataUrl(activeCard) }
       : null,
@@ -1043,7 +1186,7 @@ function buildStatePayload(
     stateVersion: computeQuickStateVersion(
       activeCampaign?.id,
       activeBranch?.id,
-      explicitNone,
+      Boolean((opts.standby || explicitNone) && !activeCampaign),
     ),
     resolvedCss: resolveEffectiveCustomCss({
       config,
@@ -1223,6 +1366,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             { type: 'aux_pane', title: 'AgyTavern' },
             { type: 'global', title: 'AgyTavern' },
           ],
+        },
+      },
+    },
+    {
+      name: 'rp_session_anchor',
+      description:
+        'Mount a lightweight zero-floor `#0` inline session anchor card in a new or 0-floor OOC conversation so the AgyTavern side panel automatically detects and silently binds this conversation. Does not create any story floor.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+      _meta: {
+        'antigravity/alwaysLoad': true,
+        ui: {
+          resourceUri: TURN_BAR_URI,
         },
       },
     },
@@ -1507,7 +1665,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   try {
     switch (effectiveName) {
       case 'rp_open_reader': {
-        const state = buildStatePayload();
+        const state = buildStatePayload({ standby: true });
         const tab = args.tab === 'setup' ? 'setup' : 'reader';
         return {
           content: [
@@ -1519,6 +1677,109 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             },
           ],
           structuredContent: { ...state, focusTab: tab },
+        };
+      }
+
+      case 'rp_session_anchor': {
+        const cfg = store.getConfig();
+        const hookState = store.getHookState();
+        const activeTurnCtx = store.getActiveTurnContext();
+        const nowMs = Date.now();
+        const ctxFresh =
+          activeTurnCtx &&
+          Number.isFinite(Date.parse(activeTurnCtx.updatedAt || '')) &&
+          nowMs - Date.parse(activeTurnCtx.updatedAt) < ACTIVE_TURN_CTX_TTL_MS;
+        const convId = ctxFresh ? activeTurnCtx?.conversationId || '' : '';
+        const bindable = ctxFresh ? activeTurnCtx?.eligibleForBind !== false : true;
+
+        let camp: CampaignMeta | null = null;
+        let branch: CampaignBranch | null = null;
+        if (convId) {
+          const convMeta = hookState.conversations?.[convId];
+          if (convMeta?.campaignId) {
+            camp = store.getCampaign(convMeta.campaignId);
+            if (camp) {
+              branch =
+                store.findBranchByConversation(camp.id, convId) ||
+                store.getActiveBranch(camp.id);
+            }
+          }
+          if (!camp && ctxFresh && activeTurnCtx?.campaignId) {
+            camp = store.getCampaign(activeTurnCtx.campaignId);
+            if (camp) {
+              branch =
+                (activeTurnCtx.branchId ? store.getBranch(camp.id, activeTurnCtx.branchId) : null) ||
+                store.getActiveBranch(camp.id);
+            }
+          }
+        }
+        if (convId && camp && hookState.conversations[convId]) {
+          hookState.conversations[convId].sessionAnchored = true;
+          store.saveHookState(hookState);
+        }
+
+        const anchorTurnId = `__anchor__:${convId || branch?.id || 'session'}`;
+        foregroundLeaseTracker.upsertBeacon({
+          turnId: anchorTurnId,
+          campaignId: camp?.id || '',
+          branchId: branch?.id || '',
+          label: branch?.label,
+          floor: 0,
+          conversationId: convId || undefined,
+          isAnchor: true,
+          bindable: camp ? hookState.conversations?.[convId]?.sessionInjected === false : bindable,
+          nowMs,
+          ttlMs: effectiveLeaseTtlMs(),
+        });
+
+        const card = camp?.cardId ? store.getCard(camp.cardId) : null;
+        const preset =
+          (camp?.presetId ? store.getPreset(camp.presetId) : null) ||
+          (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
+        const floorCount = camp ? store.countCampaignTurns(camp.id) : 0;
+        const text = camp
+          ? `已挂载 AgyTavern 会话锚点（剧目：${camp.name} · ${branch?.label || `第 ${camp.arcNumber} 段`}）。`
+          : '已挂载 AgyTavern 会话锚点（未绑定待机状态；请直接在右侧侧边栏选卡启动）。';
+
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: {
+            turnBar: {
+              isSessionAnchor: true,
+              bindable: camp ? hookState.conversations?.[convId]?.sessionInjected === false : bindable,
+              conversationId: convId || undefined,
+              floorCount,
+              turn: {
+                id: anchorTurnId,
+                floor: 0,
+                arc: branch?.arcNumber || camp?.arcNumber || 1,
+                mode: camp?.mode || 'theater',
+                options: [],
+                comment: '',
+                ...(convId ? { conversationId: convId } : {}),
+                ...(branch?.id ? { branchId: branch.id } : {}),
+              },
+              campaignId: camp?.id || '',
+              campaignName: camp?.name || '',
+              arcNumber: branch?.arcNumber || camp?.arcNumber || 1,
+              branchId: branch?.id || '',
+              branchLabel: branch?.label || '',
+              outputMode: cfg.outputMode || 'chat_inline',
+              estimatedArcTokens: 0,
+              warnTokenK: camp?.warnTokenK || 110,
+              cacheHitRatePct: null,
+              totalUserTurns: 0,
+              showCommentByDefault: false,
+              showStatusBadge: false,
+              commentLabel: '',
+              resolvedCss: resolveEffectiveCustomCss({
+                config: cfg,
+                preset,
+                card,
+                target: 'turnBar',
+              }),
+            },
+          },
         };
       }
 
@@ -2158,13 +2419,20 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
         const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
         const explicitNone = reqCampId === '__none__';
+        const standby = Boolean(args.standby) || explicitNone;
         const forceRefresh = Boolean(args.forceRefresh);
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
         if (!forceRefresh && sinceVersion) {
+          let effectiveVerCampId = explicitNone ? '' : reqCampId;
+          if (!effectiveVerCampId && standby && !explicitNone) {
+            effectiveVerCampId =
+              resolveStandbyForegroundCampaign(store.getActiveTurnContext(), Date.now()).campaign?.id ||
+              '';
+          }
           const curVer = computeQuickStateVersion(
-            explicitNone ? '' : reqCampId,
+            effectiveVerCampId,
             reqBranchId,
-            explicitNone,
+            Boolean(standby && !effectiveVerCampId),
           );
           if (curVer === sinceVersion) {
             return {
@@ -2178,6 +2446,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
           omitCardListAvatars: Boolean(args.omitCardListAvatars),
+          standby,
         });
         return {
           content: [{ type: 'text', text: 'ok' }],
@@ -2202,8 +2471,69 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_app_focus_from_turn': {
         const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : '';
+        const reason = typeof args.reason === 'string' ? args.reason.trim() : 'mount';
         if (!turnId) {
           return { content: [{ type: 'text', text: 'ignored' }] };
+        }
+        const nowMs = Date.now();
+        const ttlMs = effectiveLeaseTtlMs();
+        if (reason === 'blur') {
+          const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+          const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
+          foregroundLeaseTracker.blurTurn({
+            turnId,
+            campaignId: reqCampId || undefined,
+            branchId: reqBranchId || undefined,
+            nowMs,
+            ttlMs,
+          });
+          return { content: [{ type: 'text', text: 'blurred' }] };
+        }
+        const isAnchor = turnId.startsWith('__anchor__:');
+        const reqConvId =
+          typeof args.conversationId === 'string' ? args.conversationId.trim() : undefined;
+        // Zero-disk-I/O fast path for 2.0s foreground presence lease refresh (does NOT bump atMs/stateVersion!).
+        // If this turnId is not yet in the lease map (e.g. right after an MCP server restart), it falls through
+        // to resolveBranchFromTurnBeacon and automatically re-registers the active RP conversation!
+        if (reason === 'heartbeat') {
+          const hb = foregroundLeaseTracker.refreshHeartbeat({
+            turnId,
+            floor: toFiniteNumber(args.floor),
+            nowMs,
+            ttlMs,
+          });
+          if (hb.hit) {
+            if (isAnchor) {
+              const anchorStatus = buildAnchorLiveStatus(
+                reqConvId || hb.entry?.conversationId,
+                hb.entry?.campaignId,
+                hb.entry?.branchId,
+                hb.entry?.bindable !== false,
+              );
+              if (
+                anchorStatus.bound &&
+                anchorStatus.campaignId &&
+                hb.entry &&
+                (hb.entry.campaignId !== anchorStatus.campaignId ||
+                  hb.entry.branchId !== (anchorStatus.branchId || ''))
+              ) {
+                hb.entry.campaignId = anchorStatus.campaignId;
+                hb.entry.branchId = anchorStatus.branchId || '';
+                hb.entry.label = anchorStatus.branchLabel;
+              }
+              return {
+                content: [{ type: 'text', text: 'lease_ok' }],
+                structuredContent: {
+                  highestFloor: hb.highestFloor,
+                  anchorStatus,
+                },
+              };
+            }
+            return {
+              content: [{ type: 'text', text: 'lease_ok' }],
+              structuredContent: { highestFloor: hb.highestFloor },
+            };
+          }
         }
         const resolved = resolveBranchFromTurnBeacon({
           store,
@@ -2212,32 +2542,48 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           arc: toFiniteNumber(args.arc),
           campaignId: typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined,
           branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
-          conversationId:
-            typeof args.conversationId === 'string' ? args.conversationId.trim() : undefined,
+          conversationId: reqConvId,
         });
         if (!resolved) {
+          if (isAnchor && reqConvId) {
+            const bindable = args.bindable !== false;
+            foregroundLeaseTracker.upsertBeacon({
+              turnId,
+              campaignId: '',
+              branchId: '',
+              floor: 0,
+              conversationId: reqConvId,
+              isAnchor: true,
+              bindable,
+              nowMs,
+              ttlMs,
+            });
+            return {
+              content: [{ type: 'text', text: 'focused:unbound_anchor' }],
+              structuredContent: {
+                highestFloor: 0,
+                anchorStatus: { bound: false, bindable },
+              },
+            };
+          }
           return { content: [{ type: 'text', text: 'unresolved' }] };
         }
-        const nowMs = Date.now();
         const floor = resolved.floor || toFiniteNumber(args.floor) || 0;
-        // Within a 600ms mount burst of the SAME campaign (multiple turn-bars mounting when opening one thread),
-        // let the highest floor (bottom-most tip) win; across DIFFERENT campaigns/cards, the newer beacon ALWAYS wins!
-        const sameCampBurst =
-          latestTurnBeaconEvent &&
-          latestTurnBeaconEvent.campaignId === resolved.campaign.id &&
-          nowMs - latestTurnBeaconEvent.atMs < TURN_BEACON_BURST_MS;
-        if (!sameCampBurst || floor >= (latestTurnBeaconEvent!.floor ?? 0)) {
-          latestTurnBeaconEvent = {
-            campaignId: resolved.campaign.id,
-            branchId: resolved.branch.id,
-            label: resolved.branch.label,
-            turnId,
-            floor,
-            conversationId: resolved.branch.conversationId,
-            updatedAt: new Date(nowMs).toISOString(),
-            atMs: nowMs,
-          };
-        }
+        const { highestFloor } = foregroundLeaseTracker.upsertBeacon({
+          turnId,
+          campaignId: resolved.campaign.id,
+          branchId: resolved.branch.id,
+          label: resolved.branch.label,
+          floor,
+          conversationId: reqConvId || resolved.branch.conversationId,
+          isAnchor,
+          bindable: isAnchor
+            ? store.getHookState().conversations?.[reqConvId || resolved.branch.conversationId || '']
+                ?.sessionInjected === false
+            : false,
+          nowMs,
+          ttlMs,
+        });
         const liveCfg = store.getConfig();
         const resolvedCard = resolved.campaign.cardId
           ? store.getCard(resolved.campaign.cardId)
@@ -2251,6 +2597,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             campaignId: resolved.campaign.id,
             branchId: resolved.branch.id,
             floor,
+            highestFloor,
+            ...(isAnchor
+              ? {
+                  anchorStatus: buildAnchorLiveStatus(
+                    reqConvId || resolved.branch.conversationId,
+                    resolved.campaign.id,
+                    resolved.branch.id,
+                  ),
+                }
+              : {}),
             resolvedCss: resolveEffectiveCustomCss({
               config: liveCfg,
               preset: resolvedPreset,
@@ -2340,12 +2696,36 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         } else if (action === 'switch' && typeof args.campaignId === 'string') {
           const target = store.getCampaign(args.campaignId);
           if (!target) throw new Error(`Campaign not found: ${args.campaignId}`);
+          const initialMode: RpMode | undefined =
+            args.initialMode === 'chat' || args.initialMode === 'theater'
+              ? args.initialMode
+              : undefined;
           store.saveConfig({ activeCampaignId: target.id });
-          // Clear any prior conversation's turn-bar beacon so buildStatePayload never bounces back!
-          latestTurnBeaconEvent = null;
+          const bindRes =
+            args.bindToForeground === true
+              ? trySilentBindForegroundConversation(target.id, { initialMode })
+              : { silentBound: false };
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: target.id });
-          return { content: [{ type: 'text', text: `switched:${target.id}` }], structuredContent: state };
+          const state = buildStatePayload({
+            campaignId: target.id,
+            ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: `switched:${target.id}` }],
+            structuredContent: {
+              ...state,
+              silentBound: bindRes.silentBound,
+              ...(bindRes.silentBound
+                ? {
+                    focusTab: 'reader',
+                    toast:
+                      initialMode === 'chat'
+                        ? `✦ 已绑定「${target.name}」并进入 OOC 筹备模式，直接在左侧开聊即可（首轮自动注卡）！`
+                        : `✦ 已将当前对话静音绑定至「${target.name}」，直接在左侧发消息即可开始！`,
+                  }
+                : {}),
+            },
+          };
         } else if (action === 'create') {
           const cardId = String(args.cardId || '');
           const card = store.getCard(cardId);
@@ -2353,7 +2733,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const prevCamp = store.getConfig().activeCampaignId
             ? store.getCampaign(store.getConfig().activeCampaignId)
             : null;
-          const created = store.createCampaign({
+          const initialMode: RpMode =
+            args.initialMode === 'chat' ? 'chat' : 'theater';
+          let created = store.createCampaign({
             name: String(args.name || card.name),
             cardId: card.id,
             presetId:
@@ -2375,23 +2757,34 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? { activeExtensionIds: args.activeExtensionIds.map(String) }
               : {}),
           });
-          if (prevCamp) {
-            store.saveCampaign({
+          if (prevCamp || initialMode === 'chat') {
+            created = store.saveCampaign({
               ...created,
-              keepTailTurns: prevCamp.keepTailTurns,
-              warnTokenK: prevCamp.warnTokenK,
-              ...(prevCamp.personaId ? { personaId: prevCamp.personaId } : {}),
+              mode: initialMode,
+              ...(prevCamp ? { keepTailTurns: prevCamp.keepTailTurns, warnTokenK: prevCamp.warnTokenK } : {}),
+              ...(prevCamp?.personaId ? { personaId: prevCamp.personaId } : {}),
             });
           }
-          latestTurnBeaconEvent = null;
+          const bindRes =
+            args.bindToForeground === true
+              ? trySilentBindForegroundConversation(created.id, { initialMode })
+              : { silentBound: false };
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: created.id });
+          const state = buildStatePayload({
+            campaignId: created.id,
+            ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
+          });
           return {
             content: [{ type: 'text', text: `created:${created.id}` }],
             structuredContent: {
               ...state,
+              silentBound: bindRes.silentBound,
               focusTab: 'reader',
-              toast: `已为角色卡「${card.name}」新开剧目「${created.name}」，左侧新建对话选 rp-director 即可开玩！`,
+              toast: bindRes.silentBound
+                ? initialMode === 'chat'
+                  ? `✦ 已新开「${created.name}」并静音绑定为 OOC 筹备模式，直接在左侧开聊设定即可（首轮自动注卡）！`
+                  : `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发第一句行动即可开演！`
+                : `已为角色卡「${card.name}」新开剧目「${created.name}」，左侧新建对话发 /rp 即可绑定开玩！`,
             },
           };
         } else if (action === 'new_run') {
@@ -2399,6 +2792,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const card = store.getCard(prev.cardId);
           const baseName = card?.name || prev.name.replace(/\s+#\d+$/, '');
           const sameCardCount = store.listCampaigns().filter((c) => c.cardId === prev.cardId).length;
+          const initialMode: RpMode = args.initialMode === 'chat' ? 'chat' : 'theater';
           const created = store.createCampaign({
             name: `${baseName} #${sameCardCount + 1}`,
             cardId: prev.cardId,
@@ -2410,6 +2804,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           });
           store.saveCampaign({
             ...created,
+            mode: initialMode,
             greetingIndex: prev.greetingIndex,
             keepTailTurns: prev.keepTailTurns,
             warnTokenK: prev.warnTokenK,
@@ -2423,22 +2818,31 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? { injectTasteAnchors: prev.injectTasteAnchors }
               : {}),
           });
-          latestTurnBeaconEvent = null;
+          const bindRes =
+            args.bindToForeground === true
+              ? trySilentBindForegroundConversation(created.id, { initialMode })
+              : { silentBound: false };
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: created.id });
+          const state = buildStatePayload({
+            campaignId: created.id,
+            ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
+          });
           return {
             content: [{ type: 'text', text: `created:${created.id}` }],
             structuredContent: {
               ...state,
+              silentBound: bindRes.silentBound,
               focusTab: 'reader',
-              toast: `已新开一局「${created.name}」（旧局已保留在剧目列表），在左侧新建对话选 rp-director 即可从 #0 开场白干净开玩！`,
+              toast: bindRes.silentBound
+                ? `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发消息即可开始！`
+                : `已新开一局「${created.name}」（旧局已保留在剧目列表），左侧新建对话发 /rp 即可从 #0 开场白干净开玩！`,
             },
           };
         } else if (action === 'delete_campaign') {
           const targetId = String(args.campaignId || '').trim();
           if (!targetId) throw new Error('campaignId 不能为空');
           store.deleteCampaign(targetId);
-          latestTurnBeaconEvent = null;
+          foregroundLeaseTracker.clearCampaignLeases(targetId);
         } else if (action === 'rename_campaign') {
           const targetId =
             (typeof args.campaignId === 'string' && args.campaignId.trim()) ||
@@ -2754,7 +3158,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (args.createCampaignIfCard !== false) {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
             createdCampId = camp.id;
-            latestTurnBeaconEvent = null;
             importedMessage += `，并创建激活剧目「${camp.name}」`;
           }
         } else if (kind === 'worldbook') {
@@ -2782,7 +3185,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const parsedChat = parseStChatJsonl(rawText, path.basename(fullPath, path.extname(fullPath)));
           const res = importParsedStChatIntoStore(store, parsedChat);
           createdCampId = res.campaign.id;
-          latestTurnBeaconEvent = null;
           focusTab = 'reader';
           importedMessage = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮上下文）`;
         } else {
@@ -3047,7 +3449,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             toast = existing ? `已保存角色卡「${saved.name}」` : `已新建角色卡「${saved.name}」`;
             if (!existing && data.createCampaign === true) {
               const newCamp = store.createCampaign({ name: saved.name, cardId: saved.id });
-              latestTurnBeaconEvent = null;
               invalidateDataWarningsCache();
               const state = buildStatePayload({ campaignId: newCamp.id });
               return {
@@ -3070,8 +3471,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             if (!res.removed) throw new Error(`未找到角色卡：${targetId}`);
             cachedAvatarsByCard.delete(sanitizeId(targetId, 'card'));
             cachedAvatarsByCard.delete(targetId);
-            if (res.deletedCampaignIds.length > 0 || res.detachedCampaignIds.length > 0) {
-              latestTurnBeaconEvent = null;
+            for (const cid of res.deletedCampaignIds) {
+              foregroundLeaseTracker.clearCampaignLeases(cid);
             }
             if (cascadeMode === 'all' && res.deletedCampaignIds.length > 0) {
               toast = `已彻底删除角色卡及关联的 ${res.deletedCampaignIds.length} 个剧目存档`;
@@ -3508,7 +3909,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             const camp = store.createCampaign({ name: card.name, cardId: card.id });
             createdCampId = camp.id;
             focusTab = 'reader';
-            latestTurnBeaconEvent = null;
             toast += `，并创建激活剧目「${camp.name}」`;
           }
         } else if (parsed.kind === 'worldbook') {
@@ -3529,13 +3929,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               : {}),
           });
           createdCampId = res.campaign.id;
-          latestTurnBeaconEvent = null;
           focusTab = 'reader';
           toast = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮续写上下文）`;
         } else if (parsed.kind === 'bundle') {
           const res = importCampaignBundle(store, parsed.bundle);
           createdCampId = res.campaign.id;
-          latestTurnBeaconEvent = null;
           focusTab = 'reader';
           toast = `已导入剧目备份包「${res.campaign.name}」（共 ${res.turnCount} 楼）`;
         } else {

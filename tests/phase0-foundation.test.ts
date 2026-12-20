@@ -101,13 +101,19 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
     try {
       const { store, camp } = seedCampaign(tmpRoot);
 
-      // 1. Zero-token `/rp` wakeup
+      // 1. `/rp` opens sidebar + instructs model to mount `#0` session anchor card on brand-new chat
       const wake = await runPreInvocation(
         { conversationId: 'conv-wake', invocationNum: 0, lastUserInput: '/rp' },
         tmpRoot,
       );
-      expect(wake.terminationBehavior).toBe('terminate');
-      expect(String(wake.injectSteps?.[0]?.systemMessage.metadata?.user_markdown)).toContain('已唤醒');
+      expect(wake.terminationBehavior).toBe('');
+      const wakeSys = String(wake.injectSteps?.[0]?.systemMessage.systemMessage || '');
+      expect(wakeSys).toContain('rp_open_reader');
+      expect(wakeSys).toContain('rp_session_anchor');
+      const wakeCtx = store.getActiveTurnContext();
+      expect(wakeCtx?.conversationId).toBe('conv-wake');
+      expect(wakeCtx?.campaignId).toBe('');
+      expect(wakeCtx?.eligibleForBind).toBe(true);
 
       // 2. Block `/rp-start` on an existing real coding conversation
       const existingFp = path.join(tmpRoot, 'existing.jsonl');

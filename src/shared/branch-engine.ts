@@ -765,6 +765,33 @@ export function resolveBranchFromTurnBeacon(params: {
   if (!turnId) return null;
 
   const hookState = store.getHookState();
+
+  // Dynamic lookup for `#0` inline session anchors (`__anchor__:<conversationId>`):
+  // Always resolves live from hookState & branches by `conversationId`, even if the anchor
+  // was mounted before a campaign was chosen or re-bound prior to Turn 1!
+  if (turnId.startsWith('__anchor__:') && conversationId) {
+    const convMeta = hookState.conversations?.[conversationId];
+    if (convMeta?.campaignId) {
+      const boundCamp = store.getCampaign(convMeta.campaignId);
+      if (boundCamp) {
+        const boundBranch =
+          store.findBranchByConversation(boundCamp.id, conversationId) ||
+          store.getActiveBranch(boundCamp.id);
+        if (boundBranch) {
+          return { campaign: boundCamp, branch: boundBranch, floor: 0 };
+        }
+      }
+    }
+    for (const camp of store.listCampaigns()) {
+      const byConv = store.findBranchByConversation(camp.id, conversationId);
+      if (byConv) {
+        return { campaign: camp, branch: byConv, floor: 0 };
+      }
+    }
+    // Anchor conversation is genuinely still unbound (awaiting card selection in the sidebar)
+    return null;
+  }
+
   const candidates = campaignId
     ? [store.getCampaign(campaignId)].filter((c): c is CampaignMeta => Boolean(c))
     : store.listCampaigns();

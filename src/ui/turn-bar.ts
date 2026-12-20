@@ -45,6 +45,10 @@ interface TurnBarTurn {
 }
 
 interface TurnBarPayload {
+  isSessionAnchor?: boolean;
+  bindable?: boolean;
+  conversationId?: string;
+  floorCount?: number;
   turn: TurnBarTurn;
   campaignId?: string;
   campaignName: string;
@@ -72,6 +76,11 @@ let connected = false;
 let canSendMessage = false;
 let lastBeaconAt = 0;
 let pendingInitialBeacon = false;
+let highestActiveFloor = 0;
+let isIntersectingViewport = false;
+let hasActiveLeaseSent = false;
+let heartbeatTick = 0;
+let wasLaidOut = false;
 let resizeBeaconTimer: number | undefined;
 let busy = false;
 let sendingOptIdx: number | null = null;
@@ -206,6 +215,88 @@ function render() {
 
   const { turn } = payload;
   const wrap = el('div', 'tb-wrap');
+
+  // Lightweight `#0` inline session anchor pill (mounted via `/rp` or 0-floor OOC prep)
+  if (payload.isSessionAnchor) {
+    const head = el('div', 'tb-head');
+    const meta = el('div', 'tb-meta');
+    if (!payload.campaignId) {
+      meta.appendChild(el('span', 'tb-tag gold', '✦ AgyTavern 会话已就绪'));
+      meta.appendChild(
+        el(
+          'span',
+          'tb-tag',
+          payload.bindable === false
+            ? '仅浏览模式（当前对话已有历史记录）'
+            : '请在右侧侧边栏选卡启动（支持剧场开演或 OOC 筹备）',
+        ),
+      );
+      head.appendChild(meta);
+    } else if ((payload.floorCount || 0) > 0) {
+      meta.appendChild(el('span', 'tb-tag gold', `✦ ${payload.campaignName || 'AgyTavern'}`));
+      if (payload.branchLabel) {
+        meta.appendChild(el('span', 'tb-tag', payload.branchLabel));
+      }
+      meta.appendChild(el('span', 'tb-tag', '会话锚点'));
+      head.appendChild(meta);
+    } else {
+      meta.appendChild(el('span', 'tb-tag gold', `✦ ${payload.campaignName || 'AgyTavern'}`));
+      if (payload.branchLabel) {
+        meta.appendChild(el('span', 'tb-tag', payload.branchLabel));
+      }
+      meta.appendChild(
+        el(
+          'span',
+          'tb-tag',
+          turn.mode === 'chat' ? '💬 OOC 筹备中 (0 楼)' : '🎭 待开演 (0 楼 · 首句自动注卡)',
+        ),
+      );
+      head.appendChild(meta);
+
+      const actions = el('div', 'tb-actions');
+      const nextMode = turn.mode === 'chat' ? 'theater' : 'chat';
+      const modeBtn = el(
+        'button',
+        turn.mode === 'chat' ? 'tb-btn primary' : 'tb-btn',
+        turn.mode === 'chat' ? '🎭 切回剧场开演' : '💬 切 OOC 讨论',
+      );
+      modeBtn.type = 'button';
+      modeBtn.disabled = busy;
+      modeBtn.addEventListener('click', async () => {
+        if (!payload?.campaignId || busy) return;
+        busy = true;
+        render();
+        try {
+          await app.callServerTool({
+            name: 'rp_app_dispatch',
+            arguments: {
+              action: 'update_campaign',
+              payload: {
+                action: 'update',
+                campaignId: payload.campaignId,
+                mode: nextMode,
+              },
+            },
+          });
+          payload.turn.mode = nextMode;
+          setToast(nextMode === 'chat' ? '已切至 OOC 筹备模式' : '已切回剧场模式，发消息即开演 #1');
+        } catch (err) {
+          setToast(`切换模式失败：${err instanceof Error ? err.message : String(err)}`, true);
+        } finally {
+          busy = false;
+          render();
+        }
+      });
+      actions.appendChild(modeBtn);
+      head.appendChild(actions);
+    }
+    wrap.appendChild(head);
+    if (toastText) {
+      wrap.appendChild(el('div', toastErr ? 'tb-toast err' : 'tb-toast', toastText));
+    }
+    root.appendChild(wrap);
+    return;
+  }
 
   // 1. Header row: floor + status tags on left; ctx meter + compact + star on right
   const head = el('div', 'tb-head');
@@ -453,9 +544,34 @@ function render() {
   root.appendChild(wrap);
 }
 
-function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal' | 'resize', force = false) {
+function emitTurnBeacon(
+  reason: 'mount' | 'visible' | 'reveal' | 'resize' | 'heartbeat' | 'blur',
+  force = false,
+) {
   if (!connected || !payload?.turn?.id) {
-    pendingInitialBeacon = true;
+    if (reason !== 'blur') pendingInitialBeacon = true;
+    return;
+  }
+  if (reason === 'blur') {
+    if (!hasActiveLeaseSent) return;
+    hasActiveLeaseSent = false;
+    const branchId = payload.branchId || payload.turn.branchId;
+    void app
+      .callServerTool({
+        name: 'rp_app_dispatch',
+        arguments: {
+          action: 'focus_from_turn',
+          payload: {
+            turnId: payload.turn.id,
+            floor: payload.turn.floor,
+            ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
+            ...(branchId ? { branchId } : {}),
+            ...(payload.turn.conversationId ? { conversationId: payload.turn.conversationId } : {}),
+            reason: 'blur',
+          },
+        },
+      })
+      .catch(() => {});
     return;
   }
   if (document.visibilityState !== 'visible') {
@@ -468,11 +584,13 @@ function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal' | 'resize', force
     return;
   }
   const now = Date.now();
-  const minGapMs = force ? 220 : 1200;
+  const minGapMs = force ? 200 : 1200;
   if (now - lastBeaconAt < minGapMs) return;
   pendingInitialBeacon = false;
+  hasActiveLeaseSent = true;
   lastBeaconAt = now;
   const branchId = payload.branchId || payload.turn.branchId;
+  const convId = payload.conversationId || payload.turn.conversationId;
   void app
     .callServerTool({
       name: 'rp_app_dispatch',
@@ -484,14 +602,63 @@ function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal' | 'resize', force
           arc: payload.turn.arc,
           ...(payload.campaignId ? { campaignId: payload.campaignId } : {}),
           ...(branchId ? { branchId } : {}),
-          ...(payload.turn.conversationId ? { conversationId: payload.turn.conversationId } : {}),
+          ...(convId ? { conversationId: convId } : {}),
+          ...(payload.isSessionAnchor ? { bindable: payload.bindable !== false } : {}),
           reason,
         },
       },
     })
     .then((res) => {
-      const sc = (res as { structuredContent?: { resolvedCss?: ResolvedCustomCssPayload } })
-        ?.structuredContent;
+      const sc = (
+        res as {
+          structuredContent?: {
+            resolvedCss?: ResolvedCustomCssPayload;
+            highestFloor?: number;
+            anchorStatus?: {
+              bound: boolean;
+              bindable?: boolean;
+              campaignId?: string;
+              campaignName?: string;
+              branchId?: string;
+              branchLabel?: string;
+              arcNumber?: number;
+              mode?: 'theater' | 'chat';
+              floorCount?: number;
+            };
+          };
+        }
+      )?.structuredContent;
+      if (typeof sc?.highestFloor === 'number') {
+        highestActiveFloor = sc.highestFloor;
+      }
+      if (sc?.anchorStatus && payload?.isSessionAnchor) {
+        const a = sc.anchorStatus;
+        const nextCampId = a.bound ? a.campaignId || '' : '';
+        const nextCampName = a.bound ? a.campaignName || '' : '';
+        const nextBranchId = a.bound ? a.branchId || '' : '';
+        const nextBranchLabel = a.bound ? a.branchLabel || '' : '';
+        const nextMode = a.bound && a.mode ? a.mode : payload.turn.mode;
+        const nextFloorCount = a.bound ? a.floorCount ?? 0 : 0;
+        const nextBindable = a.bindable !== undefined ? a.bindable : payload.bindable;
+        const changed =
+          (payload.campaignId || '') !== nextCampId ||
+          (payload.campaignName || '') !== nextCampName ||
+          (payload.branchId || '') !== nextBranchId ||
+          (payload.branchLabel || '') !== nextBranchLabel ||
+          payload.turn.mode !== nextMode ||
+          (payload.floorCount || 0) !== nextFloorCount ||
+          payload.bindable !== nextBindable;
+        if (changed) {
+          payload.campaignId = nextCampId;
+          payload.campaignName = nextCampName;
+          payload.branchId = nextBranchId;
+          payload.branchLabel = nextBranchLabel;
+          payload.turn.mode = nextMode;
+          payload.floorCount = nextFloorCount;
+          payload.bindable = nextBindable;
+          render();
+        }
+      }
       if (sc?.resolvedCss) {
         applyLayeredCustomCssToDocument(document, sc.resolvedCss);
       }
@@ -503,23 +670,38 @@ function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal' | 'resize', force
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    emitTurnBeacon('visible', pendingInitialBeacon);
+    highestActiveFloor = 0;
+    emitTurnBeacon('visible', true);
+  } else {
+    emitTurnBeacon('blur');
   }
 });
 
-// Detect cached-conversation tab switches (CSS display:none -> visible: 0 -> >0) AND
-// side-pane open/reopen horizontal resizes (e.g. clicking `+ -> AgyTavern` narrows the visible chat column!)
+window.addEventListener('pagehide', () => {
+  emitTurnBeacon('blur');
+});
+
+// Detect cached-conversation tab switches (0 -> >0 reveal, >0 -> 0 blur on `+ New Conversation`),
+// AND side-pane open/reopen horizontal resizes!
 let lastLaidOutWidth = Math.round(root.getBoundingClientRect().width);
-let wasLaidOut = lastLaidOutWidth > 0;
+wasLaidOut = lastLaidOutWidth > 0;
 if (typeof ResizeObserver !== 'undefined') {
   const ro = new ResizeObserver((entries) => {
     const w = Math.round(entries[0]?.contentRect?.width ?? root.getBoundingClientRect().width);
     const isNowLaidOut = w > 0;
+    if (!isNowLaidOut && wasLaidOut) {
+      lastLaidOutWidth = 0;
+      wasLaidOut = false;
+      emitTurnBeacon('blur');
+      return;
+    }
     if (isNowLaidOut && (!wasLaidOut || pendingInitialBeacon)) {
       lastLaidOutWidth = w;
+      highestActiveFloor = 0;
       emitTurnBeacon('reveal', true);
     } else if (isNowLaidOut && wasLaidOut && lastLaidOutWidth > 0 && Math.abs(w - lastLaidOutWidth) >= 12) {
       lastLaidOutWidth = w;
+      highestActiveFloor = 0;
       if (resizeBeaconTimer !== undefined) window.clearTimeout(resizeBeaconTimer);
       resizeBeaconTimer = window.setTimeout(() => {
         emitTurnBeacon('resize', true);
@@ -531,10 +713,29 @@ if (typeof ResizeObserver !== 'undefined') {
   });
   ro.observe(root);
 }
+
+// Zero-disk-I/O multi-floor foreground lease (top-2 floors + viewport-intersecting floors ping every 2.0s),
+// so reopening the side pane 20+ minutes later, reverting a floor, scrolling a virtualized chat, or restarting
+// MCP STILL detects this RP chat immediately, while `+ New Conversation` or non-RP coding chats (0 turn-bars)
+// drop cleanly into Standby!
+window.setInterval(() => {
+  if (!connected || !payload?.turn?.id) return;
+  if (document.visibilityState !== 'visible') return;
+  const rect = root.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  heartbeatTick += 1;
+  const myFloor = payload.turn.floor || 0;
+  const isNearTopLeader = highestActiveFloor <= 0 || myFloor >= highestActiveFloor - 1;
+  const isBackupLeader = myFloor >= highestActiveFloor - 4 && heartbeatTick % 2 === 0;
+  if (isNearTopLeader || isIntersectingViewport || isBackupLeader) {
+    emitTurnBeacon('heartbeat');
+  }
+}, 2000);
 if (typeof IntersectionObserver !== 'undefined') {
   let wasIntersecting = false;
   const io = new IntersectionObserver((entries) => {
     const nowInt = Boolean(entries[0]?.isIntersecting);
+    isIntersectingViewport = nowInt;
     if (nowInt && !wasIntersecting) {
       emitTurnBeacon('reveal');
     }
@@ -544,6 +745,11 @@ if (typeof IntersectionObserver !== 'undefined') {
 }
 
 // Register handlers BEFORE connect()
+app.onteardown = async () => {
+  emitTurnBeacon('blur');
+  return {};
+};
+
 app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: { turnBar?: TurnBarPayload } })?.structuredContent;
   if (sc?.turnBar) {

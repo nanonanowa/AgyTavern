@@ -946,6 +946,10 @@ export function inspectTranscriptForStartEligibility(
     } else if (t === 'PLANNER_RESPONSE') {
       const text = content.trim();
       if (text) {
+        // Ignore single-glyph `✦` acknowledgements produced by `/rp` anchor/reader launch
+        if (text === '✦' && wakeupSlashTurns > 0 && assistantTurns === 0) {
+          continue;
+        }
         assistantTurns += 1;
         if (assistantTurns === 1) firstAssistantText = text;
       }
@@ -957,7 +961,12 @@ export function inspectTranscriptForStartEligibility(
       t !== 'PLANNER_RESPONSE' &&
       t !== 'CHECKPOINT'
     ) {
-      // Any executed tool call / generic tool result indicates a real active session
+      // Ignore AgyTavern's own `/rp` reader-open & session-anchor tool steps so a fresh `/rp` chat stays bindable
+      const rawStep = JSON.stringify(step);
+      if (/rp_open_reader|rp_session_anchor|已打开 AgyTavern|AgyTavern 会话锚点/.test(rawStep)) {
+        continue;
+      }
+      // Any other executed tool call / generic tool result indicates a real active session
       toolCalls += 1;
     }
   }
@@ -980,7 +989,7 @@ export function inspectTranscriptForStartEligibility(
     nonWakeupUsers <= 1 &&
     loaded.byteSize < 16384 &&
     (firstAssistantText.includes(STANDBY_WAKEUP_MARKER) ||
-      (firstAssistantText.length <= 360 && /\/rp-start\b/i.test(firstAssistantText)));
+      (firstAssistantText.length <= 360 && /\/rp(?:-start)?\b/i.test(firstAssistantText)));
 
   if (isStandbyReply) {
     return {

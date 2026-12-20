@@ -21,28 +21,26 @@ export interface BindSessionResult {
   constantKeys: string[];
 }
 
-/**
- * Bind a brand-new (or lazy-load standby) Antigravity conversation to a campaign branch
- * and build the one-shot static startup bundle + `#0` opening card.
- *
- * Used explicitly by `/rp-start` (triggered from the sidebar button or slash command)
- * so ordinary coding / editor conversations remain 100% untouched.
- */
-export async function bindConversationAndBuildSessionStart(params: {
+export interface PreBindSessionResult {
+  ok: true;
+  campaign: CampaignMeta;
+  branch: CampaignBranch;
+  reboundFromCampaignId?: string;
+}
+
+export interface PreBindSessionError {
+  ok: false;
+  reason: 'missing_conversation' | 'campaign_not_found' | 'no_branch' | 'already_injected';
+  existingCampaignId?: string;
+}
+
+function claimOrCreateBranchForConversation(params: {
   store: TavernStore;
+  campaign: CampaignMeta;
   conversationId?: string;
-  transcriptPath?: string;
-  campaignId?: string;
-  branchId?: string;
-}): Promise<BindSessionResult | null> {
-  const { store, conversationId, transcriptPath, campaignId, branchId: explicitBranchId } = params;
-  const cfg = store.getConfig();
-  const targetCampId = (campaignId || cfg.activeCampaignId || '').trim();
-  if (!targetCampId) return null;
-
-  let campaign = store.getCampaign(targetCampId);
-  if (!campaign) return null;
-
+  explicitBranchId?: string;
+}): CampaignBranch | null {
+  const { store, campaign, conversationId, explicitBranchId } = params;
   const branches = store.ensureBranches(campaign.id);
   let targetBranch: CampaignBranch | null = null;
 
@@ -56,7 +54,7 @@ export async function bindConversationAndBuildSessionStart(params: {
   // 1. Claim an unbound pending next branch if present
   if (!targetBranch && campaign.pendingNextBranchId) {
     const pending = branches.find(
-      (b) => b.id === campaign!.pendingNextBranchId && !b.conversationId,
+      (b) => b.id === campaign.pendingNextBranchId && !b.conversationId,
     );
     if (pending) targetBranch = pending;
   }
@@ -105,6 +103,140 @@ export async function bindConversationAndBuildSessionStart(params: {
       }
     }
   }
+
+  return targetBranch;
+}
+
+/**
+ * Silently bind a foreground `/rp`-anchored conversation to a campaign from the right sidebar
+ * WITHOUT spamming any slash command into chat. Static character card / preset / worldbook
+ * injection runs lazily on the user's first message (`sessionInjected: false -> true`), so the
+ * player can still switch cards, greetings, persona, worldbooks, or OOC mode freely before Turn 1.
+ */
+export function preBindConversationToCampaign(params: {
+  store: TavernStore;
+  conversationId: string;
+  transcriptPath?: string;
+  campaignId: string;
+  branchId?: string;
+}): PreBindSessionResult | PreBindSessionError {
+  const { store, conversationId, transcriptPath, campaignId, branchId: explicitBranchId } = params;
+  const convId = conversationId.trim();
+  if (!convId) return { ok: false, reason: 'missing_conversation' };
+
+  let campaign = store.getCampaign(campaignId);
+  if (!campaign) return { ok: false, reason: 'campaign_not_found' };
+
+  const cfg = store.getConfig();
+  const state = store.getHookState();
+  const existing = state.conversations[convId];
+  let reboundFromCampaignId: string | undefined;
+
+  if (existing?.campaignId && existing.campaignId !== campaign.id) {
+    // Never mix two character cards into an already-injected LLM conversation!
+    if (existing.sessionInjected !== false) {
+      return {
+        ok: false,
+        reason: 'already_injected',
+        existingCampaignId: existing.campaignId,
+      };
+    }
+    // Pre-Turn-1 re-bind: cleanly detach this unused conversationId from the previous campaign's branch
+    const prevCamp = store.getCampaign(existing.campaignId);
+    if (prevCamp) {
+      const prevBr = store.findBranchByConversation(prevCamp.id, convId);
+      if (prevBr) {
+        store.saveBranch(prevCamp.id, {
+          ...prevBr,
+          conversationId: undefined,
+        });
+      }
+    }
+    reboundFromCampaignId = existing.campaignId;
+  }
+
+  let targetBranch = claimOrCreateBranchForConversation({
+    store,
+    campaign,
+    conversationId: convId,
+    explicitBranchId,
+  });
+  if (!targetBranch) return { ok: false, reason: 'no_branch' };
+
+  const effTranscriptPath = transcriptPath || existing?.transcriptPath || targetBranch.transcriptPath;
+  targetBranch = store.saveBranch(campaign.id, {
+    ...targetBranch,
+    conversationId: convId,
+    ...(effTranscriptPath ? { transcriptPath: effTranscriptPath } : {}),
+  });
+  campaign = store.saveCampaign({
+    ...campaign,
+    activeBranchId: targetBranch.id,
+    ...(campaign.pendingNextBranchId === targetBranch.id
+      ? { pendingNextBranchId: undefined }
+      : {}),
+  });
+  if (cfg.activeCampaignId !== campaign.id) {
+    store.saveConfig({ activeCampaignId: campaign.id });
+  }
+
+  const effectiveArc = targetBranch.arcNumber ?? campaign.arcNumber;
+  const now = new Date().toISOString();
+  state.conversations[convId] = {
+    campaignId: campaign.id,
+    arcNumber: effectiveArc,
+    injectedLoreUids: existing?.campaignId === campaign.id ? existing.injectedLoreUids || {} : {},
+    triggeredLoreLog: existing?.campaignId === campaign.id ? existing.triggeredLoreLog || [] : [],
+    turnCounter: existing?.campaignId === campaign.id ? existing.turnCounter || 0 : 0,
+    lastInjectedAt: now,
+    ...(effTranscriptPath ? { transcriptPath: effTranscriptPath } : {}),
+    sessionInjected: existing?.campaignId === campaign.id ? existing.sessionInjected ?? false : false,
+    sessionAnchored: true,
+  };
+  store.saveHookState(state);
+  store.upsertCampaignSession(campaign.id, {
+    conversationId: convId,
+    arcNumber: effectiveArc,
+    transcriptPath: effTranscriptPath,
+    isFork: targetBranch.kind === 'fork',
+  });
+  store.saveActiveTurnContext({
+    conversationId: convId,
+    campaignId: campaign.id,
+    branchId: targetBranch.id,
+    arcNumber: effectiveArc,
+    transcriptPath: effTranscriptPath,
+    updatedAt: now,
+  });
+
+  return { ok: true, campaign, branch: targetBranch, reboundFromCampaignId };
+}
+
+/**
+ * Bind a brand-new (or lazy-load standby / silently pre-bound) Antigravity conversation to a
+ * campaign branch and build the one-shot static startup bundle + `#0` opening card.
+ */
+export async function bindConversationAndBuildSessionStart(params: {
+  store: TavernStore;
+  conversationId?: string;
+  transcriptPath?: string;
+  campaignId?: string;
+  branchId?: string;
+}): Promise<BindSessionResult | null> {
+  const { store, conversationId, transcriptPath, campaignId, branchId: explicitBranchId } = params;
+  const cfg = store.getConfig();
+  const targetCampId = (campaignId || cfg.activeCampaignId || '').trim();
+  if (!targetCampId) return null;
+
+  let campaign = store.getCampaign(targetCampId);
+  if (!campaign) return null;
+
+  let targetBranch = claimOrCreateBranchForConversation({
+    store,
+    campaign,
+    conversationId,
+    explicitBranchId,
+  });
 
   if (!targetBranch) return null;
 
@@ -178,6 +310,7 @@ export async function bindConversationAndBuildSessionStart(params: {
 
   if (conversationId) {
     const state = store.getHookState();
+    const prevConv = state.conversations[conversationId];
     const injectedLoreUids: Record<string, number> = {};
     for (const k of built.constantKeys) injectedLoreUids[k] = 0;
     state.conversations[conversationId] = {
@@ -188,6 +321,8 @@ export async function bindConversationAndBuildSessionStart(params: {
       turnCounter: 0,
       lastInjectedAt: new Date().toISOString(),
       ...(transcriptPath ? { transcriptPath } : {}),
+      sessionInjected: true,
+      ...(prevConv?.sessionAnchored ? { sessionAnchored: true } : {}),
     };
     store.saveHookState(state);
     store.upsertCampaignSession(campaign.id, {

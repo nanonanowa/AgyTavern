@@ -80,28 +80,140 @@ export async function runPreInvocation(
   // Strip leading host quote/mention chips (e.g. `@[Quote]/ooc ...`) when matching slash commands
   const cmdInput = stripLeadingMentionsForCommand(input);
 
-  // 1. Local zero-model workspace lazy-load wakeup command: /rp or /rp-open
-  if (/^\/(rp|rp-open)$/i.test(cmdInput)) {
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown:
-                '✦ **AgyTavern 插件已唤醒** — 现在可以点击右侧 `+ → Plugins → AgyTavern` 选好角色卡并点 **「▶ 在当前对话启动本剧目」**，或直接发送 `/rp-start` 立刻开演。',
-            },
-          },
-        },
-      ],
-      terminationBehavior: 'terminate',
-    };
-  }
-
-  // 2. Explicit session start command: /rp-start [campaignId] [optional first action]
-  // Strictly allowed ONLY in brand-new empty conversations (or 1-turn rp-director standby wakeups).
+  // 1. Unified `/rp` entrypoint: opens/syncs the right AgyTavern sidebar and injects a lightweight
+  // `#0` inline session anchor card in new (or unanchored 0-floor) conversations!
   let startupInjectSteps: HookInjectStep[] = [];
   let effectiveStartAction: string | null = null;
+  const rpCmdMatch = cmdInput.match(/^\/(rp|rp-open)(?:\s+([\s\S]*))?$/i);
+  const hasRpSlashChip = /\/rp\s+is a \[Slash Command\]:/i.test(rawInput);
+  if (rpCmdMatch || hasRpSlashChip) {
+    const rpArgRaw = (rpCmdMatch ? rpCmdMatch[2] || '' : cmdInput).trim();
+    const existingBound = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: payload.conversationId,
+      transcriptPath: payload.transcriptPath,
+      hookState: state,
+      allowFallback: false,
+    });
+
+    if (existingBound) {
+      const nowIso = new Date().toISOString();
+      const convId = payload.conversationId || 'default';
+      if (payload.conversationId) {
+        store.saveActiveTurnContext({
+          conversationId: payload.conversationId,
+          campaignId: existingBound.campaign.id,
+          branchId: existingBound.branch.id,
+          arcNumber: existingBound.branch.arcNumber,
+          transcriptPath: payload.transcriptPath || existingBound.branch.transcriptPath,
+          updatedAt: nowIso,
+        });
+      }
+      const prevConv = state.conversations[convId];
+      if (prevConv) {
+        prevConv.lastTurnExpectCommit = false;
+        prevConv.lastTurnWasOoc = true;
+        prevConv.lastInjectedAt = nowIso;
+        store.saveHookState(state);
+      }
+      const { currentArcTurns, priorArcTurns } = getBranchAncestryTurns({
+        store,
+        campaign: existingBound.campaign,
+        branch: existingBound.branch,
+      });
+      const needsAnchor =
+        !prevConv?.sessionAnchored && currentArcTurns.length === 0 && priorArcTurns.length === 0;
+      const instr = needsAnchor
+        ? `[AgyTavern · /rp 唤起指令（必守）] 本对话已绑定剧目「${existingBound.campaign.name}」（${existingBound.branch.label}）。请立即并行调用 mcp_agy-tavern_agy-tavern_rp_open_reader 与 mcp_agy-tavern_agy-tavern_rp_session_anchor（均无需参数）打开右侧侧边栏并补挂 #0 会话锚点卡；调用完成后仅输出单个 ✦ 结束，严禁输出任何多余文字或剧情。`
+        : `[AgyTavern · /rp 唤起指令（必守）] 本对话已绑定剧目「${existingBound.campaign.name}」（${existingBound.branch.label}）。请立即调用一次 mcp_agy-tavern_agy-tavern_rp_open_reader（无需参数）打开并同步右侧 AgyTavern 侧边栏；调用完成后仅输出单个 ✦ 结束，严禁输出任何多余文字或剧情。`;
+      return {
+        injectSteps: [{ systemMessage: { systemMessage: instr } }],
+        terminationBehavior: '',
+      };
+    }
+
+    const eligibility = inspectTranscriptForStartEligibility(
+      payload.transcriptPath,
+      payload.conversationId,
+    );
+
+    if (rpArgRaw) {
+      const parsed = parseRpStartArgs(rpArgRaw, store);
+      if (parsed.campaignId) {
+        if (!eligibility.eligible) {
+          return {
+            injectSteps: [
+              {
+                systemMessage: {
+                  systemMessage: '',
+                  metadata: {
+                    user_markdown:
+                      '⚠️ **仅支持在全新空白对话中绑定剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **+ New Conversation** 新建空白对话，发送 `/rp` 后在右侧侧边栏选卡启动。',
+                  },
+                },
+              },
+            ],
+            terminationBehavior: 'terminate',
+          };
+        }
+        const bound = await bindConversationAndBuildSessionStart({
+          store,
+          conversationId: payload.conversationId,
+          transcriptPath: payload.transcriptPath,
+          campaignId: parsed.campaignId,
+        });
+        if (bound) {
+          if (!parsed.firstAction) {
+            const stAfter = store.getHookState();
+            const cKey = payload.conversationId || 'default';
+            if (stAfter.conversations[cKey]) {
+              stAfter.conversations[cKey].lastTurnExpectCommit = false;
+              stAfter.conversations[cKey].lastTurnWasOoc = true;
+              store.saveHookState(stAfter);
+            }
+            return {
+              injectSteps: [
+                ...bound.injectSteps,
+                {
+                  systemMessage: {
+                    systemMessage:
+                      '[AgyTavern · /rp 启动指令（必守）] 剧目已绑定并注入就绪。请立即并行调用 mcp_agy-tavern_agy-tavern_rp_open_reader 与 mcp_agy-tavern_agy-tavern_rp_session_anchor（均无需参数）打开右侧 AgyTavern 侧边栏并挂载本对话的 #0 会话锚点卡；调用完成后仅输出单个 ✦ 结束，严禁输出正文、复述开场白或额外解释。',
+                  },
+                },
+              ],
+              terminationBehavior: '',
+            };
+          }
+          startupInjectSteps = bound.injectSteps;
+          effectiveStartAction = parsed.firstAction;
+        }
+      }
+    }
+
+    if (startupInjectSteps.length === 0) {
+      if (payload.conversationId) {
+        store.saveActiveTurnContext({
+          conversationId: payload.conversationId,
+          campaignId: '',
+          branchId: '',
+          arcNumber: 1,
+          transcriptPath: payload.transcriptPath,
+          updatedAt: new Date().toISOString(),
+          eligibleForBind: eligibility.eligible,
+        });
+      }
+      const instr = eligibility.eligible
+        ? '[AgyTavern · /rp 唤起指令（必守）] 请忽略未绑定待命守卫，立即并行调用两个 MCP 工具：1) mcp_agy-tavern_agy-tavern_rp_open_reader（无参数，打开右侧 AgyTavern 侧边栏）；2) mcp_agy-tavern_agy-tavern_rp_session_anchor（无参数，为当前全新对话挂载 #0 会话锚点卡以便直接在右侧选卡静音绑定）。工具返回后仅输出单个 ✦ 结束，严禁输出任何解释、开场白或剧情。'
+        : '[AgyTavern · /rp 唤起指令（必守）] 当前对话已有其他聊天记录，请仅调用一次 mcp_agy-tavern_agy-tavern_rp_open_reader（无参数）打开右侧 AgyTavern 侧边栏（不要调用 rp_session_anchor 或 rp_commit_turn），工具返回后仅输出单个 ✦ 结束。';
+      return {
+        injectSteps: [{ systemMessage: { systemMessage: instr } }],
+        terminationBehavior: '',
+      };
+    }
+  }
+
+  // 2. Legacy backward-compatible alias: /rp-start [campaignId] [optional first action]
+  // Strictly allowed ONLY in brand-new empty conversations (or 1-turn rp-director standby wakeups).
   const rpStartMatch = cmdInput.match(/^\/rp-start(?:\s+([\s\S]*))?$/i);
   if (rpStartMatch) {
     const existingBound = resolveOrRegisterConversationBranch({
@@ -385,6 +497,31 @@ export async function runPreInvocation(
     lastInjectedAt: new Date().toISOString(),
     ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
   };
+
+  // Lazy one-shot static bundle injection for conversations silently pre-bound from the right sidebar
+  // (after `/rp` mounted a `#0` anchor card): injects the latest card/preset/worldbooks/persona/greeting
+  // right before the player's first real message (whether OOC discussion or Theater Turn #1)!
+  if (convState.sessionInjected === false && startupInjectSteps.length === 0) {
+    const lazyBound = await bindConversationAndBuildSessionStart({
+      store,
+      conversationId: payload.conversationId,
+      transcriptPath: payload.transcriptPath,
+      campaignId: campaign.id,
+      branchId: branch.id,
+    });
+    if (lazyBound) {
+      startupInjectSteps = lazyBound.injectSteps.filter((st) =>
+        Boolean(st.systemMessage.systemMessage.trim()),
+      );
+      const refreshedState = store.getHookState();
+      if (refreshedState.conversations[convId]) {
+        Object.assign(convState, refreshedState.conversations[convId]);
+        freshState.conversations[convId] = convState;
+      }
+      campaign = lazyBound.campaign;
+      branch = lazyBound.branch;
+    }
+  }
 
   // Compute branch-isolated turns strictly for THIS branch (Fork / Revert aware across all arcs!)
   const { currentArcTurns: arcTurns, priorArcTurns } = getBranchAncestryTurns({
@@ -740,6 +877,17 @@ export async function runPreInvocation(
     /(重写|改写|重来|重新写|重新生成|改一下|修改一下|微调一下|amend|修订|覆盖上一|前半段.*保留|从.*后面.*写|从.*开始.*重写)/i.test(
       effectiveUserInput,
     );
+  const extraPreBlocks = [...preProc.extraBlocks];
+  if (
+    (effectiveMode === 'chat' || isSingleTurnOoc) &&
+    arcTurns.length === 0 &&
+    priorArcTurns.length === 0 &&
+    !convState.sessionAnchored
+  ) {
+    extraPreBlocks.push(
+      '[会话锚点提示] 本分支处于 0 楼开演前 OOC 讨论且尚未挂载会话锚点；回复完本轮讨论后请顺手调用一次 `mcp_agy-tavern_agy-tavern_rp_session_anchor`（无参数、不会写入任何剧情楼层），以便右侧侧边栏自动识别并跟随本对话。',
+    );
+  }
   const tail = buildPreInvocationTail({
     campaign,
     card,
@@ -749,7 +897,7 @@ export async function runPreInvocation(
     recentTurns: arcTurns,
     alreadyInjectedKeys: alreadyInjected,
     estimatedArcTokens: estimatedTokens,
-    extraPreBlocks: preProc.extraBlocks,
+    extraPreBlocks,
     turnNum: nextTurnNum,
     outputMode: 'chat_inline',
     effectiveMode,

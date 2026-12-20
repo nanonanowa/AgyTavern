@@ -314,6 +314,8 @@ export interface ActiveTurnContext {
   updatedAt: string;
   /** When set by `/continue`, instructs rp_commit_turn to capture userMessage & prose starting from this step_index */
   captureFromStepIndex?: number;
+  /** Recorded by bare `/rp` on an unbound conversation so rp_session_anchor knows whether sidebar silent-bind is allowed */
+  eligibleForBind?: boolean;
 }
 
 export interface ExtensionSlashCommandSpec {
@@ -443,6 +445,13 @@ export interface HookRuntimeState {
       lastTurnWasOoc?: boolean;
       /** Anchor step_index of an uncommitted theater turn being resumed via /continue */
       pendingUserStepIndex?: number;
+      /**
+       * False when silently pre-bound from the right sidebar before the first user turn;
+       * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.
+       */
+      sessionInjected?: boolean;
+      /** True once an inline `#0` rp_session_anchor card has been mounted in this conversation */
+      sessionAnchored?: boolean;
     }
   >;
 }

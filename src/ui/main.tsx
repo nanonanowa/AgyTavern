@@ -146,9 +146,12 @@ function AgyTavernApp() {
   const becameVisibleAtRef = useRef<number>(Date.now());
   const userPinnedBranchRef = useRef<boolean>(false);
   const manualStandbyRef = useRef<boolean>(false);
+  const manualStandbyAtRef = useRef<number>(0);
+  const leaseBoundCampIdRef = useRef<string>('');
   const lastSeenTurnAtRef = useRef<string>('');
   const lastSeenForkAtRef = useRef<string>('');
   const lastSeenBeaconAtRef = useRef<string>('');
+  const lastSeenBlurAtRef = useRef<string>('');
   const snappingRef = useRef<boolean>(false);
 
   const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
@@ -343,20 +346,29 @@ function AgyTavernApp() {
         if (nextCampId) {
           manualStandbyRef.current = false;
           viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
+          leaseBoundCampIdRef.current =
+            next.foregroundPresence?.source === 'lease' &&
+            next.foregroundPresence.campaignId === nextCampId
+              ? nextCampId
+              : '';
         } else {
+          leaseBoundCampIdRef.current = '';
           viewCtxRef.current = {
             campaignId: manualStandbyRef.current ? '__none__' : '',
             branchId: '',
           };
         }
+        if (next.turnBlurEvent?.updatedAt) {
+          lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
+        }
         if (nextCampId) {
-          if (next.liveTurnEvent?.updatedAt && !lastSeenTurnAtRef.current) {
+          if (next.liveTurnEvent?.updatedAt) {
             lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
           }
-          if (next.freshForkEvent?.updatedAt && !lastSeenForkAtRef.current) {
+          if (next.freshForkEvent?.updatedAt) {
             lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
           }
-          if (next.turnBeaconEvent?.updatedAt && !lastSeenBeaconAtRef.current) {
+          if (next.turnBeaconEvent?.updatedAt) {
             lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
           }
         }
@@ -368,17 +380,34 @@ function AgyTavernApp() {
         if (!curView.campaignId && nextCampId) {
           manualStandbyRef.current = false;
           viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
+          leaseBoundCampIdRef.current =
+            next.foregroundPresence?.source === 'lease' &&
+            next.foregroundPresence.campaignId === nextCampId
+              ? nextCampId
+              : '';
           if (next.turnBeaconEvent?.updatedAt) {
             lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
           }
           if (next.liveTurnEvent?.updatedAt) {
             lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
           }
+          if (next.turnBlurEvent?.updatedAt) {
+            lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
+          }
         } else {
+          if (
+            !inStandby &&
+            next.foregroundPresence?.source === 'lease' &&
+            next.foregroundPresence.campaignId === curView.campaignId
+          ) {
+            leaseBoundCampIdRef.current = curView.campaignId;
+          }
+
           // On cold app startup / freshly opened side pane (<15s), allow a wider window for sibling turn-bar mount/resize beacons;
           // once an unbound standby tab sits idle, only react to events occurring after visibility.
           const liveWindowMs = inStandby ? (isFreshMount ? 20_000 : 1_500) : 15_000;
           const beaconWindowMs = inStandby ? (isFreshMount ? 15_000 : 2_500) : 15_000;
+          const minAllowedMs = manualStandbyRef.current ? manualStandbyAtRef.current : 0;
 
           // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
           if (
@@ -389,7 +418,7 @@ function AgyTavernApp() {
             const evMs = Date.parse(next.liveTurnEvent.updatedAt);
             if (
               Number.isFinite(evMs) &&
-              evMs >= becameVisAt - liveWindowMs &&
+              evMs >= Math.max(becameVisAt - liveWindowMs, minAllowedMs) &&
               (next.liveTurnEvent.branchId !== curView.branchId ||
                 next.liveTurnEvent.campaignId !== curView.campaignId)
             ) {
@@ -407,7 +436,8 @@ function AgyTavernApp() {
             const evMs = Date.parse(next.freshForkEvent.updatedAt);
             const isFreshFrame =
               !inStandby && Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
-            const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 1_000;
+            const happenedWhileVisible =
+              Number.isFinite(evMs) && evMs >= Math.max(becameVisAt - 1_000, minAllowedMs);
             if (
               (isFreshFrame || happenedWhileVisible) &&
               (next.freshForkEvent.branchId !== curView.branchId ||
@@ -437,13 +467,55 @@ function AgyTavernApp() {
               !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
             if (
               Number.isFinite(evMs) &&
-              evMs >= becameVisAt - beaconWindowMs &&
+              evMs >= Math.max(becameVisAt - beaconWindowMs, minAllowedMs) &&
               !blockedBySameArcScrollUp &&
               (isDifferentCampaign || isDifferentBranch)
             ) {
               snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
               return;
             }
+          }
+
+          // Layer 2b: Foreground RP conversation left screen (`+ New Conversation` or non-RP coding chat)
+          // Covers both instant `blur`/`onteardown` AND unmounted-iframe lease TTL expiration while never
+          // kicking out manual `浏览` previews (where `leaseBoundCampIdRef` is empty)!
+          if (
+            !inStandby &&
+            leaseBoundCampIdRef.current === curView.campaignId &&
+            !next.foregroundPresence &&
+            !snappingRef.current
+          ) {
+            if (next.turnBlurEvent?.updatedAt) {
+              lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
+            }
+            snappingRef.current = true;
+            window.setTimeout(() => {
+              const app = appRef.current;
+              if (!app) {
+                snappingRef.current = false;
+                return;
+              }
+              app
+                .callServerTool({
+                  name: 'rp_app_dispatch',
+                  arguments: { action: 'get_state', payload: { standby: true } },
+                })
+                .then((res) => {
+                  const sc = (res as McpToolResult)?.structuredContent;
+                  if (isStudioState(sc)) {
+                    if (!sc.activeCampaign) {
+                      leaseBoundCampIdRef.current = '';
+                      viewCtxRef.current = { campaignId: '', branchId: '' };
+                    }
+                    applyIncomingState(sc, false);
+                  }
+                })
+                .catch(() => {})
+                .finally(() => {
+                  snappingRef.current = false;
+                });
+            }, 280);
+            return;
           }
         }
       }
@@ -471,6 +543,9 @@ function AgyTavernApp() {
         activeBr: nextBranchId,
         activeBrLabel: next.activeBranch?.label || '',
         liveTurnBr: next.liveTurnEvent?.branchId || '',
+        fgConv: next.foregroundConversation
+          ? `${next.foregroundConversation.conversationId}:${next.foregroundConversation.campaignId}:${next.foregroundConversation.bindable ? 1 : 0}:${next.foregroundConversation.sessionInjected ? 1 : 0}`
+          : '',
         branchSort: next.config?.branchSortOrder || 'recent',
         cardSort: next.config?.cardSortOrder || 'recent',
         campsSig: (next.campaigns || [])
@@ -670,7 +745,7 @@ function AgyTavernApp() {
             try {
               const res = (await app.callServerTool({
                 name: 'rp_app_dispatch',
-                arguments: { action: 'get_state', payload: {} },
+                arguments: { action: 'get_state', payload: { standby: true } },
               })) as McpToolResult;
               const sc = res?.structuredContent;
               if (isStudioState(sc)) applyIncomingState(sc);
@@ -709,7 +784,7 @@ function AgyTavernApp() {
           arguments: {
             action: 'get_state',
             payload: {
-              ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
+              ...(curView.campaignId ? { campaignId: curView.campaignId } : { standby: true }),
               ...(curView.branchId ? { branchId: curView.branchId } : {}),
               ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
               omitCardListAvatars: true,
@@ -736,13 +811,16 @@ function AgyTavernApp() {
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    // Rapid post-mount checks (180ms, 600ms) so a sibling turn-bar resize/mount beacon aligns immediately
+    // Rapid post-mount checks (180ms, 600ms, 1400ms) so a sibling turn-bar lease/mount/resize beacon snaps immediately
     const fastTimer1 = window.setTimeout(() => {
-      void pollOnce();
+      if (!viewCtxRef.current.campaignId) void pollOnce();
     }, 180);
     const fastTimer2 = window.setTimeout(() => {
-      void pollOnce();
+      if (!viewCtxRef.current.campaignId) void pollOnce();
     }, 600);
+    const fastTimer3 = window.setTimeout(() => {
+      if (!viewCtxRef.current.campaignId) void pollOnce();
+    }, 1400);
     const timer = window.setInterval(() => {
       void pollOnce();
     }, 2500);
@@ -751,6 +829,7 @@ function AgyTavernApp() {
       if (visTimer !== undefined) window.clearTimeout(visTimer);
       window.clearTimeout(fastTimer1);
       window.clearTimeout(fastTimer2);
+      window.clearTimeout(fastTimer3);
       window.clearInterval(timer);
     };
   }, [connected, applyIncomingState]);
@@ -1738,12 +1817,14 @@ function AgyTavernApp() {
                   callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
                 } else {
                   manualStandbyRef.current = true;
+                  manualStandbyAtRef.current = Date.now();
+                  leaseBoundCampIdRef.current = '';
                   viewCtxRef.current = { campaignId: '__none__', branchId: '' };
-                  callTool('rp_app_get_state', { campaignId: '__none__' });
+                  callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
                 }
               }}
             >
-              <option value="">— 选卡 / 开新局大厅 —</option>
+              <option value="">— 未选中剧目（待机）—</option>
               {campaignsByCard
                 .filter((g) => g.runs.length > 0)
                 .map((g) => (
@@ -1912,10 +1993,16 @@ function AgyTavernApp() {
                   <div className="panel-section onboarding-card">
                     <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                       <h3 style={{ margin: 0, fontSize: 14.5 }}>✦ 当前对话未启用 AgyTavern</h3>
-                      <span className="tag">静默待机中</span>
+                      <span className="tag">
+                        {state.foregroundConversation?.bindable
+                          ? '✦ #0 锚点已就绪 · 点选即静音绑定'
+                          : '静默待机中'}
+                      </span>
                     </div>
                     <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.65 }}>
-                      本对话未选中任何角色卡或剧目，所有 RP 钩子 100% 静默（日常编程或使用 <code>rp-studio-editor</code> 完全无干扰）。要在本对话开玩，请选一张卡或剧目启动：
+                      {state.foregroundConversation?.bindable
+                        ? '左侧新对话已通过 /rp 挂载 #0 锚点：直接选一张角色卡点「▶ 新开并启动」或「💬 筹备」（或启动旧存档）即可静音绑定，开局前随时可改设定。'
+                        : '本对话未选中任何角色卡或剧目，所有 RP 钩子 100% 静默（日常编程或使用 rp-studio-editor 完全无干扰）。在左侧新对话发 /rp 或直接在下方选卡启动：'}
                     </p>
 
                     {state.cards.length > 0 && (
@@ -1948,6 +2035,28 @@ function AgyTavernApp() {
                                 <div className="row" style={{ gap: 5 }}>
                                   <button
                                     type="button"
+                                    className="btn sm"
+                                    disabled={busy || sendingChat}
+                                    title="新开一局并先进入 OOC 筹备讨论模式（适合建卡、商量开局与设定，不计入剧情楼层）"
+                                    onClick={async () => {
+                                      const res = await callTool('rp_app_update_campaign', {
+                                        action: 'create',
+                                        cardId: c.id,
+                                        name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
+                                        initialMode: 'chat',
+                                        bindToForeground: true,
+                                      });
+                                      const sc = res?.structuredContent as StudioState | undefined;
+                                      const created = sc?.activeCampaign;
+                                      if (created && !sc?.silentBound && canSendMessage) {
+                                        void sendToChat(`/rp ${created.id}`);
+                                      }
+                                    }}
+                                  >
+                                    💬 筹备
+                                  </button>
+                                  <button
+                                    type="button"
                                     className="btn sm primary"
                                     disabled={busy || sendingChat}
                                     onClick={async () => {
@@ -1955,11 +2064,13 @@ function AgyTavernApp() {
                                         action: 'create',
                                         cardId: c.id,
                                         name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
+                                        initialMode: 'theater',
+                                        bindToForeground: true,
                                       });
-                                      const created = (res?.structuredContent as StudioState | undefined)
-                                        ?.activeCampaign;
-                                      if (created && canSendMessage) {
-                                        void sendToChat(`/rp-start ${created.id}`);
+                                      const sc = res?.structuredContent as StudioState | undefined;
+                                      const created = sc?.activeCampaign;
+                                      if (created && !sc?.silentBound && canSendMessage) {
+                                        void sendToChat(`/rp ${created.id}`);
                                       }
                                     }}
                                   >
@@ -2017,11 +2128,15 @@ function AgyTavernApp() {
                                       disabled={busy || sendingChat}
                                       title="在当前空白对话中启动/续写此剧目"
                                       onClick={async () => {
-                                        await callTool('rp_app_update_campaign', {
+                                        const res = await callTool('rp_app_update_campaign', {
                                           action: 'switch',
                                           campaignId: r.id,
+                                          bindToForeground: true,
                                         });
-                                        void sendToChat(`/rp-start ${r.id}`);
+                                        const sc = res?.structuredContent as StudioState | undefined;
+                                        if (!sc?.silentBound) {
+                                          void sendToChat(`/rp ${r.id}`);
+                                        }
                                       }}
                                     >
                                       ▶ 启动
@@ -2907,43 +3022,81 @@ function AgyTavernApp() {
 
                   {(allReaderTurns.length === 0 || (canSendMessage && !state.activeBranch?.conversationId)) && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
-                      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                        <h3 style={{ margin: 0 }}>
-                          {allReaderTurns.length === 0
-                            ? '▶ 准备就绪：启动这一局'
-                            : '▶ 本剧目尚未绑定到当前对话（可在此续写）'}
-                        </h3>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          disabled={busy || sendingChat}
-                          onClick={() => {
-                            const startCmd = `/rp-start ${camp.id}`;
-                            if (canSendMessage) {
-                              void sendToChat(startCmd);
-                            } else {
-                              void copyText(
-                                startCmd,
-                                `已复制「${startCmd}」— 请新建空白对话、切到 rp-director 后粘贴发送`,
-                              );
-                            }
-                          }}
-                        >
-                          {canSendMessage ? '▶ 在当前对话启动本剧目' : '📋 复制启动命令'}
-                        </button>
-                      </div>
-                      <ol style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
-                        <li>确认上方开场白、世界书和预设已选好（新建对话默认静默，不会污染你的日常编程对话）。</li>
-                        <li>
-                          在左侧点击 <strong>New Conversation</strong> 开一条<strong>全新空白对话</strong>，把 Agent 切为 <strong><code>rp-director</code></strong>。
-                        </li>
-                        <li>
-                          点击上方 <strong>「▶ 在当前对话启动本剧目」</strong>（或在输入框发送 <code>/rp-start</code>）完成绑定并弹出 #0 开场白，随后即可正常游玩。
-                        </li>
-                        <li>
-                          常用命令：<code>/ooc 你的话</code>（场外讨论）、<code>/sessions</code>（分支跳转）、<code>/compact</code>（原位压缩并自动无损重注）。
-                        </li>
-                      </ol>
+                      {state.foregroundConversation?.campaignId === camp.id ? (
+                        <>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                            <h3 style={{ margin: 0 }}>
+                              ✦ 当前对话已就绪（{camp.mode === 'chat' ? '💬 OOC 筹备模式' : '🎭 剧场模式'}）
+                            </h3>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={busy}
+                              onClick={() =>
+                                callTool('rp_app_update_campaign', {
+                                  action: 'update',
+                                  mode: camp.mode === 'chat' ? 'theater' : 'chat',
+                                })
+                              }
+                            >
+                              {camp.mode === 'chat' ? '🎭 切回剧场开演' : '💬 先切 OOC 筹备'}
+                            </button>
+                          </div>
+                          <p style={{ margin: 0, fontSize: 13, color: 'var(--text-muted)', lineHeight: 1.7 }}>
+                            {state.foregroundConversation.sessionInjected
+                              ? '角色卡、预设与世界书已注入本对话；直接在左侧输入框继续 OOC 讨论或发送剧情行动即可。'
+                              : '本对话已静音绑定本剧目：发出首句消息前你仍可随时在此切开场白、改人设、换卡或切换剧场 / OOC；直接在左侧输入第一句话即可自动注卡开玩。'}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                            <h3 style={{ margin: 0 }}>
+                              {allReaderTurns.length === 0
+                                ? '▶ 准备就绪：启动这一局'
+                                : '▶ 本剧目尚未绑定到当前对话（可在此续写）'}
+                            </h3>
+                            <button
+                              type="button"
+                              className="btn primary"
+                              disabled={busy || sendingChat}
+                              onClick={async () => {
+                                const startCmd = `/rp ${camp.id}`;
+                                if (canSendMessage) {
+                                  const res = await callTool('rp_app_update_campaign', {
+                                    action: 'switch',
+                                    campaignId: camp.id,
+                                    bindToForeground: true,
+                                  });
+                                  const sc = res?.structuredContent as StudioState | undefined;
+                                  if (!sc?.silentBound) {
+                                    void sendToChat(startCmd);
+                                  }
+                                } else {
+                                  void copyText(
+                                    startCmd,
+                                    `已复制「${startCmd}」— 请新建空白对话、切到 rp-director 后粘贴发送`,
+                                  );
+                                }
+                              }}
+                            >
+                              {canSendMessage ? '▶ 在当前对话启动本剧目' : '📋 复制启动命令'}
+                            </button>
+                          </div>
+                          <ol style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
+                            <li>确认上方开场白、世界书和预设已选好（新建对话默认静默，不会污染你的日常编程对话）。</li>
+                            <li>
+                              在左侧新建一条<strong>空白对话</strong>、把 Agent 切为 <strong><code>rp-director</code></strong>，发送 <code>/rp</code> 挂载锚点（或直接点上方 <strong>「▶ 在当前对话启动本剧目」</strong>）。
+                            </li>
+                            <li>
+                              开演前可切到顶栏 <strong>OOC</strong> 先聊建卡/设定，随时切回 <strong>剧场</strong> 开写第 #1 楼。
+                            </li>
+                            <li>
+                              常用命令：<code>/rp</code>（唤起/对齐侧栏）、<code>/ooc 你的话</code>（场外讨论）、<code>/continue</code>（断流补录）、<code>/sessions</code>（分支跳转）、<code>/compact</code>（原位压缩）。
+                            </li>
+                          </ol>
+                        </>
+                      )}
                     </div>
                   )}
 
