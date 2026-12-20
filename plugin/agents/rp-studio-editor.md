@@ -13,6 +13,7 @@ tools:
   - edit_file
   - write_file
   - run_command
+  - search_web
   - send_message
 ---
 
