@@ -18,6 +18,7 @@ description: >-
 3. **语义适配**：
    - **HTML + CSS 状态栏**：将纯样式美化提取到角色卡的 `customCss: { shared, sidebar, turnBar }`，将状态栏指令映射为输出到 `rp_commit_turn.panels`（支持独立 Shadow DOM HTML 渲染）。
    - **MVU / `tavern_helper` 变量逻辑**：若原卡依赖 JS 更新变量，可把变量表说明干净写入 `systemPrompt` / `postHistoryInstructions` 或配套预设的 `.processor.mjs` 中读写分支级 `vars.json`，避免孤立的酒馆前端 `<script>` 标签失效。
+   - **清理旧回合 XML 外壳标签（必查）**：全面检查 `system_prompt.md`、`post_history.md`、`first_message.md`、`alternate_greetings/*.md` 与 `lore/*.md`（尤其是常驻规则词条），凡是要求每轮输出 `<game>`、`<options><option>...</option></options>`、`<comment>`、`<summary>` 等旧酒馆 XML 外壳标签的指令，必须统一改写为**主对话框流式输出纯净正文 + 同一次响应内调用 `rp_commit_turn` 提交 `options` / `comment` / `panels` / `summary` 参数**（开场白末尾若附带初始行动建议，改用清晰的 Markdown 列表展示，避免把 `<options>` 标签作为错误 few-shot 样本注入 `#0 开场白`），防止与 `PreInvocation` 流式锚点产生指令冲突。
    - **内嵌世界书审计**：检查常驻/关键词/递归配置，清理与外挂世界书重复或冲突的词条。
 4. **原子落盘、Diff 审阅与校验**：
    - 新卡导入：若源文件是 PNG，保留立绘（写入 `data/cards/<id>/avatar.png` 并纳入该卡 `.git` 追踪），用 `node scripts/studio-cli.mjs save card /tmp/card-draft.json` 拆包落盘为多文件独立 Git 仓库（`meta.json`、`description.md`、`first_message.md`、`alternate_greetings/*.md`、`lore/*.md`、`scripts/post_regex.json`、`css/*.css`）；
