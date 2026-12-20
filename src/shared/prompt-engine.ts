@@ -503,7 +503,7 @@ export function buildPreInvocationTail(params: {
     );
   } else {
     ruleLines.push(
-      `[本轮锚点 · 持久 OOC 模式] 当前为持久 OOC 场外讨论模式（用户发送 \`/ooc off\` 或 \`/theater\` 可切回剧场）。请直接自然回复讨论，不要推进剧情正文，也不要调用 \`rp_commit_turn\`。`,
+      `[本轮锚点 · 持久 OOC 模式] 当前为持久 OOC 场外讨论模式（用户发送 \`/ooc off\` 或点击右侧/底栏「剧场」按钮可切回剧场）。请直接自然回复讨论，不要推进剧情正文，也不要调用 \`rp_commit_turn\`。`,
     );
   }
 

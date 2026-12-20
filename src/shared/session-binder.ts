@@ -7,7 +7,7 @@ import {
 } from './prompt-engine.js';
 import { runSessionStartProcessor } from './processor.js';
 import { listAvailableExtensions } from './extensions.js';
-import { buildBranchTreeSummaries } from './branch-engine.js';
+import { buildBranchTreeSummaries, formatBranchLabel } from './branch-engine.js';
 import type { CampaignBranch, CampaignMeta } from './types.js';
 
 export interface HookInjectStep {
@@ -30,8 +30,77 @@ export interface PreBindSessionResult {
 
 export interface PreBindSessionError {
   ok: false;
-  reason: 'missing_conversation' | 'campaign_not_found' | 'no_branch' | 'already_injected';
+  reason:
+    | 'missing_conversation'
+    | 'campaign_not_found'
+    | 'no_branch'
+    | 'already_injected'
+    | 'campaign_already_bound';
   existingCampaignId?: string;
+  boundConversationId?: string;
+  boundBranchLabel?: string;
+}
+
+export type CampaignBindEligibility =
+  | { allowed: true }
+  | { allowed: false; boundConversationId: string; boundBranchLabel: string };
+
+/**
+ * Enforce 1-to-1 conversation <-> campaign tree binding:
+ * an existing campaign that is already bound to another conversation CANNOT be
+ * "started" again in a brand-new unrelated chat (to continue it, return to its
+ * bound conversation; to diverge from an earlier floor, use native Fork).
+ *
+ * Allowed cases:
+ * 1. Re-binding / idempotently touching the SAME conversationId.
+ * 2. A campaign with ZERO bound conversations across all branches (brand-new run,
+ *    imported SillyTavern `.jsonl` chat, or restored campaign backup bundle).
+ * 3. Legacy `/rp-compact` multi-arc handoff (`pendingNextBranchId` unbound or
+ *    `campaign.arcNumber > active.arcNumber`) for backward compatibility.
+ */
+export function checkCampaignBindEligibility(
+  store: TavernStore,
+  campaign: CampaignMeta,
+  conversationId?: string,
+): CampaignBindEligibility {
+  const convId = (conversationId || '').trim();
+  if (!convId) return { allowed: true };
+
+  const branches = store.ensureBranches(campaign.id);
+  if (branches.some((b) => b.conversationId === convId)) {
+    return { allowed: true };
+  }
+
+  // Legacy multi-arc handoff compatibility
+  if (campaign.pendingNextBranchId) {
+    const pending = branches.find((b) => b.id === campaign.pendingNextBranchId);
+    if (pending && !pending.conversationId) {
+      return { allowed: true };
+    }
+  }
+  const active = store.getActiveBranch(campaign.id) || branches[branches.length - 1];
+  if (active && campaign.arcNumber > active.arcNumber) {
+    return { allowed: true };
+  }
+
+  const boundBranch =
+    (active?.conversationId && active.conversationId !== convId ? active : null) ||
+    [...branches].reverse().find((b) => Boolean(b.conversationId && b.conversationId !== convId)) ||
+    null;
+
+  if (boundBranch?.conversationId) {
+    return {
+      allowed: false,
+      boundConversationId: boundBranch.conversationId,
+      boundBranchLabel: formatBranchLabel(
+        boundBranch.label,
+        boundBranch.arcNumber,
+        campaign.arcNumber > 1 || boundBranch.arcNumber > 1,
+      ),
+    };
+  }
+
+  return { allowed: true };
 }
 
 function claimOrCreateBranchForConversation(params: {
@@ -86,7 +155,10 @@ function claimOrCreateBranchForConversation(params: {
           const newId = `br_new_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
           targetBranch = store.saveBranch(campaign.id, {
             id: newId,
-            label: `🌿 分支 ${siblingCount}（第 ${active.arcNumber} 段新开）`,
+            label:
+              active.arcNumber > 1
+                ? `🌿 分支 ${siblingCount}（第 ${active.arcNumber} 段新开）`
+                : `🌿 分支 ${siblingCount}`,
             arcNumber: active.arcNumber,
             kind: 'fork',
             parentBranchId: active.parentBranchId,
@@ -119,8 +191,21 @@ export function preBindConversationToCampaign(params: {
   transcriptPath?: string;
   campaignId: string;
   branchId?: string;
+  /**
+   * When switching cards BEFORE Turn 1 (`sessionInjected === false`), automatically delete
+   * the previous 0-floor ephemeral campaign shell if it has no turns, no archive, and no
+   * other bound conversations.
+   */
+  cleanupEphemeralPrev?: boolean;
 }): PreBindSessionResult | PreBindSessionError {
-  const { store, conversationId, transcriptPath, campaignId, branchId: explicitBranchId } = params;
+  const {
+    store,
+    conversationId,
+    transcriptPath,
+    campaignId,
+    branchId: explicitBranchId,
+    cleanupEphemeralPrev,
+  } = params;
   const convId = conversationId.trim();
   if (!convId) return { ok: false, reason: 'missing_conversation' };
 
@@ -130,6 +215,18 @@ export function preBindConversationToCampaign(params: {
   const cfg = store.getConfig();
   const state = store.getHookState();
   const existing = state.conversations[convId];
+
+  // Refuse binding an already-bound campaign into a different conversation
+  const bindElig = checkCampaignBindEligibility(store, campaign, convId);
+  if (!bindElig.allowed) {
+    return {
+      ok: false,
+      reason: 'campaign_already_bound',
+      boundConversationId: bindElig.boundConversationId,
+      boundBranchLabel: bindElig.boundBranchLabel,
+    };
+  }
+
   let reboundFromCampaignId: string | undefined;
 
   if (existing?.campaignId && existing.campaignId !== campaign.id) {
@@ -150,6 +247,18 @@ export function preBindConversationToCampaign(params: {
           ...prevBr,
           conversationId: undefined,
         });
+      }
+      if (cleanupEphemeralPrev) {
+        const remainingBound = store
+          .listBranches(prevCamp.id)
+          .some((b) => Boolean(b.conversationId));
+        const hasAnyTurns = store.countCampaignTurns(prevCamp.id) > 0;
+        const hasArchive =
+          Boolean(store.getArchive(prevCamp.id, prevBr?.id).trim()) ||
+          Boolean(store.getArchiveDraft(prevCamp.id, prevBr?.id).trim());
+        if (!remainingBound && !hasAnyTurns && !hasArchive) {
+          store.deleteCampaign(prevCamp.id);
+        }
       }
     }
     reboundFromCampaignId = existing.campaignId;
@@ -230,6 +339,9 @@ export async function bindConversationAndBuildSessionStart(params: {
 
   let campaign = store.getCampaign(targetCampId);
   if (!campaign) return null;
+
+  const bindElig = checkCampaignBindEligibility(store, campaign, conversationId);
+  if (!bindElig.allowed) return null;
 
   let targetBranch = claimOrCreateBranchForConversation({
     store,
@@ -366,8 +478,13 @@ export async function bindConversationAndBuildSessionStart(params: {
       return m ? `${m.icon || '🧩'}${m.name}` : id;
     })
     .filter(Boolean);
+  const branchDisplay = formatBranchLabel(
+    targetBranch.label,
+    effectiveArc,
+    effectiveArc > 1 || (campaign.arcNumber || 1) > 1,
+  );
   const metaBadges = [
-    `剧目：**${campaign.name}**（${targetBranch.label || `第 ${effectiveArc} 段`}）`,
+    `剧目：**${campaign.name}**（${branchDisplay}）`,
     preset ? `预设：${preset.name}` : '',
     worldbooks.length > 0 ? `世界书：${worldbooks.length} 本` : '',
     activeExtLabels.length > 0 ? `扩展：${activeExtLabels.join(' / ')}` : '',

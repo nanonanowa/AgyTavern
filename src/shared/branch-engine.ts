@@ -226,8 +226,12 @@ function registerForkBranchFromTranscript(params: {
   const splitFloor = forkHead?.floor ?? parentBranch.forkedFromFloor ?? 0;
   const label =
     splitFloor > 0
-      ? `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉 · 第 ${header.arcNumber} 段）`
-      : `🌿 分支 ${forkCount}（第 ${header.arcNumber} 段）`;
+      ? header.arcNumber > 1
+        ? `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉 · 第 ${header.arcNumber} 段）`
+        : `🌿 分支 ${forkCount}（自 #${splitFloor} 分叉）`
+      : header.arcNumber > 1
+        ? `🌿 分支 ${forkCount}（第 ${header.arcNumber} 段）`
+        : `🌿 分支 ${forkCount}`;
 
   const forkBranchId = `br_fork_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
   const now = new Date().toISOString();
@@ -701,6 +705,27 @@ export function buildBranchTreeSummaries(params: {
   return ordered;
 }
 
+/**
+ * Normalize legacy `/rp-compact`-era branch labels on single-arc campaigns so users
+ * don't see confusing `· 第 1 段` suffixes everywhere while preserving legacy multi-arc
+ * (`第 2 段+`) labels and custom user-renamed branch names.
+ */
+export function formatBranchLabel(
+  label?: string,
+  arcNumber = 1,
+  hasMultiArc = false,
+): string {
+  const raw = (label || '').trim();
+  const multi = hasMultiArc || arcNumber > 1;
+  if (!raw) return multi ? `主线 · 第 ${arcNumber} 段` : '主线';
+  if (multi) return raw;
+  const cleaned = raw
+    .replace(/\s*·\s*第\s*1\s*段(?=\s*[）)]|$)/g, '')
+    .replace(/（\s*第\s*1\s*段(?:新开)?\s*）/g, '')
+    .trim();
+  return cleaned || '主线';
+}
+
 export function formatBranchTreeJumpMarkdown(params: {
   entries: Array<{
     campaign: CampaignMeta;
@@ -718,6 +743,8 @@ export function formatBranchTreeJumpMarkdown(params: {
   const lines: string[] = ['### 🌳 AgyTavern 剧目分支树与历史对话（点击直跳）', ''];
   for (const { campaign, cardName, branches } of nonEmpty) {
     lines.push(`#### ${campaign.name}（角色卡：${cardName}）`);
+    const hasMultiArc =
+      (campaign.arcNumber || 1) > 1 || branches.some((br) => (br.arcNumber || 1) > 1);
     for (const b of branches) {
       const indent = '  '.repeat(Math.min(4, b.depth));
       const floorSpan =
@@ -731,7 +758,8 @@ export function formatBranchTreeJumpMarkdown(params: {
       const pendingTag = b.isPendingNext && !b.conversationId ? ' · *(待新开对话续接)*' : '';
       const draftTag = b.hasDraft ? ' · 📝有压缩草案' : '';
       const hint = b.lastSummary ? ` — ${b.lastSummary}` : '';
-      const title = `${b.label}（${floorSpan} · ${b.totalUserTurns} 轮）`;
+      const displayLabel = formatBranchLabel(b.label, b.arcNumber, hasMultiArc);
+      const title = `${displayLabel}（${floorSpan} · ${b.totalUserTurns} 轮）`;
 
       if (b.conversationId) {
         lines.push(

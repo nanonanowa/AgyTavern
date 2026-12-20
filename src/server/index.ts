@@ -37,6 +37,7 @@ import {
 } from '../shared/telemetry.js';
 import {
   buildBranchTreeSummaries,
+  formatBranchLabel,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
   reconcileBranchVarsOnRevert,
@@ -305,17 +306,14 @@ const DEFAULT_PERSONA_ROLE_PROMPT = [
 
 const DEFAULT_THEATER_CONTRACT = [
   '【正文模式输出契约】',
-  '- 将完整主剧情正文写入 `rp_commit_turn` 的 `game` 字段（必填）。',
-  '- 可按当前预设与角色卡需求填写可选的 `tags`（顶部状态键值对）或 `panels`（结构化/折叠板块）。',
-  '- 如需提供快捷行动选项，可写入 `options` 数组；不需要则留空。',
-  '- 如需附带简短场外备注/留言，可写入 `comment` 字段；不需要则留空。',
+  '- 直接在主对话框逐字流式输出纯净自然排版的主剧情正文，严禁输出 `<game>` / `<options>` / `<comment>` 等旧 XML 外壳标签。',
+  '- 正文写完后在同一响应内调用 `rp_commit_turn` 提交元数据（无需重复传入 `game`），按需填写 `options` / `comment` / `tags` / `panels` / `status`。',
   '- 请把构思与推演留在原生内部思考块内，不要在正文中输出显式思考标签。',
 ].join('\n');
 
 const DEFAULT_CHAT_CONTRACT = [
   '【聊天 / OOC 模式输出契约】',
-  '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。',
-  '- 可以直接自然对话交流，或按需将重要共识通过 `rp_commit_turn`（`mode: "chat"`）留档。',
+  '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。请直接自然对话交流，不要推进剧情或调用 `rp_commit_turn`。',
 ].join('\n');
 
 function invalidateDataWarningsCache(): void {
@@ -653,37 +651,29 @@ function buildAnchorLiveStatus(
   }
   const floorCount = store.countCampaignTurns(camp.id);
   const convMeta = conversationId ? hookState.conversations?.[conversationId] : undefined;
+  const effArc = branch?.arcNumber || camp.arcNumber || 1;
+  const hasMultiArc = (camp.arcNumber || 1) > 1 || effArc > 1;
   return {
     bound: true,
     bindable: convMeta?.sessionInjected === false,
     campaignId: camp.id,
     campaignName: camp.name,
     branchId: branch?.id || '',
-    branchLabel: branch?.label || `第 ${camp.arcNumber} 段`,
-    arcNumber: branch?.arcNumber || camp.arcNumber || 1,
+    branchLabel: formatBranchLabel(branch?.label, effArc, hasMultiArc),
+    arcNumber: effArc,
     mode: camp.mode,
     floorCount,
     warnTokenK: camp.warnTokenK || 110,
   };
 }
 
-function trySilentBindForegroundConversation(
-  targetCampId: string,
-  opts?: { initialMode?: RpMode },
-): {
-  silentBound: boolean;
-  reason?: string;
-  campaign?: CampaignMeta;
-  branch?: CampaignBranch;
-} {
-  let camp = store.getCampaign(targetCampId);
-  if (!camp) return { silentBound: false, reason: 'campaign_not_found' };
-  if (opts?.initialMode && camp.mode !== opts.initialMode) {
-    camp = store.saveCampaign({ ...camp, mode: opts.initialMode });
-  }
-  const nowMs = Date.now();
+function getBindableForegroundConversation(nowMs = Date.now()): {
+  conversationId: string;
+  transcriptPath?: string;
+} | null {
   const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
   const activeTurnCtx = store.getActiveTurnContext();
+  const hookState = store.getHookState();
   let convId = '';
   let transcriptPath: string | undefined;
   let bindable = false;
@@ -704,27 +694,66 @@ function trySilentBindForegroundConversation(
     bindable = activeTurnCtx.eligibleForBind !== false;
   }
 
-  if (!convId || !bindable) {
-    return { silentBound: false, reason: convId ? 'not_bindable' : 'no_anchor' };
+  if (!convId || !bindable) return null;
+  const cMeta = hookState.conversations?.[convId];
+  if (cMeta?.campaignId && cMeta.sessionInjected !== false) return null;
+  return { conversationId: convId, transcriptPath };
+}
+
+function trySilentBindForegroundConversation(
+  targetCampId: string,
+  opts?: { initialMode?: RpMode; cleanupEphemeralPrev?: boolean },
+): {
+  silentBound: boolean;
+  reason?: string;
+  boundConversationId?: string;
+  reboundFromCampaignId?: string;
+  campaign?: CampaignMeta;
+  branch?: CampaignBranch;
+} {
+  let camp = store.getCampaign(targetCampId);
+  if (!camp) return { silentBound: false, reason: 'campaign_not_found' };
+  const nowMs = Date.now();
+  const fg = getBindableForegroundConversation(nowMs);
+  if (!fg) {
+    const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+    return { silentBound: false, reason: leader?.conversationId ? 'not_bindable' : 'no_anchor' };
   }
 
   const res = preBindConversationToCampaign({
     store,
-    conversationId: convId,
-    transcriptPath,
+    conversationId: fg.conversationId,
+    transcriptPath: fg.transcriptPath,
     campaignId: camp.id,
+    cleanupEphemeralPrev: opts?.cleanupEphemeralPrev,
   });
   if (!res.ok) {
-    return { silentBound: false, reason: res.reason };
+    return {
+      silentBound: false,
+      reason: res.reason,
+      boundConversationId: res.boundConversationId,
+    };
+  }
+  let boundCamp = res.campaign;
+  if (opts?.initialMode && boundCamp.mode !== opts.initialMode) {
+    boundCamp = store.saveCampaign({ ...boundCamp, mode: opts.initialMode });
+  }
+  if (res.reboundFromCampaignId && !store.getCampaign(res.reboundFromCampaignId)) {
+    foregroundLeaseTracker.clearCampaignLeases(res.reboundFromCampaignId);
   }
   foregroundLeaseTracker.rebindConversationLeases({
-    conversationId: convId,
-    campaignId: res.campaign.id,
+    conversationId: fg.conversationId,
+    campaignId: boundCamp.id,
     branchId: res.branch.id,
     label: res.branch.label,
     nowMs,
   });
-  return { silentBound: true, campaign: res.campaign, branch: res.branch };
+  return {
+    silentBound: true,
+    campaign: boundCamp,
+    branch: res.branch,
+    reboundFromCampaignId: res.reboundFromCampaignId,
+  };
 }
 
 function resolveCampaignAndBranchForApp(args: Record<string, unknown>): {
@@ -1050,9 +1079,14 @@ function buildStatePayload(
     let latest = c.updatedAt || c.createdAt || '';
     const hookTs = latestHookActivityByCamp.get(c.id);
     if (hookTs && hookTs > latest) latest = hookTs;
-    for (const br of store.listBranches(c.id)) {
+    const brList = store.listBranches(c.id);
+    let boundConversationId: string | undefined;
+    for (const br of brList) {
       const brTs = br.updatedAt || br.createdAt || '';
       if (brTs && brTs > latest) latest = brTs;
+      if (br.conversationId && (!boundConversationId || br.id === c.activeBranchId)) {
+        boundConversationId = br.conversationId;
+      }
     }
     if (activeCampaign && c.id === activeCampaign.id) {
       for (const b of branches) {
@@ -1062,6 +1096,8 @@ function buildStatePayload(
     return {
       ...c,
       turnCount: store.countCampaignTurns(c.id),
+      hasBoundConversation: Boolean(boundConversationId),
+      ...(boundConversationId ? { boundConversationId } : {}),
       lastActiveAt: latest || c.updatedAt,
     };
   });
@@ -1692,12 +1728,19 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_open_reader': {
         const state = buildStatePayload({ standby: true });
         const tab = args.tab === 'setup' ? 'setup' : 'reader';
+        const openBranchLabel = state.activeCampaign
+          ? formatBranchLabel(
+              state.activeBranch?.label,
+              state.activeBranch?.arcNumber || state.activeCampaign.arcNumber,
+              (state.arcNumbers?.length || 0) > 1 || state.activeCampaign.arcNumber > 1,
+            )
+          : '';
         return {
           content: [
             {
               type: 'text',
               text: state.activeCampaign
-                ? `已打开 AgyTavern（剧目：${state.activeCampaign.name} · ${state.activeBranch?.label || `第 ${state.activeCampaign.arcNumber} 段`} · 当前模式：${state.activeCampaign.mode === 'chat' ? '聊天/OOC' : '剧场'}）。`
+                ? `已打开 AgyTavern（剧目：${state.activeCampaign.name} · ${openBranchLabel} · 当前模式：${state.activeCampaign.mode === 'chat' ? '聊天/OOC' : '剧场'}）。`
                 : '已打开 AgyTavern（当前对话处于未绑定待机状态；可在侧边栏选择角色卡或剧目启动）。',
             },
           ],
@@ -1762,8 +1805,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           (camp?.presetId ? store.getPreset(camp.presetId) : null) ||
           (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
         const floorCount = camp ? store.countCampaignTurns(camp.id) : 0;
+        const anchorEffArc = branch?.arcNumber || camp?.arcNumber || 1;
+        const anchorBranchLabel = camp
+          ? formatBranchLabel(
+              branch?.label,
+              anchorEffArc,
+              (camp.arcNumber || 1) > 1 || anchorEffArc > 1,
+            )
+          : '';
         const text = camp
-          ? `已挂载 AgyTavern 会话锚点（剧目：${camp.name} · ${branch?.label || `第 ${camp.arcNumber} 段`}）。`
+          ? `已挂载 AgyTavern 会话锚点（剧目：${camp.name} · ${anchorBranchLabel}）。`
           : '已挂载 AgyTavern 会话锚点（未绑定待机状态；请直接在右侧侧边栏选卡启动）。';
 
         return {
@@ -1777,7 +1828,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               turn: {
                 id: anchorTurnId,
                 floor: 0,
-                arc: branch?.arcNumber || camp?.arcNumber || 1,
+                arc: anchorEffArc,
                 mode: camp?.mode || 'theater',
                 options: [],
                 comment: '',
@@ -1786,9 +1837,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               },
               campaignId: camp?.id || '',
               campaignName: camp?.name || '',
-              arcNumber: branch?.arcNumber || camp?.arcNumber || 1,
+              arcNumber: anchorEffArc,
               branchId: branch?.id || '',
-              branchLabel: branch?.label || '',
+              branchLabel: anchorBranchLabel,
               outputMode: cfg.outputMode || 'chat_inline',
               estimatedArcTokens: 0,
               warnTokenK: camp?.warnTokenK || 110,
@@ -2089,7 +2140,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? liveTel.realContextTokens
             : estimateArcContextTokens(staticChars, [...liveTurns, turn], handoffTail);
 
-        const branchTag = branch.kind === 'fork' ? ` · ${branch.label}` : '';
+        const displayBranchLabel = formatBranchLabel(
+          branch.label,
+          branch.arcNumber,
+          (camp.arcNumber || 1) > 1 || branch.arcNumber > 1,
+        );
+        const branchTag = branch.kind === 'fork' ? ` · ${displayBranchLabel}` : '';
         const actionVerb = amendTarget
           ? amendMode === 'splice'
             ? `已局部修订 v${revisionNumber}`
@@ -2107,7 +2163,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               campaignName: camp.name,
               arcNumber: branch.arcNumber,
               branchId: branch.id,
-              branchLabel: branch.label,
+              branchLabel: displayBranchLabel,
               ...(amendMode ? { amendMode } : {}),
               ...(revisionNumber ? { revisionNumber } : {}),
               outputMode,
@@ -2729,30 +2785,44 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           store.saveConfig({ activeCampaignId: target.id });
           const bindRes =
             args.bindToForeground === true
-              ? trySilentBindForegroundConversation(target.id, { initialMode })
-              : { silentBound: false };
+              ? trySilentBindForegroundConversation(target.id, {
+                  initialMode,
+                  cleanupEphemeralPrev: true,
+                })
+              : { silentBound: false, reason: undefined };
           invalidateDataWarningsCache();
           const state = buildStatePayload({
             campaignId: target.id,
             ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
           });
+          let bindToast: string | undefined;
+          if (bindRes.silentBound) {
+            bindToast =
+              initialMode === 'chat'
+                ? `✦ 已绑定「${target.name}」并进入 OOC 筹备模式，直接在左侧开聊即可（首轮自动注卡）！`
+                : `✦ 已将当前对话静音绑定至「${target.name}」，直接在左侧发消息即可开始！`;
+          } else if (args.bindToForeground === true) {
+            bindToast =
+              bindRes.reason === 'campaign_already_bound'
+                ? `⚠️「${target.name}」已绑定到原有对话，不允许在新对话中重新启动；当前已切换为只读浏览，请切回原对话继续游玩。`
+                : '⚠️ 当前对话不可绑定（请先在全新空白对话发送 /rp 挂载锚点）；当前已切换为只读浏览。';
+          }
           return {
             content: [{ type: 'text', text: `switched:${target.id}` }],
             structuredContent: {
               ...state,
               silentBound: bindRes.silentBound,
-              ...(bindRes.silentBound
-                ? {
-                    focusTab: 'reader',
-                    toast:
-                      initialMode === 'chat'
-                        ? `✦ 已绑定「${target.name}」并进入 OOC 筹备模式，直接在左侧开聊即可（首轮自动注卡）！`
-                        : `✦ 已将当前对话静音绑定至「${target.name}」，直接在左侧发消息即可开始！`,
-                  }
-                : {}),
+              ...(bindRes.silentBound ? { focusTab: 'reader' } : {}),
+              ...(bindToast ? { toast: bindToast } : {}),
             },
           };
         } else if (action === 'create') {
+          const fg = getBindableForegroundConversation();
+          if (!fg) {
+            throw new Error(
+              '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再选卡开新局。',
+            );
+          }
           const cardId = String(args.cardId || '');
           const card = store.getCard(cardId);
           if (!card) throw new Error('请先选择有效的角色卡');
@@ -2791,10 +2861,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ...(prevCamp?.personaId ? { personaId: prevCamp.personaId } : {}),
             });
           }
-          const bindRes =
-            args.bindToForeground === true
-              ? trySilentBindForegroundConversation(created.id, { initialMode })
-              : { silentBound: false };
+          const bindRes = trySilentBindForegroundConversation(created.id, {
+            initialMode,
+            cleanupEphemeralPrev: true,
+          });
+          if (!bindRes.silentBound) {
+            store.deleteCampaign(created.id);
+            throw new Error(
+              '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+            );
+          }
           invalidateDataWarningsCache();
           const state = buildStatePayload({
             campaignId: created.id,
@@ -2804,16 +2880,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             content: [{ type: 'text', text: `created:${created.id}` }],
             structuredContent: {
               ...state,
-              silentBound: bindRes.silentBound,
+              silentBound: true,
               focusTab: 'reader',
-              toast: bindRes.silentBound
-                ? initialMode === 'chat'
+              toast:
+                initialMode === 'chat'
                   ? `✦ 已新开「${created.name}」并静音绑定为 OOC 筹备模式，直接在左侧开聊设定即可（首轮自动注卡）！`
-                  : `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发第一句行动即可开演！`
-                : `已为角色卡「${card.name}」新开剧目「${created.name}」，左侧新建对话发 /rp 即可绑定开玩！`,
+                  : `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发第一句行动即可开演！`,
             },
           };
         } else if (action === 'new_run') {
+          const fg = getBindableForegroundConversation();
+          if (!fg) {
+            throw new Error(
+              '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再开新局。',
+            );
+          }
           const { campaign: prev } = resolveCampaignOrThrowForApp(args);
           const card = store.getCard(prev.cardId);
           const baseName = card?.name || prev.name.replace(/\s+#\d+$/, '');
@@ -2844,10 +2925,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
               ? { injectTasteAnchors: prev.injectTasteAnchors }
               : {}),
           });
-          const bindRes =
-            args.bindToForeground === true
-              ? trySilentBindForegroundConversation(created.id, { initialMode })
-              : { silentBound: false };
+          const bindRes = trySilentBindForegroundConversation(created.id, {
+            initialMode,
+            cleanupEphemeralPrev: true,
+          });
+          if (!bindRes.silentBound) {
+            store.deleteCampaign(created.id);
+            throw new Error(
+              '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+            );
+          }
           invalidateDataWarningsCache();
           const state = buildStatePayload({
             campaignId: created.id,
@@ -2857,11 +2944,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             content: [{ type: 'text', text: `created:${created.id}` }],
             structuredContent: {
               ...state,
-              silentBound: bindRes.silentBound,
+              silentBound: true,
               focusTab: 'reader',
-              toast: bindRes.silentBound
-                ? `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发消息即可开始！`
-                : `已新开一局「${created.name}」（旧局已保留在剧目列表），左侧新建对话发 /rp 即可从 #0 开场白干净开玩！`,
+              toast: `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发消息即可开始！`,
             },
           };
         } else if (action === 'delete_campaign') {
@@ -3180,12 +3265,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             store.saveCardAvatar(card.id, fs.readFileSync(fullPath));
             cachedAvatarsByCard.delete(card.id);
           }
-          importedMessage = `已导入角色卡：${card.name}`;
-          if (args.createCampaignIfCard !== false) {
-            const camp = store.createCampaign({ name: card.name, cardId: card.id });
-            createdCampId = camp.id;
-            importedMessage += `，并创建激活剧目「${camp.name}」`;
-          }
+          importedMessage = `已导入角色卡「${card.name}」（在全新对话发 /rp 即可选卡开局）`;
         } else if (kind === 'worldbook') {
           const wb = store.saveWorldbook(parseWorldbookFile(fullPath));
           importedMessage = `已导入世界书：${wb.name}（${wb.entries.length} 条）`;
@@ -3472,20 +3552,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 cachedAvatarsByCard.delete(saved.id);
               }
             }
-            toast = existing ? `已保存角色卡「${saved.name}」` : `已新建角色卡「${saved.name}」`;
-            if (!existing && data.createCampaign === true) {
-              const newCamp = store.createCampaign({ name: saved.name, cardId: saved.id });
-              invalidateDataWarningsCache();
-              const state = buildStatePayload({ campaignId: newCamp.id });
-              return {
-                content: [{ type: 'text', text: `created_card_and_campaign:${newCamp.id}` }],
-                structuredContent: {
-                  ...state,
-                  focusTab: 'reader',
-                  toast: `已新建角色卡「${saved.name}」并创建激活剧目`,
-                },
-              };
-            }
+            toast = existing
+              ? `已保存角色卡「${saved.name}」`
+              : `已新建角色卡「${saved.name}」（在全新对话发 /rp 即可选卡开局）`;
           } else if (op === 'delete') {
             const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
             if (!targetId) throw new Error('删除角色卡时 id 不能为空');
@@ -3930,13 +3999,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             store.saveCardAvatar(card.id, parsed.pngBuffer);
             cachedAvatarsByCard.delete(card.id);
           }
-          toast = `已上传导入角色卡：${card.name}`;
-          if (args.createCampaignIfCard !== false) {
-            const camp = store.createCampaign({ name: card.name, cardId: card.id });
-            createdCampId = camp.id;
-            focusTab = 'reader';
-            toast += `，并创建激活剧目「${camp.name}」`;
-          }
+          toast = `已上传导入角色卡「${card.name}」（在全新对话发 /rp 即可选卡开局）`;
         } else if (parsed.kind === 'worldbook') {
           const wb = store.saveWorldbook(parsed.worldbook);
           toast = `已上传导入世界书：${wb.name}（${wb.entries.length} 条）`;

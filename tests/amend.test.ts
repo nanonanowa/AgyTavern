@@ -334,5 +334,15 @@ describe('Non-destructive Floor Amend (Full Replace & Mid-Floor Splice)', () => 
     }
     expect(groupedTotal).toBe(48);
     expect(groups.some((g) => g.kind === 'group' && g.hasStarred && g.starCount === 1)).toBe(true);
+    expect(groups.some((g) => g.kind === 'group' && g.title.includes('第 1 段'))).toBe(true);
+    expect(groups.some((g) => g.kind === 'group' && g.title.includes('第 2 段'))).toBe(true);
+
+    // Single-arc story (40 floors all in Arc 1): capsule titles stay clean (`#1 – #10`) without legacy `第 1 段`
+    const singleArcEntries = buildRailEntries(makeItems(40, 999));
+    const singleArcGroups = singleArcEntries.filter((e) => e.kind === 'group');
+    expect(singleArcGroups.length).toBeGreaterThanOrEqual(2);
+    expect(singleArcGroups.every((g) => g.kind === 'group' && !g.title.includes('第 1 段'))).toBe(
+      true,
+    );
   });
 });

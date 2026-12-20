@@ -19,4 +19,4 @@ description: >-
      - 同步整理当前状态变量到 `vars.json`。
 4. **校验并收尾**：
    - 运行 `node scripts/studio-cli.mjs validate` 确认 JSONL 零损坏行；
-   - 告知用户在侧边栏点 `↻` 刷新，新开空白对话切 `rp-director` 点「▶ 在当前对话启动本剧目」即可无缝续写。
+   - 告知用户在侧边栏点 `↻` 刷新，新开空白对话切 `rp-director` 发送 `/rp` 并在右侧点「▶ 启动」即可无缝续写。

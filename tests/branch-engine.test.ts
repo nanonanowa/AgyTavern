@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { TavernStore } from '../src/shared/storage.js';
 import {
   buildBranchTreeSummaries,
+  formatBranchLabel,
   formatBranchTreeJumpMarkdown,
   getBranchAncestryTurns,
   parseTranscriptHeaderMeta,
@@ -829,5 +830,20 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes legacy single-arc `第 1 段` branch labels while preserving multi-arc & custom names', () => {
+    expect(formatBranchLabel('主线 · 第 1 段', 1, false)).toBe('主线');
+    expect(formatBranchLabel('主线', 1, false)).toBe('主线');
+    expect(formatBranchLabel('🌿 分支 1（自 #5 分叉 · 第 1 段）', 1, false)).toBe(
+      '🌿 分支 1（自 #5 分叉）',
+    );
+    expect(formatBranchLabel('🌿 分支 2（第 1 段新开）', 1, false)).toBe('🌿 分支 2');
+    expect(formatBranchLabel('甜线分支', 1, false)).toBe('甜线分支');
+    expect(formatBranchLabel('主线 · 第 1 段', 1, true)).toBe('主线 · 第 1 段');
+    expect(formatBranchLabel('主线 · 第 2 段', 2, true)).toBe('主线 · 第 2 段');
+    expect(formatBranchLabel('🌿 分支 1（自 #30 分叉 · 第 2 段）', 2, true)).toBe(
+      '🌿 分支 1（自 #30 分叉 · 第 2 段）',
+    );
   });
 });

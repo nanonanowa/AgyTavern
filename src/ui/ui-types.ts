@@ -321,6 +321,8 @@ export interface StudioState {
     arcNumber: number;
     compactionCount?: number;
     turnCount?: number;
+    hasBoundConversation?: boolean;
+    boundConversationId?: string;
     mode: 'theater' | 'chat';
     updatedAt?: string;
     lastActiveAt?: string;
@@ -535,6 +537,27 @@ export function formatBytes(bytes: number): string {
 export function formatShortTime(iso: string | undefined): string {
   if (!iso) return '';
   return iso.replace('T', ' ').slice(0, 16);
+}
+
+/**
+ * Normalize legacy `/rp-compact`-era branch labels on single-arc campaigns so users
+ * don't see confusing `· 第 1 段` suffixes everywhere while preserving legacy multi-arc
+ * (`第 2 段+`) labels and custom user-renamed branch names.
+ */
+export function formatBranchLabel(
+  label?: string,
+  arcNumber = 1,
+  hasMultiArc = false,
+): string {
+  const raw = (label || '').trim();
+  const multi = hasMultiArc || arcNumber > 1;
+  if (!raw) return multi ? `主线 · 第 ${arcNumber} 段` : '主线';
+  if (multi) return raw;
+  const cleaned = raw
+    .replace(/\s*·\s*第\s*1\s*段(?=\s*[）)]|$)/g, '')
+    .replace(/（\s*第\s*1\s*段(?:新开)?\s*）/g, '')
+    .trim();
+  return cleaned || '主线';
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): boolean {

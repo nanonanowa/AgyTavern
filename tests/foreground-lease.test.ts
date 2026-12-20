@@ -313,6 +313,63 @@ describe('ForegroundLeaseTracker (RP auto-detection vs + New Conversation standb
       expect(blockedRebind.ok).toBe(false);
       if (!blockedRebind.ok) expect(blockedRebind.reason).toBe('already_injected');
 
+      // 5b. Trying to bind an ALREADY-BOUND campaign (campB, bound to convId) into a NEW conversation is rejected!
+      const blockedCrossConv = preBindConversationToCampaign({
+        store,
+        conversationId: 'conv-brand-new-2',
+        campaignId: campB.id,
+      });
+      expect(blockedCrossConv.ok).toBe(false);
+      if (!blockedCrossConv.ok) {
+        expect(blockedCrossConv.reason).toBe('campaign_already_bound');
+        expect(blockedCrossConv.boundConversationId).toBe(convId);
+      }
+
+      // 5c. Switching cards BEFORE Turn 1 with cleanupEphemeralPrev removes the unused 0-floor shell
+      const ephemeralA = store.createCampaign({ name: '雾港灯塔 #2', cardId: cardA.id });
+      const ephemeralB = store.createCampaign({ name: '星尘学院 #2', cardId: cardB.id });
+      const pre1 = preBindConversationToCampaign({
+        store,
+        conversationId: 'conv-switch-card',
+        campaignId: ephemeralA.id,
+      });
+      expect(pre1.ok).toBe(true);
+      const pre2 = preBindConversationToCampaign({
+        store,
+        conversationId: 'conv-switch-card',
+        campaignId: ephemeralB.id,
+        cleanupEphemeralPrev: true,
+      });
+      expect(pre2.ok).toBe(true);
+      expect(store.getCampaign(ephemeralA.id)).toBeNull();
+      expect(store.getCampaign(ephemeralB.id)).not.toBeNull();
+
+      // 5d. An unbound imported archive (turns > 0, 0 bound conversations) CAN bind once, then blocks a 2nd chat
+      const importedCamp = store.createCampaign({ name: '导入的酒馆旧档', cardId: cardA.id });
+      store.appendTurn(importedCamp.id, {
+        mode: 'theater',
+        userMessage: '旧存档第一轮',
+        game: '旧存档正文',
+        options: [],
+        comment: '',
+      });
+      const firstBindImported = preBindConversationToCampaign({
+        store,
+        conversationId: 'conv-imported-resume',
+        campaignId: importedCamp.id,
+      });
+      expect(firstBindImported.ok).toBe(true);
+      const secondBindImported = preBindConversationToCampaign({
+        store,
+        conversationId: 'conv-imported-dup',
+        campaignId: importedCamp.id,
+      });
+      expect(secondBindImported.ok).toBe(false);
+      if (!secondBindImported.ok) {
+        expect(secondBindImported.reason).toBe('campaign_already_bound');
+        expect(secondBindImported.boundConversationId).toBe('conv-imported-resume');
+      }
+
       // 6. Running `/rp` inside an existing coding chat only opens reader (no anchor injected!)
       const codingFp = path.join(tmpRoot, 'coding.jsonl');
       fs.writeFileSync(

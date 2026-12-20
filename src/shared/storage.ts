@@ -986,7 +986,7 @@ export class TavernStore {
 
       branches.push({
         id,
-        label: `主线 · 第 ${arc} 段`,
+        label: arc === 1 ? '主线' : `主线 · 第 ${arc} 段`,
         arcNumber: arc,
         kind: arc === 1 ? 'root' : 'compaction',
         ...(prevBranchId ? { parentBranchId: prevBranchId } : {}),

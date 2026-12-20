@@ -1,5 +1,6 @@
 import { LiteMcpApp as App } from './lite-mcp-app';
 import { applyLayeredCustomCssToDocument, renderRichContentInto, syncHostThemeContext } from './html-panel';
+import { formatBranchLabel } from './ui-types';
 
 interface ResolvedCustomCssPayload {
   themePreset: string;
@@ -220,6 +221,9 @@ function render() {
   if (payload.isSessionAnchor) {
     const head = el('div', 'tb-head');
     const meta = el('div', 'tb-meta');
+    const anchorArc = payload.arcNumber || turn.arc || 1;
+    const anchorBranchLabel = formatBranchLabel(payload.branchLabel, anchorArc, anchorArc > 1);
+    const showAnchorBranch = Boolean(anchorBranchLabel && anchorBranchLabel !== '主线');
     if (!payload.campaignId) {
       meta.appendChild(el('span', 'tb-tag gold', '✦ AgyTavern 会话已就绪'));
       meta.appendChild(
@@ -234,15 +238,15 @@ function render() {
       head.appendChild(meta);
     } else if ((payload.floorCount || 0) > 0) {
       meta.appendChild(el('span', 'tb-tag gold', `✦ ${payload.campaignName || 'AgyTavern'}`));
-      if (payload.branchLabel) {
-        meta.appendChild(el('span', 'tb-tag', payload.branchLabel));
+      if (showAnchorBranch) {
+        meta.appendChild(el('span', 'tb-tag', anchorBranchLabel));
       }
       meta.appendChild(el('span', 'tb-tag', '会话锚点'));
       head.appendChild(meta);
     } else {
       meta.appendChild(el('span', 'tb-tag gold', `✦ ${payload.campaignName || 'AgyTavern'}`));
-      if (payload.branchLabel) {
-        meta.appendChild(el('span', 'tb-tag', payload.branchLabel));
+      if (showAnchorBranch) {
+        meta.appendChild(el('span', 'tb-tag', anchorBranchLabel));
       }
       meta.appendChild(
         el(
@@ -309,9 +313,20 @@ function render() {
       el('span', 'tb-tag gold', revMode === 'splice' ? `局部修订 v${revNum}` : `修订 v${revNum}`),
     );
   }
-  meta.appendChild(el('span', 'tb-tag', `第 ${turn.arc} 段`));
-  if (payload.branchLabel && payload.branchLabel.includes('分支')) {
-    meta.appendChild(el('span', 'tb-tag gold', payload.branchLabel));
+  if (turn.arc > 1) {
+    meta.appendChild(el('span', 'tb-tag', `第 ${turn.arc} 段`));
+  }
+  const cleanBranchLabel = formatBranchLabel(
+    payload.branchLabel,
+    payload.arcNumber || turn.arc,
+    (payload.arcNumber || turn.arc) > 1,
+  );
+  if (
+    cleanBranchLabel &&
+    cleanBranchLabel !== '主线' &&
+    cleanBranchLabel !== `主线 · 第 ${turn.arc} 段`
+  ) {
+    meta.appendChild(el('span', 'tb-tag gold', cleanBranchLabel));
   }
   if (turn.mode === 'chat') {
     meta.appendChild(el('span', 'tb-tag', 'OOC'));

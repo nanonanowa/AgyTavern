@@ -5,8 +5,8 @@
   "description": "Native Antigravity RP Studio & Reader: zero-pollution per-chat opt-in, 97%+ prefix cache, guided /compact with lossless auto-rehydration, HTML status panels, custom CSS, and SillyTavern asset/chat codecs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/rp-start 启动当前剧目",
-    "打开 AgyTavern 侧边栏阅读器",
+    "/rp 打开 AgyTavern 侧边栏并准备开局",
+    "/ooc 场外讨论人物设定或开局走向",
     "/sessions 查看本剧目全部分支与历史对话"
   ]
 }

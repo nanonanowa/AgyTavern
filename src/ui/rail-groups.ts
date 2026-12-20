@@ -103,13 +103,15 @@ export function buildRailEntries(
     }
   }
 
+  const hasMultiArc =
+    navItems.some((i) => i.arc > 1) || new Set(navItems.map((i) => i.arc)).size > 1;
   const chunkSize = Math.max(minGroupSize, Math.ceil(headItems.length / targetMaxGroups));
   const entries: RailEntry[] = [];
   let grpCounter = 0;
 
   for (const run of arcRuns) {
     if (run.items.length <= chunkSize) {
-      entries.push(makeGroupEntry(grpCounter++, run.arc, run.items));
+      entries.push(makeGroupEntry(grpCounter++, run.arc, run.items, hasMultiArc));
       continue;
     }
     const numChunks = Math.ceil(run.items.length / chunkSize);
@@ -117,7 +119,7 @@ export function buildRailEntries(
     for (let i = 0; i < run.items.length; i += balancedSize) {
       const slice = run.items.slice(i, i + balancedSize);
       if (slice.length > 0) {
-        entries.push(makeGroupEntry(grpCounter++, run.arc, slice));
+        entries.push(makeGroupEntry(grpCounter++, run.arc, slice, hasMultiArc));
       }
     }
   }
@@ -133,11 +135,16 @@ export function buildRailEntries(
   return entries;
 }
 
-function makeGroupEntry(idx: number, arc: number, items: RailNavItem[]): RailGroupEntry {
+function makeGroupEntry(
+  idx: number,
+  arc: number,
+  items: RailNavItem[],
+  hasMultiArc: boolean,
+): RailGroupEntry {
   const first = items[0];
   const last = items[items.length - 1];
   const span = first.label === last.label ? first.label : `${first.label} – ${last.label}`;
-  const title = `第 ${arc} 段 · ${span}`;
+  const title = hasMultiArc ? `第 ${arc} 段 · ${span}` : span;
   const starCount = items.filter((i) => i.starred).length;
   const timeSpan = formatGroupTimeSpan(items);
   const subParts = [

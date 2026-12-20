@@ -22,6 +22,7 @@ import {
 } from '../shared/branch-engine.js';
 import {
   bindConversationAndBuildSessionStart,
+  checkCampaignBindEligibility,
   type HookInjectStep,
 } from '../shared/session-binder.js';
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
@@ -156,6 +157,25 @@ export async function runPreInvocation(
             terminationBehavior: 'terminate',
           };
         }
+        const targetCamp = store.getCampaign(parsed.campaignId);
+        if (targetCamp) {
+          const campElig = checkCampaignBindEligibility(store, targetCamp, payload.conversationId);
+          if (!campElig.allowed) {
+            return {
+              injectSteps: [
+                {
+                  systemMessage: {
+                    systemMessage: '',
+                    metadata: {
+                      user_markdown: `⚠️ **剧目「${targetCamp.name}」已绑定到原有对话** — 为避免同一局剧情与上下文割裂，不允许在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
+                    },
+                  },
+                },
+              ],
+              terminationBehavior: 'terminate',
+            };
+          }
+        }
         const bound = await bindConversationAndBuildSessionStart({
           store,
           conversationId: payload.conversationId,
@@ -251,7 +271,7 @@ export async function runPreInvocation(
               systemMessage: '',
               metadata: {
                 user_markdown:
-                  '⚠️ **仅支持在全新空白对话中启动剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **New Conversation** 新建空白对话，切到 `rp-director` 后再点 **「▶ 在当前对话启动本剧目」** 或发送 `/rp-start`。',
+                  '⚠️ **仅支持在全新空白对话中启动剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **New Conversation** 新建空白对话，切到 `rp-director` 后发送 `/rp` 并在右侧选卡启动。',
               },
             },
           },
@@ -264,6 +284,25 @@ export async function runPreInvocation(
       rpStartMatch[1] || '',
       store,
     );
+    const startTargetCamp = store.getCampaign(reqCampId || cfg.activeCampaignId || '');
+    if (startTargetCamp) {
+      const campElig = checkCampaignBindEligibility(store, startTargetCamp, payload.conversationId);
+      if (!campElig.allowed) {
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: '',
+                metadata: {
+                  user_markdown: `⚠️ **剧目「${startTargetCamp.name}」已绑定到原有对话** — 为避免同一局剧情与上下文割裂，不允许在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
+                },
+              },
+            },
+          ],
+          terminationBehavior: 'terminate',
+        };
+      }
+    }
     const bound = await bindConversationAndBuildSessionStart({
       store,
       conversationId: payload.conversationId,
@@ -278,7 +317,7 @@ export async function runPreInvocation(
               systemMessage: '',
               metadata: {
                 user_markdown:
-                  '⚠️ **尚未创建任何剧目** — 请先打开右侧 **AgyTavern → 设定 & 导入** 导入或新建一张角色卡并创建剧目，再点击 **「▶ 在当前对话启动本剧目」**。',
+                  '⚠️ **尚未创建任何剧目** — 请先打开右侧 **AgyTavern → 设定 & 导入** 导入或新建一张角色卡，再发送 `/rp` 并在右侧选卡启动。',
               },
             },
           },
@@ -408,7 +447,7 @@ export async function runPreInvocation(
                 '[本地状态变更：已切换为持久 OOC 模式；请忽略上一条 /ooc on 命令本身，后续消息按 OOC 场外讨论响应即可]',
               metadata: {
                 user_markdown:
-                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，正常按关键词触发世界书以便核对设定、不推进楼层；发送 `/ooc off` 或 `/theater` 随时切回剧场）。',
+                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，正常按关键词触发世界书以便核对设定、不推进楼层；发送 `/ooc off` 或点击右侧/底栏「剧场」按钮随时切回剧场）。',
               },
             },
           },
@@ -447,7 +486,7 @@ export async function runPreInvocation(
               systemMessage:
                 '[本地已向用户展示 /ooc 用法说明，已结案；请忽略上一条空的 /ooc 命令]',
               metadata: {
-                user_markdown: `当前模式：**${modeText}**\n- \`/ooc 你的话\`：单轮场外讨论（下一轮自动恢复剧场）\n- \`/ooc on\`：持久进入 OOC 模式\n- \`/ooc off\` 或 \`/theater\`：切回剧场模式`,
+                user_markdown: `当前模式：**${modeText}**\n- \`/ooc 你的话\`：单轮场外讨论（下一轮自动恢复剧场）\n- \`/ooc on\`：持久进入 OOC 模式\n- \`/ooc off\`：切回剧场模式（也可直接点右侧/底栏「剧场」按钮）`,
               },
             },
           },

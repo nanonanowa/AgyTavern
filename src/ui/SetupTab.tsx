@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppearanceTab } from './AppearanceTab';
 import {
   base64ToUint8Array,
+  formatBranchLabel,
   formatShortTime,
   triggerBlobDownload,
   type CallToolFn,
@@ -55,6 +56,7 @@ export interface SetupTabProps {
   warnKDraft: number;
   setWarnKDraft: (val: number) => void;
   canSendMessage: boolean;
+  canBindCurrentChat: boolean;
   sendToChat: SendToChatFn;
   callTool: CallToolFn;
   openInspector: (kind: 'card' | 'worldbook' | 'preset', id?: string) => Promise<void>;
@@ -209,7 +211,6 @@ function makeEmptyCardDraft(): CardFormDraft {
     postHistoryInstructions: '',
     creatorNotes: '',
     tagsText: '',
-    createCampaign: true,
   };
 }
 
@@ -681,19 +682,7 @@ const CardEditorForm: React.FC<CardEditorFormProps> = ({
         </div>
       </details>
 
-      <div className="row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
-        {!draft.id ? (
-          <label className="check-label" style={{ fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={draft.createCampaign !== false}
-              onChange={(e) => onChange({ ...draft, createCampaign: e.target.checked })}
-            />
-            保存后立即用此卡开新局
-          </label>
-        ) : (
-          <span />
-        )}
+      <div className="row" style={{ justifyContent: 'flex-end', marginTop: 4 }}>
         <div className="row">
           <button type="button" className="btn sm" onClick={onCancel}>
             取消
@@ -840,6 +829,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   warnKDraft,
   setWarnKDraft,
   canSendMessage,
+  canBindCurrentChat,
   sendToChat,
   callTool,
   openInspector,
@@ -991,7 +981,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   const [uploadHintKind, setUploadHintKind] = useState<
     'auto' | 'card' | 'worldbook' | 'preset' | 'chat' | 'bundle'
   >('auto');
-  const [uploadCreateCamp, setUploadCreateCamp] = useState(true);
   const [uploadingName, setUploadingName] = useState<string | null>(null);
 
   const [exportComments, setExportComments] = useState(true);
@@ -1196,7 +1185,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       postHistoryInstructions: draft.postHistoryInstructions,
       creatorNotes: draft.creatorNotes,
       tags: splitCsv(draft.tagsText),
-      ...(!draft.id && draft.createCampaign !== false ? { createCampaign: true } : {}),
     };
     const res = await callTool('rp_app_manage_asset', {
       kind: 'card',
@@ -1321,7 +1309,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
           filename: file.name,
           base64Content,
           hintKind: uploadHintKind,
-          createCampaignIfCard: uploadCreateCamp,
+          createCampaignIfCard: false,
         });
       } catch (err) {
         showToast(
@@ -2451,6 +2439,15 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     <>
                       <div className="module-stack">
                         {displayedBranches.map((b) => {
+                          const hasMultiArc =
+                            (state.arcNumbers?.length || 0) > 1 ||
+                            (camp?.arcNumber || 1) > 1 ||
+                            sortedBranches.some((br) => (br.arcNumber || 1) > 1);
+                          const displayBranchLabel = formatBranchLabel(
+                            b.label,
+                            b.arcNumber,
+                            hasMultiArc,
+                          );
                           const floorSpan =
                             b.firstFloor && b.lastFloor
                               ? b.firstFloor === b.lastFloor
@@ -2516,7 +2513,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                       </button>
                                     </div>
                                   ) : (
-                                    <strong style={{ fontSize: 12 }}>{b.label}</strong>
+                                    <strong style={{ fontSize: 12 }}>{displayBranchLabel}</strong>
                                   )}
                                   <span className="tag">{floorSpan}</span>
                                   {b.totalUserTurns > 0 && (
@@ -2548,7 +2545,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                     setRenamingBranch(
                                       renamingBranch?.id === b.id
                                         ? null
-                                        : { id: b.id, label: b.label },
+                                        : { id: b.id, label: displayBranchLabel },
                                     )
                                   }
                                 >
@@ -2725,23 +2722,25 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             查看卡
                           </button>
                         )}
-                        {group.cardExists && (
+                        {group.cardExists && canBindCurrentChat && (
                           <button
                             className="btn sm primary"
                             disabled={busy}
+                            title="用此角色卡在当前全新对话开新局并静音绑定"
                             onClick={() => {
-                              if (camp && camp.cardId === group.cardId) {
-                                callTool('rp_app_update_campaign', { action: 'new_run' });
-                              } else {
-                                callTool('rp_app_update_campaign', {
-                                  action: 'create',
-                                  cardId: group.cardId,
-                                  name: `${group.cardName} #${group.runs.length + 1}`,
-                                });
-                              }
+                              callTool('rp_app_update_campaign', {
+                                action: 'create',
+                                cardId: group.cardId,
+                                name:
+                                  group.runs.length > 0
+                                    ? `${group.cardName} #${group.runs.length + 1}`
+                                    : group.cardName,
+                                initialMode: 'theater',
+                                bindToForeground: true,
+                              });
                             }}
                           >
-                            + 新开一局
+                            ▶ 选此卡开局
                           </button>
                         )}
                         {group.cardExists && (
@@ -2841,10 +2840,10 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                     </span>
                                     <span className="tag">
                                       {(run.turnCount || 0) === 0
-                                        ? '未开玩'
+                                        ? '0 楼'
                                         : (run.compactionCount || 0) > 0
-                                          ? `${run.turnCount} 轮 · 已归档 ${run.compactionCount} 次`
-                                          : `${run.turnCount} 轮`}
+                                          ? `${run.turnCount} 楼 · 已压缩 ${run.compactionCount} 次`
+                                          : `${run.turnCount} 楼`}
                                     </span>
                                     {isCurrent && <span className="tag gold">当前</span>}
                                     {(run.lastActiveAt || run.updatedAt) && (
@@ -2905,7 +2904,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           </>
                         ) : (
                           <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '4px 6px' }}>
-                            暂无存档，点右上角「+ 新开一局」创建。
+                            暂无游玩存档（在左侧新建空白对话发送 <code>/rp</code> 即可选此卡开局）。
                           </div>
                         )}
                       </div>
@@ -4012,14 +4011,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   <option value="bundle">剧目全量备份包 (.json)</option>
                 </select>
               </label>
-              <label className="check-label" style={{ fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={uploadCreateCamp}
-                  onChange={(e) => setUploadCreateCamp(e.target.checked)}
-                />
-                上传角色卡时自动开新局
-              </label>
             </div>
 
             <div
@@ -4437,7 +4428,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 </div>
 
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                  角色卡（characters）：导入并自动创建剧目
+                  角色卡（characters）：导入角色卡资产
                 </p>
                 <div className="import-list" style={{ marginBottom: 12 }}>
                   {state.stCatalog.cards.map((c) => {
@@ -4459,11 +4450,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             callTool('rp_app_import_st', {
                               kind: 'card',
                               relPath: c.relPath,
-                              createCampaignIfCard: true,
+                              createCampaignIfCard: false,
                             })
                           }
                         >
-                          {isActive ? '重新导入新局' : '导入开局'}
+                          {isActive ? '重新导入' : '导入角色卡'}
                         </button>
                       </div>
                     );

@@ -801,8 +801,14 @@ describe('AgyTavern Core & Hooks', () => {
 
       // Enabling showLoreTriggerNotice adds the user_markdown notice when lore triggers
       store.saveConfig({ showLoreTriggerNotice: true });
+      const campNotice = store.createCampaign({
+        name: '雨夜流式局 · 提示测试',
+        cardId: card.id,
+        presetId: preset.id,
+        userName: '陈墨',
+      });
       await runPreInvocation(
-        { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: '/rp-start' },
+        { conversationId: 'conv-notice', invocationNum: 0, lastUserInput: `/rp-start ${campNotice.id}` },
         tmpRoot,
       );
       const preWithNotice = await runPreInvocation(
@@ -811,6 +817,7 @@ describe('AgyTavern Core & Hooks', () => {
       );
       expect(preWithNotice.injectSteps?.length).toBe(2);
       expect(String(preWithNotice.injectSteps?.[1].systemMessage.metadata?.user_markdown)).toContain('银怀表设定');
+      store.saveConfig({ activeCampaignId: camp.id });
 
       // 4. `/ooc on` and `/ooc off` toggle persistent campaign mode, and persistent OOC also triggers dynamic lore
       await runPreInvocation(

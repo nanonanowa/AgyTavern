@@ -154,14 +154,29 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
       expect(allowedStandby.terminationBehavior).toBe('terminate');
       expect(store.findBranchByConversation(camp.id, 'conv-standby')).not.toBeNull();
 
-      // 4. `/rp-start <first action>` binds and immediately runs Turn 1 without terminating
+      // 3b. Blocking re-binding an ALREADY-BOUND campaign in a second brand-new conversation
+      const blockedRebindOld = await runPreInvocation(
+        { conversationId: 'conv-other-new', invocationNum: 0, lastUserInput: `/rp ${camp.id}` },
+        tmpRoot,
+      );
+      expect(blockedRebindOld.terminationBehavior).toBe('terminate');
+      expect(String(blockedRebindOld.injectSteps?.[0]?.systemMessage.metadata?.user_markdown)).toContain(
+        '已绑定到原有对话',
+      );
+      expect(String(blockedRebindOld.injectSteps?.[0]?.systemMessage.metadata?.user_markdown)).toContain(
+        'conversation://conv-standby',
+      );
+      expect(store.findBranchByConversation(camp.id, 'conv-other-new')).toBeNull();
+
+      // 4. `/rp-start <first action>` on a fresh unbound campaign binds and immediately runs Turn 1 without terminating
+      const campDirect = store.createCampaign({ name: '雾港守望 #2', cardId: camp.cardId });
       const directAction = await runPreInvocation(
-        { conversationId: 'conv-direct', invocationNum: 0, lastUserInput: `/rp-start ${camp.id} 我敲了敲灯塔铁门` },
+        { conversationId: 'conv-direct', invocationNum: 0, lastUserInput: `/rp-start ${campDirect.id} 我敲了敲灯塔铁门` },
         tmpRoot,
       );
       expect(directAction.terminationBehavior).toBe('');
       const directJoined = (directAction.injectSteps || []).map((s) => s.systemMessage.systemMessage).join('\n');
-      expect(directJoined).toContain('[AgyTavern · 当前剧目：雾港守望');
+      expect(directJoined).toContain('[AgyTavern · 当前剧目：雾港守望 #2');
       expect(directJoined).toContain('[本轮锚点 · 正文流式模式（必守）]');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

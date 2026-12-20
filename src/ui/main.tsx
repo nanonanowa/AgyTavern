@@ -13,6 +13,7 @@ import {
   type RailNavItem,
 } from './rail-groups';
 import {
+  formatBranchLabel,
   isStudioState,
   substituteGreetingMacros,
   UI_CLIENT_VERSION,
@@ -477,7 +478,9 @@ function AgyTavernApp() {
               (next.freshForkEvent.branchId !== curView.branchId ||
                 next.freshForkEvent.campaignId !== curView.campaignId)
             ) {
-              const lbl = next.freshForkEvent.label ? `「${next.freshForkEvent.label}」` : '';
+              const lbl = next.freshForkEvent.label
+                ? `「${formatBranchLabel(next.freshForkEvent.label)}」`
+                : '';
               snapThisIframeTo(
                 next.freshForkEvent.campaignId,
                 next.freshForkEvent.branchId,
@@ -1261,6 +1264,23 @@ function AgyTavernApp() {
   );
 
   const camp = state?.activeCampaign || null;
+  const canBindCurrentChat = Boolean(canSendMessage && state?.foregroundConversation?.bindable);
+  const fgCampId =
+    state?.foregroundConversation?.campaignId || state?.foregroundPresence?.campaignId || '';
+  const fgBranchId = state?.foregroundPresence?.branchId || '';
+  const isViewingBoundChat = Boolean(
+    canSendMessage &&
+      camp &&
+      fgCampId &&
+      fgCampId === camp.id &&
+      (!fgBranchId || !state?.activeBranch || fgBranchId === state.activeBranch.id),
+  );
+  const viewedCampaignMeta = camp ? state?.campaigns.find((c) => c.id === camp.id) || null : null;
+  const viewedCampaignHasBoundConv = Boolean(
+    viewedCampaignMeta?.hasBoundConversation ||
+      state?.activeBranch?.conversationId ||
+      (state?.branches || []).some((b) => Boolean(b.conversationId)),
+  );
   const rawTokens = state?.estimatedArcTokens || 0;
   const estK = rawTokens >= 100000 ? String(Math.round(rawTokens / 1000)) : (rawTokens / 1000).toFixed(1);
   const liveTel = state?.liveTelemetry || null;
@@ -1295,6 +1315,14 @@ function AgyTavernApp() {
     () => [...priorArcTurns, ...allCurrentTurns],
     [priorArcTurns, allCurrentTurns],
   );
+  const hasMultiArc = useMemo(
+    () =>
+      (state?.arcNumbers?.length || 0) > 1 ||
+      (camp?.arcNumber || 1) > 1 ||
+      allReaderTurns.some((t) => t.arc > 1) ||
+      (state?.branches || []).some((b) => (b.arcNumber || 1) > 1),
+    [state?.arcNumbers, camp?.arcNumber, allReaderTurns, state?.branches],
+  );
   const starredInArcCount = useMemo(
     () => allReaderTurns.filter((t) => t.starred).length,
     [allReaderTurns],
@@ -1311,7 +1339,7 @@ function AgyTavernApp() {
       if (!readerQuery) return true;
       const hay = [
         `#${t.floor}`,
-        `第${t.arc}段`,
+        t.arc > 1 ? `第${t.arc}段` : '',
         t.userMessage,
         t.game,
         t.comment,
@@ -1696,7 +1724,13 @@ function AgyTavernApp() {
         !e.shiftKey &&
         (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4')
       ) {
-        if (busy || sendingChat || !actualLastTurn) return;
+        if (busy || sendingChat || !actualLastTurn || !isViewingBoundChat) return;
+        const isFreshFork = Boolean(
+          state?.activeBranch?.kind === 'fork' &&
+            state.activeBranch.forkedFromFloor !== undefined &&
+            actualLastTurn.floor <= state.activeBranch.forkedFromFloor,
+        );
+        if (isFreshFork) return;
         const isLastVisible = filteredTurns.some((t) => t.id === actualLastTurn.id);
         const isLastFolded = Boolean(actualLastTurn.folded && !unfoldedFloors[actualLastTurn.floor]);
         if (!isLastVisible || isLastFolded) return;
@@ -1713,6 +1747,8 @@ function AgyTavernApp() {
   }, [
     tab,
     camp,
+    isViewingBoundChat,
+    state?.activeBranch,
     navItems,
     activeNavIdx,
     jumpToNavKey,
@@ -1870,9 +1906,13 @@ function AgyTavernApp() {
                     {g.runs.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name} ·{' '}
-                        {(r.compactionCount || 0) > 0
-                          ? `已压缩 ${r.compactionCount} 次`
-                          : `第 ${r.arcNumber} 段`}
+                        {(r.turnCount || 0) > 0
+                          ? `${r.turnCount} 楼${
+                              (r.compactionCount || 0) > 0 ? ` · 已压缩 ${r.compactionCount} 次` : ''
+                            }`
+                          : (r.arcNumber || 1) > 1
+                            ? `第 ${r.arcNumber} 段`
+                            : '0 楼'}
                       </option>
                     ))}
                   </optgroup>
@@ -1883,7 +1923,7 @@ function AgyTavernApp() {
           )}
         </div>
         <div className="topbar-controls">
-          {camp && (
+          {camp && isViewingBoundChat && (
             <div className="mode-pill" title="切换剧场模式与 OOC 聊天模式">
               <button
                 className={camp.mode === 'theater' ? 'active' : ''}
@@ -1901,15 +1941,10 @@ function AgyTavernApp() {
               </button>
             </div>
           )}
-          {camp && (
-            <button
-              className="btn sm"
-              disabled={busy}
-              title="保留旧局，基于当前角色卡/世界书/预设新建一个 0 楼层新存档（新建对话前点击）"
-              onClick={() => callTool('rp_app_update_campaign', { action: 'new_run' })}
-            >
-              + 新局
-            </button>
+          {camp && !isViewingBoundChat && (
+            <span className="tag" title="当前左侧对话未绑定此剧目，处于只读浏览模式">
+              👀 仅浏览
+            </span>
           )}
           <button
             className="icon-btn"
@@ -2027,26 +2062,98 @@ function AgyTavernApp() {
               style={{ maxWidth: readerWidthPx }}
             >
               {!camp ? (
-                state.cards.length > 0 || state.campaigns.length > 0 ? (
+                state.cards.length > 0 || state.campaigns.length > 0 ? (() => {
+                  const isGlobalView = !canSendMessage;
+                  const fgBoundCampId =
+                    !canBindCurrentChat && state.foregroundConversation?.campaignId
+                      ? state.foregroundConversation.campaignId
+                      : '';
+                  const fgBoundCamp = fgBoundCampId
+                    ? state.campaigns.find((c) => c.id === fgBoundCampId) || null
+                    : null;
+                  const isExistingNonRpChat = Boolean(
+                    canSendMessage &&
+                      state.foregroundConversation &&
+                      !state.foregroundConversation.campaignId &&
+                      !state.foregroundConversation.bindable,
+                  );
+                  const needsRpMount = Boolean(canSendMessage && !state.foregroundConversation);
+                  const lobbyTitle = isGlobalView
+                    ? '✦ AgyTavern 资产库 & 存档浏览'
+                    : canBindCurrentChat
+                      ? '✦ 当前对话已就绪 · 选择角色卡开局'
+                      : fgBoundCampId
+                        ? '✦ 当前对话已绑定剧目'
+                        : isExistingNonRpChat
+                          ? '✦ 当前对话已有其他聊天记录'
+                          : '✦ 当前对话未启用 AgyTavern';
+                  const lobbyTag = isGlobalView
+                    ? '全局视图 · 仅浏览'
+                    : canBindCurrentChat
+                      ? '✦ #0 锚点已就绪'
+                      : fgBoundCampId
+                        ? '仅浏览其他存档'
+                        : isExistingNonRpChat
+                          ? '只读浏览'
+                          : '静默待机中';
+                  const lobbyDesc = isGlobalView
+                    ? '当前处于全局视图，可管理角色卡、世界书、预设与 CSS，或点击下方「浏览」阅读历史存档。要开启新局，请在左侧新建空白对话（Agent 选 rp-director）并发送 /rp。'
+                    : canBindCurrentChat
+                      ? '左侧全新对话已通过 /rp 挂载 #0 锚点：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
+                      : fgBoundCampId
+                        ? `当前左侧对话正在进行「${fgBoundCamp?.name || fgBoundCampId}」，不允许在同一条对话内另开新局或切换到其他剧目；你可以点击下方「浏览」查看其他存档，或一键回到当前剧目。`
+                        : isExistingNonRpChat
+                          ? '为防止串台或污染日常对话，仅支持在全新空白对话中开新局。你可以继续在此浏览历史存档或管理设定；要开新局请先点左侧 + New Conversation 新建空白对话并发送 /rp。'
+                          : '当前对话尚未挂载会话锚点，所有 RP 钩子 100% 静默（日常编程完全无干扰）。若左侧是全新空白对话（Agent 选 rp-director），点击下方按钮即可挂载 #0 锚点并解锁选卡开局：';
+
+                  return (
                   <div className="panel-section onboarding-card">
                     <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <h3 style={{ margin: 0, fontSize: 14.5 }}>✦ 当前对话未启用 AgyTavern</h3>
-                      <span className="tag">
-                        {state.foregroundConversation?.bindable
-                          ? '✦ #0 锚点已就绪 · 点选即静音绑定'
-                          : '静默待机中'}
-                      </span>
+                      <h3 style={{ margin: 0, fontSize: 14.5 }}>{lobbyTitle}</h3>
+                      <span className="tag">{lobbyTag}</span>
                     </div>
                     <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.65 }}>
-                      {state.foregroundConversation?.bindable
-                        ? '左侧新对话已通过 /rp 挂载 #0 锚点：直接选一张角色卡点「▶ 新开并启动」或「💬 筹备」（或启动旧存档）即可静音绑定，开局前随时可改设定。'
-                        : '本对话未选中任何角色卡或剧目，所有 RP 钩子 100% 静默（日常编程或使用 rp-studio-editor 完全无干扰）。在左侧新对话发 /rp 或直接在下方选卡启动：'}
+                      {lobbyDesc}
                     </p>
+
+                    {needsRpMount && (
+                      <div className="row" style={{ marginBottom: 10 }}>
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          disabled={busy || sendingChat}
+                          onClick={() => void sendToChat('/rp')}
+                        >
+                          ✦ 在本对话启用 AgyTavern（/rp）
+                        </button>
+                      </div>
+                    )}
+
+                    {fgBoundCampId && (
+                      <div className="row" style={{ marginBottom: 10 }}>
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          disabled={busy}
+                          onClick={() => {
+                            manualStandbyRef.current = false;
+                            void callTool('rp_app_update_campaign', {
+                              action: 'switch',
+                              campaignId: fgBoundCampId,
+                            });
+                          }}
+                        >
+                          ↩ 回到「{fgBoundCamp?.name || '当前剧目'}」
+                        </button>
+                      </div>
+                    )}
 
                     {state.cards.length > 0 && (
                       <div style={{ marginTop: 10 }}>
                         <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
-                          🃏 按角色卡开新局（{state.cards.length} 张）
+                          {canBindCurrentChat
+                            ? `🃏 选择角色卡开新局（${state.cards.length} 张）`
+                            : `🃏 角色卡库（${state.cards.length} 张）`}
                         </div>
                         <div className="module-stack">
                           {state.cards.slice(0, 8).map((c) => {
@@ -2071,49 +2178,55 @@ function AgyTavernApp() {
                                   </span>
                                 </div>
                                 <div className="row" style={{ gap: 5 }}>
-                                  <button
-                                    type="button"
-                                    className="btn sm"
-                                    disabled={busy || sendingChat}
-                                    title="新开一局并先进入 OOC 筹备讨论模式（适合建卡、商量开局与设定，不计入剧情楼层）"
-                                    onClick={async () => {
-                                      const res = await callTool('rp_app_update_campaign', {
-                                        action: 'create',
-                                        cardId: c.id,
-                                        name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
-                                        initialMode: 'chat',
-                                        bindToForeground: true,
-                                      });
-                                      const sc = res?.structuredContent as StudioState | undefined;
-                                      const created = sc?.activeCampaign;
-                                      if (created && !sc?.silentBound && canSendMessage) {
-                                        void sendToChat(`/rp ${created.id}`);
-                                      }
-                                    }}
-                                  >
-                                    💬 筹备
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn sm primary"
-                                    disabled={busy || sendingChat}
-                                    onClick={async () => {
-                                      const res = await callTool('rp_app_update_campaign', {
-                                        action: 'create',
-                                        cardId: c.id,
-                                        name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
-                                        initialMode: 'theater',
-                                        bindToForeground: true,
-                                      });
-                                      const sc = res?.structuredContent as StudioState | undefined;
-                                      const created = sc?.activeCampaign;
-                                      if (created && !sc?.silentBound && canSendMessage) {
-                                        void sendToChat(`/rp ${created.id}`);
-                                      }
-                                    }}
-                                  >
-                                    {canSendMessage ? '▶ 新开并启动' : '+ 新开一局'}
-                                  </button>
+                                  {canBindCurrentChat ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn sm"
+                                        disabled={busy || sendingChat}
+                                        title="新开一局并先进入 OOC 筹备讨论模式（适合建卡、商量开局与设定，不计入剧情楼层）"
+                                        onClick={() =>
+                                          void callTool('rp_app_update_campaign', {
+                                            action: 'create',
+                                            cardId: c.id,
+                                            name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
+                                            initialMode: 'chat',
+                                            bindToForeground: true,
+                                          })
+                                        }
+                                      >
+                                        💬 筹备
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn sm primary"
+                                        disabled={busy || sendingChat}
+                                        onClick={() =>
+                                          void callTool('rp_app_update_campaign', {
+                                            action: 'create',
+                                            cardId: c.id,
+                                            name: runCount > 0 ? `${c.name} #${runCount + 1}` : c.name,
+                                            initialMode: 'theater',
+                                            bindToForeground: true,
+                                          })
+                                        }
+                                      >
+                                        ▶ 新开并启动
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn sm"
+                                      disabled={inspectorLoading}
+                                      onClick={() => {
+                                        setTab('setup');
+                                        void openInspector('card', c.id);
+                                      }}
+                                    >
+                                      查看卡
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -2140,10 +2253,21 @@ function AgyTavernApp() {
                                 <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                   <strong>{r.name}</strong>
                                   <span className="tag" style={{ marginLeft: 6 }}>
-                                    {(r.compactionCount || 0) > 0
-                                      ? `已压缩 ${r.compactionCount} 次`
-                                      : `第 ${r.arcNumber} 段`}
+                                    {(r.turnCount || 0) > 0
+                                      ? `${r.turnCount} 楼${
+                                          (r.compactionCount || 0) > 0
+                                            ? ` · 已压缩 ${r.compactionCount} 次`
+                                            : ''
+                                        }`
+                                      : (r.arcNumber || 1) > 1
+                                        ? `第 ${r.arcNumber} 段`
+                                        : '0 楼'}
                                   </span>
+                                  {!r.hasBoundConversation && (
+                                    <span className="tag" style={{ marginLeft: 4 }} title="尚未绑定对话的导入存档或旧备份">
+                                      未绑定
+                                    </span>
+                                  )}
                                 </span>
                                 <div className="row" style={{ gap: 5 }}>
                                   <button
@@ -2159,25 +2283,21 @@ function AgyTavernApp() {
                                   >
                                     浏览
                                   </button>
-                                  {canSendMessage && (
+                                  {canBindCurrentChat && !r.hasBoundConversation && (
                                     <button
                                       type="button"
                                       className="btn sm primary"
                                       disabled={busy || sendingChat}
-                                      title="在当前空白对话中启动/续写此剧目"
-                                      onClick={async () => {
-                                        const res = await callTool('rp_app_update_campaign', {
+                                      title="此存档尚未绑定对话（如导入的酒馆聊天记录或备份），点击静默续接到当前全新对话"
+                                      onClick={() =>
+                                        void callTool('rp_app_update_campaign', {
                                           action: 'switch',
                                           campaignId: r.id,
                                           bindToForeground: true,
-                                        });
-                                        const sc = res?.structuredContent as StudioState | undefined;
-                                        if (!sc?.silentBound) {
-                                          void sendToChat(`/rp ${r.id}`);
-                                        }
-                                      }}
+                                        })
+                                      }
                                     >
-                                      ▶ 启动
+                                      ▶ 续接此档
                                     </button>
                                   )}
                                 </div>
@@ -2189,14 +2309,15 @@ function AgyTavernApp() {
 
                     <div className="row" style={{ marginTop: 12, justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        提示：切回之前玩过的 RP 对话时，侧边栏会自动对齐对应剧目与分支。
+                        提示：已有存档请切回其原对话继续游玩（侧边栏会自动对齐）；开新局请新建空白对话发 /rp。
                       </span>
                       <button type="button" className="btn sm" onClick={() => setTab('setup')}>
                         导入新卡 / 管理设定 →
                       </button>
                     </div>
                   </div>
-                ) : (
+                  );
+                })() : (
                 <div className="panel-section onboarding-card">
                   <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                     <h3 style={{ margin: 0, fontSize: 15 }}>✦ 欢迎来到 AgyTavern</h3>
@@ -2214,7 +2335,7 @@ function AgyTavernApp() {
                       <strong>开箱即用预设</strong>：已内置原生叙事预设（随时可在「设定 → 预设模块」微调或导入你的酒馆预设）。
                     </li>
                     <li>
-                      <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，点「▶ 在当前对话启动本剧目」即可开玩！
+                      <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，发送 <code>/rp</code> 并在右侧选卡点「▶ 新开并启动」即可开玩！
                     </li>
                   </ol>
 
@@ -2251,45 +2372,45 @@ function AgyTavernApp() {
                       reader.onload = () => {
                         const raw = typeof reader.result === 'string' ? reader.result : '';
                         const comma = raw.indexOf(',');
-                        void callTool('rp_app_upload_asset', {
-                          filename: file.name,
-                          base64Content: comma >= 0 ? raw.slice(comma + 1) : raw,
-                          hintKind: 'auto',
-                          createCampaignIfCard: true,
-                        });
-                      };
-                      reader.readAsDataURL(file);
-                    }}
-                  >
-                    <input
-                      ref={onboardingFileRef}
-                      type="file"
-                      accept=".png,.json,.jsonl,.txt"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                          const raw = typeof reader.result === 'string' ? reader.result : '';
-                          const comma = raw.indexOf(',');
                           void callTool('rp_app_upload_asset', {
                             filename: file.name,
                             base64Content: comma >= 0 ? raw.slice(comma + 1) : raw,
                             hintKind: 'auto',
-                            createCampaignIfCard: true,
+                            createCampaignIfCard: false,
                           });
                         };
                         reader.readAsDataURL(file);
-                        e.target.value = '';
                       }}
-                    />
-                    <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)' }}>
-                      拖拽角色卡 .png / .json 到此处，或点击选择文件
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                      导入后自动建剧目并保留立绘、开场白与内嵌世界书
-                    </div>
+                    >
+                      <input
+                        ref={onboardingFileRef}
+                        type="file"
+                        accept=".png,.json,.jsonl,.txt"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            const raw = typeof reader.result === 'string' ? reader.result : '';
+                            const comma = raw.indexOf(',');
+                            void callTool('rp_app_upload_asset', {
+                              filename: file.name,
+                              base64Content: comma >= 0 ? raw.slice(comma + 1) : raw,
+                              hintKind: 'auto',
+                              createCampaignIfCard: false,
+                            });
+                          };
+                          reader.readAsDataURL(file);
+                          e.target.value = '';
+                        }}
+                      />
+                      <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)' }}>
+                        拖拽角色卡 .png / .json 到此处，或点击选择文件
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                        导入角色卡资产（保留立绘、开场白与内嵌世界书），随后在新对话发 /rp 即可选卡开玩
+                      </div>
                   </div>
 
                   <div className="row" style={{ marginTop: 10, justifyContent: 'flex-end', gap: 8 }}>
@@ -2351,7 +2472,7 @@ function AgyTavernApp() {
                               return (
                                 <option key={b.id} value={b.id}>
                                   {prefix}
-                                  {b.label}（{span}）
+                                  {formatBranchLabel(b.label, b.arcNumber, hasMultiArc)}（{span}）
                                 </option>
                               );
                             })}
@@ -2926,7 +3047,7 @@ function AgyTavernApp() {
                     )}
                   </div>
 
-                  {canSendMessage &&
+                  {isViewingBoundChat &&
                     state.activePreset?.quickActions &&
                     state.activePreset.quickActions.filter(
                       (qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode,
@@ -2959,7 +3080,14 @@ function AgyTavernApp() {
                         <div className="handoff-banner" style={{ marginBottom: 4 }}>
                           <span>
                             👀 当前正在预览「<strong>{camp.name}</strong>
-                            {state.activeBranch ? ` · ${state.activeBranch.label}` : ''}」，你最近发言的对话在「
+                            {state.activeBranch
+                              ? ` · ${formatBranchLabel(
+                                  state.activeBranch.label,
+                                  state.activeBranch.arcNumber,
+                                  hasMultiArc,
+                                )}`
+                              : ''}
+                            」，你最近发言的对话在「
                             <strong>{liveCamp?.name || state.liveTurnEvent?.campaignId}</strong>」
                           </span>
                           <button
@@ -3058,27 +3186,46 @@ function AgyTavernApp() {
                     </div>
                   )}
 
-                  {(allReaderTurns.length === 0 || (canSendMessage && !state.activeBranch?.conversationId)) && (
+                  {(allReaderTurns.length === 0 || !viewedCampaignHasBoundConv) && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
-                      {state.foregroundConversation?.campaignId === camp.id ? (
+                      {state.foregroundConversation?.campaignId === camp.id && canSendMessage ? (
                         <>
-                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
                             <h3 style={{ margin: 0 }}>
                               ✦ 当前对话已就绪（{camp.mode === 'chat' ? '💬 OOC 筹备模式' : '🎭 剧场模式'}）
                             </h3>
-                            <button
-                              type="button"
-                              className="btn sm"
-                              disabled={busy}
-                              onClick={() =>
-                                callTool('rp_app_update_campaign', {
-                                  action: 'update',
-                                  mode: camp.mode === 'chat' ? 'theater' : 'chat',
-                                })
-                              }
-                            >
-                              {camp.mode === 'chat' ? '🎭 切回剧场开演' : '💬 先切 OOC 筹备'}
-                            </button>
+                            <div className="row" style={{ gap: 6 }}>
+                              {!state.foregroundConversation.sessionInjected && (
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  disabled={busy}
+                                  title="发出首句消息前可随时返回换一张角色卡"
+                                  onClick={() => {
+                                    manualStandbyRef.current = true;
+                                    manualStandbyAtRef.current = Date.now();
+                                    leaseBoundCampIdRef.current = '';
+                                    viewCtxRef.current = { campaignId: '__none__', branchId: '' };
+                                    void callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
+                                  }}
+                                >
+                                  ↩ 换张卡
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn sm"
+                                disabled={busy}
+                                onClick={() =>
+                                  callTool('rp_app_update_campaign', {
+                                    action: 'update',
+                                    mode: camp.mode === 'chat' ? 'theater' : 'chat',
+                                  })
+                                }
+                              >
+                                {camp.mode === 'chat' ? '🎭 切回剧场开演' : '💬 先切 OOC 筹备'}
+                              </button>
+                            </div>
                           </div>
                           <p style={{ margin: 0, fontSize: 13, color: 'var(--text-muted)', lineHeight: 1.7 }}>
                             {state.foregroundConversation.sessionInjected
@@ -3086,53 +3233,44 @@ function AgyTavernApp() {
                               : '本对话已静音绑定本剧目：发出首句消息前你仍可随时在此切开场白、改人设、换卡或切换剧场 / OOC；直接在左侧输入第一句话即可自动注卡开玩。'}
                           </p>
                         </>
-                      ) : (
+                      ) : !viewedCampaignHasBoundConv ? (
                         <>
-                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                             <h3 style={{ margin: 0 }}>
-                              {allReaderTurns.length === 0
-                                ? '▶ 准备就绪：启动这一局'
-                                : '▶ 本剧目尚未绑定到当前对话（可在此续写）'}
+                              📦 未绑定对话的存档{allReaderTurns.length > 0 ? `（共 ${allReaderTurns.length} 楼）` : ''}
                             </h3>
-                            <button
-                              type="button"
-                              className="btn primary"
-                              disabled={busy || sendingChat}
-                              onClick={async () => {
-                                const startCmd = `/rp ${camp.id}`;
-                                if (canSendMessage) {
-                                  const res = await callTool('rp_app_update_campaign', {
+                            {canBindCurrentChat && (
+                              <button
+                                type="button"
+                                className="btn sm primary"
+                                disabled={busy || sendingChat}
+                                onClick={() =>
+                                  void callTool('rp_app_update_campaign', {
                                     action: 'switch',
                                     campaignId: camp.id,
                                     bindToForeground: true,
-                                  });
-                                  const sc = res?.structuredContent as StudioState | undefined;
-                                  if (!sc?.silentBound) {
-                                    void sendToChat(startCmd);
-                                  }
-                                } else {
-                                  void copyText(
-                                    startCmd,
-                                    `已复制「${startCmd}」— 请新建空白对话、切到 rp-director 后粘贴发送`,
-                                  );
+                                  })
                                 }
-                              }}
-                            >
-                              {canSendMessage ? '▶ 在当前对话启动本剧目' : '📋 复制启动命令'}
-                            </button>
+                              >
+                                ▶ 在当前对话续接此存档
+                              </button>
+                            )}
                           </div>
-                          <ol style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 13, lineHeight: 1.75 }}>
-                            <li>确认上方开场白、世界书和预设已选好（新建对话默认静默，不会污染你的日常编程对话）。</li>
-                            <li>
-                              在左侧新建一条<strong>空白对话</strong>、把 Agent 切为 <strong><code>rp-director</code></strong>，发送 <code>/rp</code> 挂载锚点（或直接点上方 <strong>「▶ 在当前对话启动本剧目」</strong>）。
-                            </li>
-                            <li>
-                              开演前可切到顶栏 <strong>OOC</strong> 先聊建卡/设定，随时切回 <strong>剧场</strong> 开写第 #1 楼。
-                            </li>
-                            <li>
-                              常用命令：<code>/rp</code>（唤起/对齐侧栏）、<code>/ooc 你的话</code>（场外讨论）、<code>/continue</code>（断流补录）、<code>/sessions</code>（分支跳转）、<code>/compact</code>（原位压缩）。
-                            </li>
-                          </ol>
+                          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
+                            {canBindCurrentChat
+                              ? '当前左侧全新对话已挂载 #0 锚点，点击上方按钮即可将此导入存档静默续接到当前对话。'
+                              : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                            <h3 style={{ margin: 0 }}>👀 只读浏览模式</h3>
+                            <span className="tag">已绑定其他对话</span>
+                          </div>
+                          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
+                            此剧目已绑定到另一条对话，不能在当前视图中重复启动。切回原对话即可继续本局；要开新局请新建空白对话（<code>rp-director</code>）并发送 <code>/rp</code>。
+                          </p>
                         </>
                       )}
                     </div>
@@ -3271,7 +3409,9 @@ function AgyTavernApp() {
                         <div className="floor-header">
                           <div className="floor-meta" data-search-section="标签">
                             <span className="tag gold">#{turn.floor}</span>
-                            <span className="tag">第 {turn.arc} 段</span>
+                            {(hasMultiArc || turn.arc > 1) && (
+                              <span className="tag">第 {turn.arc} 段</span>
+                            )}
                             {totalRevs > 1 && (
                               <span
                                 className="tag gold"
@@ -3610,7 +3750,7 @@ function AgyTavernApp() {
                                   </div>
                                 </details>
                               ))}
-                            {isLast && !isViewingOldRev && (
+                            {isLast && !isViewingOldRev && isViewingBoundChat && (
                               <div className="amend-bar">
                                 <button
                                   type="button"
@@ -3652,6 +3792,7 @@ function AgyTavernApp() {
                             )}
                             {isLast &&
                               !isViewingOldRev &&
+                              isViewingBoundChat &&
                               amendComposer &&
                               amendComposer.floor === turn.floor && (
                                 <div className="amend-composer-box">
@@ -3731,9 +3872,10 @@ function AgyTavernApp() {
                                   state.activeBranch.forkedFromFloor !== undefined &&
                                   turn.floor <= state.activeBranch.forkedFromFloor,
                               );
+                              const canDirectSendOpt = isViewingBoundChat && !isFreshForkZeroTurns;
                               return (
                                 <div className="options-list">
-                                  {isFreshForkZeroTurns && (
+                                  {isFreshForkZeroTurns && isViewingBoundChat && (
                                     <div className="fork-safe-tip">
                                       🌿 当前为刚分叉的新分支（尚未有新楼层）。为防误发到旧分支，下方选项默认改为「复制」模式，粘贴到新分支输入框发送一轮后即恢复直发。
                                     </div>
@@ -3744,29 +3886,32 @@ function AgyTavernApp() {
                                         className="option-btn"
                                         disabled={busy || sendingChat}
                                         onClick={() =>
-                                          isFreshForkZeroTurns
-                                            ? void copyText(opt, '已复制选项文本，请粘贴到左侧新分支发送')
-                                            : void sendToChat(opt)
+                                          canDirectSendOpt
+                                            ? void sendToChat(opt)
+                                            : void copyText(
+                                                opt,
+                                                isFreshForkZeroTurns
+                                                  ? '已复制选项文本，请粘贴到左侧新分支发送'
+                                                  : '当前为浏览模式，已复制选项文本到剪贴板',
+                                              )
                                         }
                                         title={
-                                          isFreshForkZeroTurns
-                                            ? '刚 Fork 的新分支：点击复制选项，粘贴到新分支发送'
-                                            : canSendMessage
-                                              ? `点击直接发送到所属对话${oi < 4 ? `（快捷键 Alt+${oi + 1}）` : ''}`
-                                              : '点击复制此选项'
+                                          canDirectSendOpt
+                                            ? `点击直接发送到所属对话${oi < 4 ? `（快捷键 Alt+${oi + 1}）` : ''}`
+                                            : '点击复制此选项'
                                         }
                                       >
                                         <span className="option-btn-text">
-                                          {oi < 4 && !isFreshForkZeroTurns && (
+                                          {oi < 4 && canDirectSendOpt && (
                                             <kbd className="opt-kbd">Alt+{oi + 1}</kbd>
                                           )}
                                           <span>{opt}</span>
                                         </span>
                                         <span className="option-arrow">
-                                          {isFreshForkZeroTurns || !canSendMessage ? '复制' : '→'}
+                                          {canDirectSendOpt ? '→' : '复制'}
                                         </span>
                                       </button>
-                                      {canSendMessage && !isFreshForkZeroTurns && (
+                                      {canDirectSendOpt && (
                                         <button
                                           type="button"
                                           className="option-copy-btn"
@@ -3792,7 +3937,8 @@ function AgyTavernApp() {
                     <div className="arc-ready-banner">
                       <div>
                         <strong>
-                          ✦ 上一段已压缩归档，现已进入「{state.activeBranch?.label || `第 ${camp.arcNumber} 段`}」
+                          ✦ 上一段已压缩归档，现已进入「
+                          {formatBranchLabel(state.activeBranch?.label, camp.arcNumber, true)}」
                         </strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
                           在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带本分支新版 6 维档案
@@ -3835,6 +3981,7 @@ function AgyTavernApp() {
               warnKDraft={warnKDraft}
               setWarnKDraft={setWarnKDraft}
               canSendMessage={canSendMessage}
+              canBindCurrentChat={canBindCurrentChat}
               sendToChat={sendToChat}
               callTool={callTool}
               openInspector={openInspector}
