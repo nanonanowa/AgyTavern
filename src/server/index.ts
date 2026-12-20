@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -192,6 +193,16 @@ function getCachedCardAvatarDataUrl(card: CharacterCardData): string | null {
   return dataUrl;
 }
 
+function toClientTurn(t: StoryTurn): StoryTurn {
+  if (!t.varsSnapshot && t.amendPrefix === undefined && t.amendJoiner === undefined) {
+    return t;
+  }
+  const { varsSnapshot: _vs, amendPrefix: _ap, amendJoiner: _aj, ...rest } = t;
+  return rest;
+}
+
+const BRAIN_ROOT_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+
 function computeQuickStateVersion(
   reqCampId?: string,
   reqBranchId?: string,
@@ -201,11 +212,17 @@ function computeQuickStateVersion(
   const effCampId = standby && !reqCampId ? '' : (reqCampId || cfg.activeCampaignId || '').trim();
   const dataDir = store.dataDir;
   const campDir = effCampId ? path.join(dataDir, 'campaigns', effCampId) : '';
+  const camp = campDir ? store.getCampaign(effCampId) : null;
+  const br = camp
+    ? (reqBranchId ? store.getBranch(camp.id, reqBranchId) : null) ||
+      store.getActiveBranch(camp.id)
+    : null;
+  const resolvedBranchId = br?.id || reqBranchId || '';
   const parts = [
     String(stateMutationNonce),
     standby ? 'standby' : 'active',
     effCampId,
-    reqBranchId || '',
+    resolvedBranchId,
     String(statMtimeMsSafe(path.join(dataDir, 'config.json'))),
     String(statMtimeMsSafe(path.join(dataDir, 'hook-state.json'))),
     String(statMtimeMsSafe(path.join(dataDir, 'active-turn.json'))),
@@ -233,23 +250,23 @@ function computeQuickStateVersion(
         String(foregroundLeaseTracker.getLatestBlur()?.atMs || 0),
       ];
     })(),
-    // Periodic 10s tick so live telemetry & brain Fork discovery still refresh cleanly
-    String(Math.floor(Date.now() / BRAIN_SYNC_TTL_MS)),
+    // Fast stat on brain/ detects new Forks immediately without busting cache every 8s when idle
+    String(statMtimeMsSafe(BRAIN_ROOT_DIR)),
+    String(Math.floor(Date.now() / 60_000)),
   ];
-  if (campDir) {
-    const camp = store.getCampaign(effCampId);
-    if (camp) {
-      const br =
-        (reqBranchId ? store.getBranch(camp.id, reqBranchId) : null) ||
-        store.getActiveBranch(camp.id);
-      const effArc = br?.arcNumber || camp.arcNumber || 1;
-      const arcFile = path.join(campDir, 'turns', `arc-${String(effArc).padStart(3, '0')}.jsonl`);
-      parts.push(String(statMtimeMsSafe(arcFile)));
-      if (br) {
-        parts.push(String(statMtimeMsSafe(path.join(campDir, 'branches', br.id, 'vars.json'))));
-        if (br.transcriptPath) {
-          parts.push(String(statMtimeMsSafe(br.transcriptPath)));
-        }
+  if (campDir && camp) {
+    const effArc = br?.arcNumber || camp.arcNumber || 1;
+    const turnsDir = path.join(campDir, 'turns');
+    const arcFile = path.join(turnsDir, `arc-${effArc}.jsonl`);
+    parts.push(String(statMtimeMsSafe(turnsDir)));
+    parts.push(String(statMtimeMsSafe(arcFile)));
+    if (br) {
+      parts.push(String(statMtimeMsSafe(path.join(campDir, 'branches', br.id, 'vars.json'))));
+      if (br.transcriptPath) {
+        parts.push(String(statMtimeMsSafe(br.transcriptPath)));
+        parts.push(
+          String(statMtimeMsSafe(path.join(path.dirname(br.transcriptPath), 'transcript_full.jsonl'))),
+        );
       }
     }
   }
@@ -1139,7 +1156,15 @@ function buildStatePayload(
       return null;
     })(),
     activeCard: activeCard
-      ? { ...activeCard, avatarDataUrl: getCachedCardAvatarDataUrl(activeCard) }
+      ? {
+          id: activeCard.id,
+          name: activeCard.name,
+          firstMessage: activeCard.firstMessage,
+          alternateGreetings: activeCard.alternateGreetings,
+          avatarKey: getCardAvatarSig(activeCard),
+          avatarDataUrl:
+            opts.omitCardListAvatars === false ? getCachedCardAvatarDataUrl(activeCard) : undefined,
+        }
       : null,
     activePreset,
     cards: cards.map((c) => ({
@@ -1149,7 +1174,7 @@ function buildStatePayload(
       embeddedLoreCount: c.embeddedLorebook?.length || 0,
       greetingsCount: 1 + (c.alternateGreetings?.length || 0),
       avatarKey: getCardAvatarSig(c),
-      avatarDataUrl: opts.omitCardListAvatars ? undefined : getCachedCardAvatarDataUrl(c),
+      avatarDataUrl: opts.omitCardListAvatars === false ? getCachedCardAvatarDataUrl(c) : undefined,
       importedAt: c.importedAt,
     })),
     worldbooks: worldbooks.map((w) => ({
@@ -1161,15 +1186,15 @@ function buildStatePayload(
     presets,
     personas,
     arcNumbers,
-    priorArcTurns: priorArcTurns.slice(-150),
-    currentArcTurns,
+    priorArcTurns: priorArcTurns.slice(-150).map(toClientTurn),
+    currentArcTurns: currentArcTurns.map(toClientTurn),
     storedArcTurnCount,
     timelines,
     campaignSessions,
     activeTimelineId,
     totalFloorCount: priorArcTurns.length + currentArcTurns.length,
     archivedTotalCount: priorArcTurns.length,
-    archivedTurnsPreview: priorArcTurns.slice(-40),
+    archivedTurnsPreview: [],
     archive,
     archiveDraft,
     archiveSnapshots,
@@ -2424,14 +2449,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
         if (!forceRefresh && sinceVersion) {
           let effectiveVerCampId = explicitNone ? '' : reqCampId;
+          let effectiveVerBranchId = explicitNone ? undefined : reqBranchId;
           if (!effectiveVerCampId && standby && !explicitNone) {
-            effectiveVerCampId =
-              resolveStandbyForegroundCampaign(store.getActiveTurnContext(), Date.now()).campaign?.id ||
-              '';
+            const fg = resolveStandbyForegroundCampaign(store.getActiveTurnContext(), Date.now());
+            effectiveVerCampId = fg.campaign?.id || '';
+            effectiveVerBranchId = fg.branchId;
           }
           const curVer = computeQuickStateVersion(
             effectiveVerCampId,
-            reqBranchId,
+            effectiveVerBranchId,
             Boolean(standby && !effectiveVerCampId),
           );
           if (curVer === sinceVersion) {
@@ -2445,7 +2471,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           forceCatalogRefresh: forceRefresh,
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
-          omitCardListAvatars: Boolean(args.omitCardListAvatars),
+          omitCardListAvatars: args.omitCardListAvatars !== false,
           standby,
         });
         return {

@@ -1,4 +1,4 @@
-import { App } from '@modelcontextprotocol/ext-apps';
+import { LiteMcpApp as App } from './lite-mcp-app';
 import { applyLayeredCustomCssToDocument, renderRichContentInto, syncHostThemeContext } from './html-panel';
 
 interface ResolvedCustomCssPayload {

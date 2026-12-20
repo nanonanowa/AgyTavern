@@ -1,6 +1,6 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { App } from '@modelcontextprotocol/ext-apps';
+import { LiteMcpApp as App } from './lite-mcp-app';
 import './styles.css';
 import { HighlightText, RichPanelContent, RpMarkdown } from './markdown';
 import { applyLayeredCustomCssToDocument, syncHostThemeContext } from './html-panel';
@@ -153,6 +153,7 @@ function AgyTavernApp() {
   const lastSeenBeaconAtRef = useRef<string>('');
   const lastSeenBlurAtRef = useRef<string>('');
   const snappingRef = useRef<boolean>(false);
+  const pollInFlightRef = useRef<boolean>(false);
 
   const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -247,9 +248,9 @@ function AgyTavernApp() {
         stateVersionRef.current = next.stateVersion;
       }
 
-      // Merge cached card avatars so lightweight polls (`omitCardListAvatars: true`) keep avatars intact
-      // and asynchronously fetch only newly added/changed card avatars.
-      const missingAvatarCardIds: string[] = [];
+      // Merge cached card avatars (including activeCard!) so lightweight polls & cold boots omit
+      // multi-MB PNG base64 payloads and lazily fetch missing avatars once per session via `get_avatars`.
+      const missingAvatarSet = new Set<string>();
       const mergedCards = (next.cards || []).map((c) => {
         const key = c.avatarKey || '';
         if (c.avatarDataUrl !== undefined) {
@@ -261,11 +262,34 @@ function AgyTavernApp() {
           return { ...c, avatarDataUrl: cached.dataUrl };
         }
         if (key) {
-          missingAvatarCardIds.push(c.id);
+          missingAvatarSet.add(c.id);
         }
         return { ...c, avatarDataUrl: cached?.dataUrl ?? null };
       });
-      const hydratedNext: StudioState = { ...next, cards: mergedCards };
+      let mergedActiveCard = next.activeCard;
+      if (mergedActiveCard) {
+        const acKey = mergedActiveCard.avatarKey || '';
+        if (mergedActiveCard.avatarDataUrl !== undefined) {
+          avatarCacheRef.current.set(mergedActiveCard.id, {
+            key: acKey,
+            dataUrl: mergedActiveCard.avatarDataUrl ?? null,
+          });
+        } else {
+          const cachedAc = avatarCacheRef.current.get(mergedActiveCard.id);
+          if (cachedAc && (!acKey || cachedAc.key === acKey)) {
+            mergedActiveCard = { ...mergedActiveCard, avatarDataUrl: cachedAc.dataUrl };
+          } else {
+            if (acKey) missingAvatarSet.add(mergedActiveCard.id);
+            mergedActiveCard = { ...mergedActiveCard, avatarDataUrl: cachedAc?.dataUrl ?? null };
+          }
+        }
+      }
+      const missingAvatarCardIds = Array.from(missingAvatarSet);
+      const hydratedNext: StudioState = {
+        ...next,
+        cards: mergedCards,
+        activeCard: mergedActiveCard,
+      };
 
       if (missingAvatarCardIds.length > 0 && appRef.current && !avatarFetchInFlightRef.current) {
         avatarFetchInFlightRef.current = true;
@@ -284,6 +308,12 @@ function AgyTavernApp() {
                 avatarCacheRef.current.set(c.id, { key: c.avatarKey || '', dataUrl: avs[c.id] ?? null });
               }
             }
+            if (hydratedNext.activeCard && hydratedNext.activeCard.id in avs) {
+              avatarCacheRef.current.set(hydratedNext.activeCard.id, {
+                key: hydratedNext.activeCard.avatarKey || '',
+                dataUrl: avs[hydratedNext.activeCard.id] ?? null,
+              });
+            }
             setState((prev) =>
               prev
                 ? {
@@ -291,6 +321,10 @@ function AgyTavernApp() {
                     cards: prev.cards.map((c) =>
                       c.id in avs ? { ...c, avatarDataUrl: avs[c.id] ?? null } : c,
                     ),
+                    activeCard:
+                      prev.activeCard && prev.activeCard.id in avs
+                        ? { ...prev.activeCard, avatarDataUrl: avs[prev.activeCard.id] ?? null }
+                        : prev.activeCard,
                   }
                 : prev,
             );
@@ -580,7 +614,7 @@ function AgyTavernApp() {
         draftLen: next.archiveDraft?.length || 0,
         archLen: next.archive?.length || 0,
         cards: next.cards?.length || 0,
-        activeAvatar: Boolean(next.activeCard?.avatarDataUrl),
+        activeAvatar: Boolean(hydratedNext.activeCard?.avatarDataUrl),
         wbs: next.worldbooks?.length || 0,
         presets: next.presets?.length || 0,
         activePreset: next.activePreset?.id,
@@ -717,7 +751,7 @@ function AgyTavernApp() {
   );
 
   useEffect(() => {
-    const app = new App({ name: 'AgyTavern', version: '0.2.0' }, {});
+    const app = new App({ name: 'AgyTavern', version: '0.2.0' }, {}, { autoResize: false });
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -745,7 +779,7 @@ function AgyTavernApp() {
             try {
               const res = (await app.callServerTool({
                 name: 'rp_app_dispatch',
-                arguments: { action: 'get_state', payload: { standby: true } },
+                arguments: { action: 'get_state', payload: { standby: true, omitCardListAvatars: true } },
               })) as McpToolResult;
               const sc = res?.structuredContent;
               if (isStudioState(sc)) applyIncomingState(sc);
@@ -775,8 +809,10 @@ function AgyTavernApp() {
     let visTimer: number | undefined;
     const pollOnce = async () => {
       if (document.visibilityState === 'hidden') return;
+      if (pollInFlightRef.current || snappingRef.current) return;
       const app = appRef.current;
       if (!app) return;
+      pollInFlightRef.current = true;
       try {
         const curView = viewCtxRef.current;
         const res = (await app.callServerTool({
@@ -796,6 +832,8 @@ function AgyTavernApp() {
         if (isStudioState(sc)) applyIncomingState(sc, true);
       } catch {
         // ignore transient poll errors
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
 

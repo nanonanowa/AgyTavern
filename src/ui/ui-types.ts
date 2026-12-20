@@ -395,6 +395,7 @@ export interface StudioState {
     name: string;
     firstMessage: string;
     alternateGreetings: string[];
+    avatarKey?: string;
     avatarDataUrl?: string | null;
   } | null;
   activePreset: {
