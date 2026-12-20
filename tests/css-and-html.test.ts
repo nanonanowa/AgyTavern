@@ -24,6 +24,7 @@ import {
   sanitizeRichHtmlForPanel,
   syncHostThemeContext,
 } from '../src/ui/html-panel.js';
+import { splitTextByQuery } from '../src/ui/reader-search.js';
 import { DEFAULT_CONFIG } from '../src/shared/storage.js';
 import type { CharacterCardData, PresetProfile } from '../src/shared/types.js';
 
@@ -352,5 +353,25 @@ describe('Phase 2: CSS Engine, Image CDN Allowlist & HTML Panel Sanitizer', () =
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('splits text case-insensitively into exact highlight segments for line-level search', () => {
+    expect(splitTextByQuery('声乐唱功 1d100 → 4 【大失败】破音，全场大失败！', '大失败')).toEqual([
+      { text: '声乐唱功 1d100 → 4 【', hit: false },
+      { text: '大失败', hit: true },
+      { text: '】破音，全场', hit: false },
+      { text: '大失败', hit: true },
+      { text: '！', hit: false },
+    ]);
+
+    expect(splitTextByQuery('Critical Fail on d100: FAIL!', 'fail')).toEqual([
+      { text: 'Critical ', hit: false },
+      { text: 'Fail', hit: true },
+      { text: ' on d100: ', hit: false },
+      { text: 'FAIL', hit: true },
+      { text: '!', hit: false },
+    ]);
+
+    expect(splitTextByQuery('没有任何匹配文本', '')).toEqual([{ text: '没有任何匹配文本', hit: false }]);
   });
 });

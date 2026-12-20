@@ -9,6 +9,8 @@
  *    event handlers, and `javascript:` URLs.
  */
 
+import { highlightShadowRootText } from './reader-search';
+
 const RICH_HTML_TAG_RE =
   /<(?:style|div|table|thead|tbody|tr|td|th|section|article|header|footer|nav|aside|span|img|svg|details|summary|figure|figcaption|meter|progress|dl|dt|dd|h[1-6]|p|ul|ol|li|hr|br)\b[^>]*>/i;
 
@@ -77,6 +79,18 @@ const SHADOW_PANEL_BASE_CSS = `
   }
   summary { cursor: pointer; font-weight: 600; color: var(--accent, #d9a86c); }
   progress, meter { accent-color: var(--accent, #d9a86c); }
+  mark.rp-search-hit {
+    background: color-mix(in srgb, var(--accent, #d9a86c) 28%, rgba(255, 213, 79, 0.25));
+    color: inherit;
+    border-radius: 3px;
+    padding: 0 2px;
+  }
+  mark.rp-search-hit.is-active {
+    background: var(--accent, #d9a86c);
+    color: var(--accent-contrast, #1c1610);
+    font-weight: 600;
+    box-shadow: 0 0 0 2px var(--accent, #d9a86c);
+  }
   .agy-shadow-root-inner > :first-child { margin-top: 0; }
   .agy-shadow-root-inner > :last-child { margin-bottom: 0; }
 `;
@@ -85,7 +99,11 @@ const SHADOW_PANEL_BASE_CSS = `
  * Mount sanitized rich HTML inside a Shadow DOM host element so embedded `<style>` tags
  * style the status bar cleanly without leaking into the parent document.
  */
-export function mountShadowHtmlPanel(host: HTMLElement, rawHtml: string): void {
+export function mountShadowHtmlPanel(
+  host: HTMLElement,
+  rawHtml: string,
+  highlightQuery?: string,
+): void {
   const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
   const safeHtml = sanitizeRichHtmlForPanel(rawHtml);
 
@@ -146,6 +164,9 @@ export function mountShadowHtmlPanel(host: HTMLElement, rawHtml: string): void {
   walk(tpl.content);
   inner.appendChild(tpl.content);
   shadow.appendChild(inner);
+  if (highlightQuery && highlightQuery.trim()) {
+    highlightShadowRootText(shadow, highlightQuery);
+  }
 }
 
 /**

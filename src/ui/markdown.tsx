@@ -1,7 +1,39 @@
 import React, { useEffect, useRef } from 'react';
 import { looksLikeRichHtml, mountShadowHtmlPanel } from './html-panel';
+import { splitTextByQuery } from './reader-search';
 
-function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNode[] {
+function renderHighlightedString(
+  text: string,
+  query: string | undefined,
+  keyPrefix: string,
+): React.ReactNode {
+  if (!text) return text;
+  const q = query?.trim();
+  if (!q) return text;
+  const segs = splitTextByQuery(text, q);
+  if (segs.length === 1 && !segs[0].hit) return text;
+  return segs.map((seg, idx) =>
+    seg.hit ? (
+      <mark key={`${keyPrefix}-h${idx}`} className="rp-search-hit" data-agy-search-hit="1">
+        {seg.text}
+      </mark>
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t${idx}`}>{seg.text}</React.Fragment>
+    ),
+  );
+}
+
+export const HighlightText: React.FC<{
+  text: string;
+  query?: string;
+}> = React.memo(({ text, query }) => <>{renderHighlightedString(text, query, 'ht')}</>);
+
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  depth = 0,
+  highlightQuery?: string,
+): React.ReactNode[] {
   // Tokenize: images, links, inline code, bold+italic, bold, italic, strikethrough, Chinese dialogue quotes
   const re =
     /(!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|`[^`\n]+`|\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|~~[^~\n]+?~~|\*[^*\n]+?\*|“[^”\n]+”|「[^」\n]+」|『[^』\n]+』)/g;
@@ -12,7 +44,9 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
 
   while ((match = re.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      out.push(text.slice(lastIdx, match.index));
+      out.push(
+        renderHighlightedString(text.slice(lastIdx, match.index), highlightQuery, `${keyPrefix}-p${partIdx++}`),
+      );
     }
     const token = match[0];
     const k = `${keyPrefix}-${partIdx++}`;
@@ -30,7 +64,7 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
           />,
         );
       } else {
-        out.push(token);
+        out.push(renderHighlightedString(token, highlightQuery, k));
       }
     } else if (token.startsWith('[')) {
       const m = token.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
@@ -43,40 +77,44 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
             target="_blank"
             rel="noopener noreferrer"
           >
-            {m[1]}
+            {renderHighlightedString(m[1], highlightQuery, k)}
           </a>,
         );
       } else {
-        out.push(token);
+        out.push(renderHighlightedString(token, highlightQuery, k));
       }
     } else if (token.startsWith('`') && token.endsWith('`')) {
       out.push(
         <code key={k} className="rp-code">
-          {token.slice(1, -1)}
+          {renderHighlightedString(token.slice(1, -1), highlightQuery, k)}
         </code>,
       );
     } else if (token.startsWith('***') && token.endsWith('***')) {
       out.push(
         <strong key={k} className="rp-bold">
-          <em className="rp-em">{token.slice(3, -3)}</em>
+          <em className="rp-em">{renderHighlightedString(token.slice(3, -3), highlightQuery, k)}</em>
         </strong>,
       );
     } else if (token.startsWith('**') && token.endsWith('**')) {
       out.push(
         <strong key={k} className="rp-bold">
-          {depth < 3 ? renderInline(token.slice(2, -2), k, depth + 1) : token.slice(2, -2)}
+          {depth < 3
+            ? renderInline(token.slice(2, -2), k, depth + 1, highlightQuery)
+            : renderHighlightedString(token.slice(2, -2), highlightQuery, k)}
         </strong>,
       );
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
       out.push(
         <del key={k} className="rp-del">
-          {token.slice(2, -2)}
+          {renderHighlightedString(token.slice(2, -2), highlightQuery, k)}
         </del>,
       );
     } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
       out.push(
         <em key={k} className="rp-em">
-          {depth < 3 ? renderInline(token.slice(1, -1), k, depth + 1) : token.slice(1, -1)}
+          {depth < 3
+            ? renderInline(token.slice(1, -1), k, depth + 1, highlightQuery)
+            : renderHighlightedString(token.slice(1, -1), highlightQuery, k)}
         </em>,
       );
     } else if (
@@ -90,18 +128,20 @@ function renderInline(text: string, keyPrefix: string, depth = 0): React.ReactNo
       out.push(
         <span key={k} className="rp-dialogue">
           {openQ}
-          {depth < 3 ? renderInline(inner, k, depth + 1) : inner}
+          {depth < 3
+            ? renderInline(inner, k, depth + 1, highlightQuery)
+            : renderHighlightedString(inner, highlightQuery, k)}
           {closeQ}
         </span>,
       );
     } else {
-      out.push(token);
+      out.push(renderHighlightedString(token, highlightQuery, k));
     }
     lastIdx = re.lastIndex;
   }
 
   if (lastIdx < text.length) {
-    out.push(text.slice(lastIdx));
+    out.push(renderHighlightedString(text.slice(lastIdx), highlightQuery, `${keyPrefix}-end`));
   }
   return out;
 }
@@ -128,7 +168,8 @@ export const RpMarkdown: React.FC<{
   text: string;
   className?: string;
   style?: React.CSSProperties;
-}> = React.memo(({ text, className, style }) => {
+  highlightQuery?: string;
+}> = React.memo(({ text, className, style, highlightQuery }) => {
   const normalized = String(text || '').replace(/\r\n/g, '\n').trim();
   if (!normalized) return null;
 
@@ -155,9 +196,10 @@ export const RpMarkdown: React.FC<{
         i += 1;
       }
       if (i < lines.length) i += 1;
+      const cbKey = `b${bIdx++}`;
       blocks.push(
-        <pre key={`b${bIdx++}`} className="rp-codeblock">
-          {codeLines.join('\n')}
+        <pre key={cbKey} className="rp-codeblock">
+          {renderHighlightedString(codeLines.join('\n'), highlightQuery, cbKey)}
         </pre>,
       );
       continue;
@@ -179,7 +221,7 @@ export const RpMarkdown: React.FC<{
             <thead>
               <tr>
                 {headers.map((h, hi) => (
-                  <th key={hi}>{renderInline(h, `${tblKey}-h${hi}`)}</th>
+                  <th key={hi}>{renderInline(h, `${tblKey}-h${hi}`, 0, highlightQuery)}</th>
                 ))}
               </tr>
             </thead>
@@ -188,7 +230,7 @@ export const RpMarkdown: React.FC<{
                 {rows.map((row, ri) => (
                   <tr key={ri}>
                     {headers.map((_, ci) => (
-                      <td key={ci}>{renderInline(row[ci] || '', `${tblKey}-r${ri}-c${ci}`)}</td>
+                      <td key={ci}>{renderInline(row[ci] || '', `${tblKey}-r${ri}-c${ci}`, 0, highlightQuery)}</td>
                     ))}
                   </tr>
                 ))}
@@ -217,7 +259,7 @@ export const RpMarkdown: React.FC<{
       const level = hMatch[1].length;
       blocks.push(
         <div key={`b${bIdx++}`} className={`rp-h rp-h${level}`}>
-          {renderInline(hMatch[2], `h${bIdx}`)}
+          {renderInline(hMatch[2], `h${bIdx}`, 0, highlightQuery)}
         </div>,
       );
       i += 1;
@@ -236,7 +278,7 @@ export const RpMarkdown: React.FC<{
           {quoteLines.map((ql, qi) => (
             <React.Fragment key={qi}>
               {qi > 0 && <br />}
-              {renderInline(ql, `q${bIdx}-${qi}`)}
+              {renderInline(ql, `q${bIdx}-${qi}`, 0, highlightQuery)}
             </React.Fragment>
           ))}
         </blockquote>,
@@ -254,7 +296,7 @@ export const RpMarkdown: React.FC<{
       blocks.push(
         <ul key={`b${bIdx++}`} className="rp-list">
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it, `ul${bIdx}-${ii}`)}</li>
+            <li key={ii}>{renderInline(it, `ul${bIdx}-${ii}`, 0, highlightQuery)}</li>
           ))}
         </ul>,
       );
@@ -271,7 +313,7 @@ export const RpMarkdown: React.FC<{
       blocks.push(
         <ol key={`b${bIdx++}`} className="rp-list">
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it, `ol${bIdx}-${ii}`)}</li>
+            <li key={ii}>{renderInline(it, `ol${bIdx}-${ii}`, 0, highlightQuery)}</li>
           ))}
         </ol>,
       );
@@ -303,7 +345,7 @@ export const RpMarkdown: React.FC<{
         {paraLines.map((pl, pi) => (
           <React.Fragment key={pi}>
             {pi > 0 && <br />}
-            {renderInline(pl, `p${bIdx}-${pi}`)}
+            {renderInline(pl, `p${bIdx}-${pi}`, 0, highlightQuery)}
           </React.Fragment>
         ))}
       </p>,
@@ -320,17 +362,19 @@ export const RpMarkdown: React.FC<{
 /**
  * Isolated Shadow DOM container for rich HTML + `<style>` status bars inside RP panels.
  */
-export const ShadowHtmlPanel: React.FC<{ html: string; className?: string }> = React.memo(
-  ({ html, className }) => {
-    const hostRef = useRef<HTMLDivElement | null>(null);
-    useEffect(() => {
-      if (hostRef.current) {
-        mountShadowHtmlPanel(hostRef.current, html);
-      }
-    }, [html]);
-    return <div ref={hostRef} className={`shadow-panel-host ${className || ''}`.trim()} />;
-  },
-);
+export const ShadowHtmlPanel: React.FC<{
+  html: string;
+  className?: string;
+  highlightQuery?: string;
+}> = React.memo(({ html, className, highlightQuery }) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (hostRef.current) {
+      mountShadowHtmlPanel(hostRef.current, html, highlightQuery);
+    }
+  }, [html, highlightQuery]);
+  return <div ref={hostRef} className={`shadow-panel-host ${className || ''}`.trim()} />;
+});
 
 /**
  * Smart panel content renderer: renders rich HTML/CSS status bars inside Shadow DOM
@@ -340,13 +384,14 @@ export const RichPanelContent: React.FC<{
   text: string;
   className?: string;
   style?: React.CSSProperties;
-}> = React.memo(({ text, className, style }) => {
+  highlightQuery?: string;
+}> = React.memo(({ text, className, style, highlightQuery }) => {
   if (looksLikeRichHtml(text)) {
     return (
       <div className={className} style={style}>
-        <ShadowHtmlPanel html={text} />
+        <ShadowHtmlPanel html={text} highlightQuery={highlightQuery} />
       </div>
     );
   }
-  return <RpMarkdown text={text} className={className} style={style} />;
+  return <RpMarkdown text={text} className={className} style={style} highlightQuery={highlightQuery} />;
 });
