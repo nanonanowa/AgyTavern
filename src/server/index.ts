@@ -29,6 +29,7 @@ import {
   extractLatestTurnFromTranscript,
   extractOocExcerptsFromTranscript,
   readTranscriptTelemetry,
+  resolveTranscriptPath,
   sanitizeHostUserMessage,
   stripLegacyStoryWrappers,
   type CampaignTimelineSummary,
@@ -483,6 +484,132 @@ function readTurnBarHtmlCached(): string {
   return html;
 }
 
+let cachedMostRecentDiskBound: {
+  atMs: number;
+  campaignId: string;
+  branchId: string;
+} | null = null;
+
+/**
+ * Scan bound RP branches' `transcript.jsonl` / `transcript_full.jsonl` mtimes (cached 1.5s, zero file reads)
+ * so cold app launches and post-`/compact` side-pane opens (where historical turn-bars are collapsed/virtualized)
+ * immediately lock onto the most recently active bound RP conversation & branch.
+ */
+function findMostRecentBoundCampaignOnDisk(
+  campaigns: CampaignMeta[],
+  hookState: ReturnType<TavernStore['getHookState']>,
+  nowMs: number,
+): { campaign: CampaignMeta; branchId?: string } | null {
+  if (cachedMostRecentDiskBound && nowMs - cachedMostRecentDiskBound.atMs < 1_500) {
+    const c = store.getCampaign(cachedMostRecentDiskBound.campaignId);
+    if (c) return { campaign: c, branchId: cachedMostRecentDiskBound.branchId || undefined };
+  }
+
+  let bestMtime = 0;
+  let bestCamp: CampaignMeta | null = null;
+  let bestBranchId = '';
+
+  const campById = new Map(campaigns.map((c) => [c.id, c]));
+
+  for (const camp of campaigns) {
+    const branches = store.listBranches(camp.id);
+    for (const br of branches) {
+      if (!br.conversationId && !br.transcriptPath) continue;
+      const baseFp = resolveTranscriptPath(br.transcriptPath, br.conversationId);
+      if (!baseFp) continue;
+      const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
+      const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
+      if (mt > bestMtime) {
+        bestMtime = mt;
+        bestCamp = camp;
+        bestBranchId = br.id;
+      }
+    }
+  }
+
+  for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
+    if (!meta?.campaignId) continue;
+    const camp = campById.get(meta.campaignId);
+    if (!camp) continue;
+    const baseFp = resolveTranscriptPath(meta.transcriptPath, convId);
+    if (!baseFp) continue;
+    const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
+    const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
+    if (mt > bestMtime) {
+      bestMtime = mt;
+      bestCamp = camp;
+      const matchedBr = store.findBranchByConversation(camp.id, convId);
+      bestBranchId = matchedBr?.id || camp.activeBranchId || '';
+    }
+  }
+
+  if (bestCamp) {
+    cachedMostRecentDiskBound = {
+      atMs: nowMs,
+      campaignId: bestCamp.id,
+      branchId: bestBranchId,
+    };
+    return { campaign: bestCamp, branchId: bestBranchId || undefined };
+  }
+  return null;
+}
+
+function resolveAutoDetectedCampaign(
+  campaigns: CampaignMeta[],
+  config: ReturnType<TavernStore['getConfig']>,
+  hookState: ReturnType<TavernStore['getHookState']>,
+  activeTurnCtx: ReturnType<TavernStore['getActiveTurnContext']>,
+  nowMs: number,
+): { campaign: CampaignMeta | null; branchId?: string } {
+  // 1. Fresh inline turn-bar mount/reveal/resize beacon (<= 15s) vs live PreInvocation turn (<= 60s)
+  const beaconMs =
+    latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 15_000
+      ? latestTurnBeaconEvent.atMs
+      : -1;
+  let liveTurnMs = -1;
+  if (activeTurnCtx?.campaignId) {
+    const parsed = activeTurnCtx.updatedAt ? Date.parse(activeTurnCtx.updatedAt) : NaN;
+    if (Number.isFinite(parsed) && nowMs - parsed < 60_000) {
+      liveTurnMs = parsed;
+    } else {
+      const baseFp = resolveTranscriptPath(activeTurnCtx.transcriptPath, activeTurnCtx.conversationId);
+      if (baseFp) {
+        const fullFp = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
+        const mt = Math.max(statMtimeMsSafe(baseFp), statMtimeMsSafe(fullFp));
+        if (mt > 0 && nowMs - mt < 30_000) {
+          liveTurnMs = mt;
+        }
+      }
+    }
+  }
+
+  if (beaconMs >= liveTurnMs && beaconMs > 0 && latestTurnBeaconEvent) {
+    const camp = store.getCampaign(latestTurnBeaconEvent.campaignId);
+    if (camp) return { campaign: camp, branchId: latestTurnBeaconEvent.branchId };
+  }
+  if (liveTurnMs > beaconMs && liveTurnMs > 0 && activeTurnCtx) {
+    const camp = store.getCampaign(activeTurnCtx.campaignId);
+    if (camp) return { campaign: camp, branchId: activeTurnCtx.branchId };
+  }
+
+  // 2. Active configured campaign (e.g. freshly created 0-turn campaign or last selected campaign)
+  //    cross-checked against the most recently active bound RP transcript on disk!
+  const cfgCamp = config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null;
+  const diskRecent = findMostRecentBoundCampaignOnDisk(campaigns, hookState, nowMs);
+  if (cfgCamp) {
+    // If config.activeCampaignId is a brand-new 0-turn unstarted campaign created more recently than disk transcript, keep it
+    const cfgUpdatedMs = Date.parse(cfgCamp.updatedAt || cfgCamp.createdAt || '') || 0;
+    if (store.countCampaignTurns(cfgCamp.id) === 0 && cfgUpdatedMs > 0) {
+      return { campaign: cfgCamp, branchId: cfgCamp.activeBranchId };
+    }
+  }
+  if (diskRecent) {
+    return diskRecent;
+  }
+  const fallback = cfgCamp || campaigns[0] || null;
+  return { campaign: fallback, branchId: fallback?.activeBranchId };
+}
+
 function resolveCampaignAndBranchForApp(args: Record<string, unknown>): {
   campaign: CampaignMeta | null;
   branch: CampaignBranch | null;
@@ -544,23 +671,24 @@ function buildStatePayload(
   }
 
   const activeTurnCtx = store.getActiveTurnContext();
+  const hookState = store.getHookState();
 
   let activeCampaign: CampaignMeta | null = null;
+  let autoDetectedBranchId: string | undefined;
   if (explicitNone) {
     activeCampaign = null;
   } else if (reqCampId) {
     activeCampaign = store.getCampaign(reqCampId) || null;
-  } else if (opts.standby) {
-    // Pure Option B UI invariant: brand-new / unbound conversations default to unselected standby
-    // unless an inline turn-bar in an existing RP conversation JUST emitted a reveal/mount beacon (<= 3.5s).
-    if (latestTurnBeaconEvent && nowMs - latestTurnBeaconEvent.atMs < 3_500) {
-      activeCampaign = store.getCampaign(latestTurnBeaconEvent.campaignId) || null;
-    }
   } else {
-    activeCampaign =
-      (config.activeCampaignId ? store.getCampaign(config.activeCampaignId) : null) ||
-      campaigns[0] ||
-      null;
+    const detected = resolveAutoDetectedCampaign(
+      campaigns,
+      config,
+      hookState,
+      activeTurnCtx,
+      nowMs,
+    );
+    activeCampaign = detected.campaign;
+    autoDetectedBranchId = detected.branchId;
   }
 
   const cards = store.listCards();
@@ -577,7 +705,6 @@ function buildStatePayload(
     presets[0] ||
     null;
 
-  const hookState = store.getHookState();
   const arcNumbers = activeCampaign ? store.listArcNumbers(activeCampaign.id) : [];
 
   // Ensure branch DAG exists & sync any freshly Forked conversations from brain/ (debounced per campaign)
@@ -657,6 +784,12 @@ function buildStatePayload(
       const fromLiveTurn = store.getBranch(activeCampaign.id, activeTurnCtx.branchId);
       if (fromLiveTurn && fromLiveTurn.id === activeTurnCtx.branchId) {
         activeBranch = fromLiveTurn;
+      }
+    }
+    if (!activeBranch && autoDetectedBranchId) {
+      const fromAuto = store.getBranch(activeCampaign.id, autoDetectedBranchId);
+      if (fromAuto && fromAuto.id === autoDetectedBranchId) {
+        activeBranch = fromAuto;
       }
     }
     if (!activeBranch) {
@@ -910,7 +1043,7 @@ function buildStatePayload(
     stateVersion: computeQuickStateVersion(
       activeCampaign?.id,
       activeBranch?.id,
-      Boolean(opts.standby && !activeCampaign),
+      explicitNone,
     ),
     resolvedCss: resolveEffectiveCustomCss({
       config,
@@ -1075,7 +1208,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           tab: {
             type: 'string',
-            enum: ['reader', 'setup', 'logs'],
+            enum: ['reader', 'setup'],
             description: 'Optional tab to focus in the UI.',
           },
         },
@@ -1374,8 +1507,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   try {
     switch (effectiveName) {
       case 'rp_open_reader': {
-        const state = buildStatePayload({ standby: true });
-        const tab = typeof args.tab === 'string' ? args.tab : 'reader';
+        const state = buildStatePayload();
+        const tab = args.tab === 'setup' ? 'setup' : 'reader';
         return {
           content: [
             {
@@ -2024,14 +2157,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'rp_app_get_state': {
         const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
         const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
-        const standby = Boolean(args.standby) || reqCampId === '__none__';
+        const explicitNone = reqCampId === '__none__';
         const forceRefresh = Boolean(args.forceRefresh);
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
         if (!forceRefresh && sinceVersion) {
           const curVer = computeQuickStateVersion(
-            reqCampId === '__none__' ? '' : reqCampId,
+            explicitNone ? '' : reqCampId,
             reqBranchId,
-            standby,
+            explicitNone,
           );
           if (curVer === sinceVersion) {
             return {
@@ -2045,7 +2178,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
           omitCardListAvatars: Boolean(args.omitCardListAvatars),
-          standby,
         });
         return {
           content: [{ type: 'text', text: 'ok' }],

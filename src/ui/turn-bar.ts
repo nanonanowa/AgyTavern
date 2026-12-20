@@ -71,6 +71,8 @@ let payload: TurnBarPayload | null = null;
 let connected = false;
 let canSendMessage = false;
 let lastBeaconAt = 0;
+let pendingInitialBeacon = false;
+let resizeBeaconTimer: number | undefined;
 let busy = false;
 let sendingOptIdx: number | null = null;
 let editingNote = false;
@@ -451,13 +453,24 @@ function render() {
   root.appendChild(wrap);
 }
 
-function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal') {
-  if (!connected || !payload?.turn?.id) return;
-  if (document.visibilityState !== 'visible') return;
+function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal' | 'resize', force = false) {
+  if (!connected || !payload?.turn?.id) {
+    pendingInitialBeacon = true;
+    return;
+  }
+  if (document.visibilityState !== 'visible') {
+    pendingInitialBeacon = true;
+    return;
+  }
   const rect = root.getBoundingClientRect();
-  if (rect.width <= 0 && rect.height <= 0) return;
+  if (rect.width <= 0 && rect.height <= 0) {
+    pendingInitialBeacon = true;
+    return;
+  }
   const now = Date.now();
-  if (now - lastBeaconAt < 1200) return;
+  const minGapMs = force ? 220 : 1200;
+  if (now - lastBeaconAt < minGapMs) return;
+  pendingInitialBeacon = false;
   lastBeaconAt = now;
   const branchId = payload.branchId || payload.turn.branchId;
   void app
@@ -490,19 +503,29 @@ function emitTurnBeacon(reason: 'mount' | 'visible' | 'reveal') {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    emitTurnBeacon('visible');
+    emitTurnBeacon('visible', pendingInitialBeacon);
   }
 });
 
-// Detect cached-conversation tab switches inside the same Desktop window (CSS display:none -> visible
-// does not fire document.visibilitychange, so track layout/viewport transitions via ResizeObserver & IntersectionObserver)
-let wasLaidOut = root.getBoundingClientRect().width > 0;
+// Detect cached-conversation tab switches (CSS display:none -> visible: 0 -> >0) AND
+// side-pane open/reopen horizontal resizes (e.g. clicking `+ -> AgyTavern` narrows the visible chat column!)
+let lastLaidOutWidth = Math.round(root.getBoundingClientRect().width);
+let wasLaidOut = lastLaidOutWidth > 0;
 if (typeof ResizeObserver !== 'undefined') {
   const ro = new ResizeObserver((entries) => {
-    const w = entries[0]?.contentRect?.width ?? 0;
+    const w = Math.round(entries[0]?.contentRect?.width ?? root.getBoundingClientRect().width);
     const isNowLaidOut = w > 0;
-    if (isNowLaidOut && !wasLaidOut) {
-      emitTurnBeacon('reveal');
+    if (isNowLaidOut && (!wasLaidOut || pendingInitialBeacon)) {
+      lastLaidOutWidth = w;
+      emitTurnBeacon('reveal', true);
+    } else if (isNowLaidOut && wasLaidOut && lastLaidOutWidth > 0 && Math.abs(w - lastLaidOutWidth) >= 12) {
+      lastLaidOutWidth = w;
+      if (resizeBeaconTimer !== undefined) window.clearTimeout(resizeBeaconTimer);
+      resizeBeaconTimer = window.setTimeout(() => {
+        emitTurnBeacon('resize', true);
+      }, 90);
+    } else if (isNowLaidOut) {
+      lastLaidOutWidth = w;
     }
     wasLaidOut = isNowLaidOut;
   });

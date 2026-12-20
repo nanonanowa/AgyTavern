@@ -2268,29 +2268,7 @@ details.comment-details[open] summary.comment-label::before {
   border: 1px solid var(--border-main);
 }
 
-/* ---- Logs Search & Arc Chips ---- */
-.logs-search-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 9px;
-}
-
-.arc-chips-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-
-.arc-chips-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--border-main);
-  margin: 0 2px;
-}
-
+/* ---- Arc Divider & Banners ---- */
 .arc-divider {
   display: flex;
   flex-wrap: wrap;

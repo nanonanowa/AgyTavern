@@ -57,7 +57,7 @@ tools: []
    - 压缩后若需查阅更早楼层原句或历史 OOC 共识，直接调用 `rp_recall_floors`（支持 `offset` 分页与 `summaryOnly: true` 快速概览，忽略摘要末尾可能出现的底层日志路径提示）。
 
 5. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
-   - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "setup" | "logs" }`
+   - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "setup" }`
    - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（支持 `amend` / `amendAfterAnchor` 修订上一楼）
    - `rp_list_sessions`: 列出当前剧目或全部剧目各分支对应的历史对话直跳链接（`/sessions`）
    - `rp_recall_floors`: 无痕闪回查询已归档原楼层与历史 OOC 记录；支持**多段精确楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**中英文 BM25 关键词检索**（`query`）、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页（单次安全限长，绝不截断）

@@ -6,7 +6,6 @@ import { HighlightText, RichPanelContent, RpMarkdown } from './markdown';
 import { applyLayeredCustomCssToDocument, syncHostThemeContext } from './html-panel';
 import { collectRenderedSearchHits, type ReaderSearchHitInfo } from './reader-search';
 import { SetupTab } from './SetupTab';
-import { LogsTab } from './LogsTab';
 import {
   buildRailEntries,
   formatRailItemClock,
@@ -114,6 +113,11 @@ function AgyTavernApp() {
   const [searchHitListOpen, setSearchHitListOpen] = useState(true);
   const [searchScrollTick, setSearchScrollTick] = useState(0);
   const prevHighlightQueryRef = useRef('');
+  const [loadedFullPriorTurns, setLoadedFullPriorTurns] = useState<{
+    key: string;
+    turns: StudioState['priorArcTurns'];
+  } | null>(null);
+  const [loadingOlderPrior, setLoadingOlderPrior] = useState(false);
 
   // Setup & inspector state
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
@@ -141,6 +145,7 @@ function AgyTavernApp() {
   const mountedAtRef = useRef<number>(Date.now());
   const becameVisibleAtRef = useRef<number>(Date.now());
   const userPinnedBranchRef = useRef<boolean>(false);
+  const manualStandbyRef = useRef<boolean>(false);
   const lastSeenTurnAtRef = useRef<string>('');
   const lastSeenForkAtRef = useRef<string>('');
   const lastSeenBeaconAtRef = useRef<string>('');
@@ -335,88 +340,110 @@ function AgyTavernApp() {
       };
 
       if (!isPoll) {
-        viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
-        if (next.liveTurnEvent?.updatedAt && !lastSeenTurnAtRef.current) {
-          lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
+        if (nextCampId) {
+          manualStandbyRef.current = false;
+          viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
+        } else {
+          viewCtxRef.current = {
+            campaignId: manualStandbyRef.current ? '__none__' : '',
+            branchId: '',
+          };
         }
-        if (next.freshForkEvent?.updatedAt && !lastSeenForkAtRef.current) {
-          lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
-        }
-        if (next.turnBeaconEvent?.updatedAt && !lastSeenBeaconAtRef.current) {
-          lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
+        if (nextCampId) {
+          if (next.liveTurnEvent?.updatedAt && !lastSeenTurnAtRef.current) {
+            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
+          }
+          if (next.freshForkEvent?.updatedAt && !lastSeenForkAtRef.current) {
+            lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
+          }
+          if (next.turnBeaconEvent?.updatedAt && !lastSeenBeaconAtRef.current) {
+            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
+          }
         }
       } else if (document.visibilityState === 'visible') {
         const curView = viewCtxRef.current;
         const becameVisAt = becameVisibleAtRef.current;
-        const inStandby = !curView.campaignId;
-        // When in Standby (brand-new / unbound chat), ONLY snap to events that happened AFTER this frame became visible
-        // so switching from an RP chat into a new blank chat never inherits the old chat's campaign!
-        const liveWindowMs = inStandby ? 500 : 15_000;
-        const beaconWindowMs = inStandby ? 1500 : 15_000;
-
-        // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
-        if (
-          next.liveTurnEvent?.updatedAt &&
-          next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
-        ) {
-          lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
-          const evMs = Date.parse(next.liveTurnEvent.updatedAt);
-          if (
-            Number.isFinite(evMs) &&
-            evMs >= becameVisAt - liveWindowMs &&
-            (next.liveTurnEvent.branchId !== curView.branchId ||
-              next.liveTurnEvent.campaignId !== curView.campaignId)
-          ) {
-            snapThisIframeTo(next.liveTurnEvent.campaignId, next.liveTurnEvent.branchId);
-            return;
+        const inStandby = !curView.campaignId || curView.campaignId === '__none__';
+        const isFreshMount = Date.now() - mountedAtRef.current < 15_000;
+        if (!curView.campaignId && nextCampId) {
+          manualStandbyRef.current = false;
+          viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
+          if (next.turnBeaconEvent?.updatedAt) {
+            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
           }
-        }
-
-        // Layer 3b: Brand-new Fork discovered right after clicking Fork
-        if (
-          next.freshForkEvent?.updatedAt &&
-          next.freshForkEvent.updatedAt !== lastSeenForkAtRef.current
-        ) {
-          lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
-          const evMs = Date.parse(next.freshForkEvent.updatedAt);
-          const isFreshFrame =
-            !inStandby && Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
-          const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 500;
-          if (
-            (isFreshFrame || happenedWhileVisible) &&
-            (next.freshForkEvent.branchId !== curView.branchId ||
-              next.freshForkEvent.campaignId !== curView.campaignId)
-          ) {
-            const lbl = next.freshForkEvent.label ? `「${next.freshForkEvent.label}」` : '';
-            snapThisIframeTo(
-              next.freshForkEvent.campaignId,
-              next.freshForkEvent.branchId,
-              `🌿 已自动切至新分支${lbl}`,
-            );
-            return;
+          if (next.liveTurnEvent?.updatedAt) {
+            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
           }
-        }
+        } else {
+          // On cold app startup / freshly opened side pane (<15s), allow a wider window for sibling turn-bar mount/resize beacons;
+          // once an unbound standby tab sits idle, only react to events occurring after visibility.
+          const liveWindowMs = inStandby ? (isFreshMount ? 20_000 : 1_500) : 15_000;
+          const beaconWindowMs = inStandby ? (isFreshMount ? 15_000 : 2_500) : 15_000;
 
-        // Layer 2: Trajectory turn-bar mount/reveal beacon (works across restarts, cached tabs & >5 conversations)
-        // Cross-campaign beacons ALWAYS switch card/campaign; same-campaign inCurrentArc guards against scroll-up snaps.
-        if (
-          next.turnBeaconEvent?.updatedAt &&
-          next.turnBeaconEvent.updatedAt !== lastSeenBeaconAtRef.current
-        ) {
-          lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
-          const evMs = Date.parse(next.turnBeaconEvent.updatedAt);
-          const isDifferentCampaign = next.turnBeaconEvent.campaignId !== curView.campaignId;
-          const isDifferentBranch = next.turnBeaconEvent.branchId !== curView.branchId;
-          const blockedBySameArcScrollUp =
-            !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
+          // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
           if (
-            Number.isFinite(evMs) &&
-            evMs >= becameVisAt - beaconWindowMs &&
-            !blockedBySameArcScrollUp &&
-            (isDifferentCampaign || isDifferentBranch)
+            next.liveTurnEvent?.updatedAt &&
+            next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
           ) {
-            snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
-            return;
+            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
+            const evMs = Date.parse(next.liveTurnEvent.updatedAt);
+            if (
+              Number.isFinite(evMs) &&
+              evMs >= becameVisAt - liveWindowMs &&
+              (next.liveTurnEvent.branchId !== curView.branchId ||
+                next.liveTurnEvent.campaignId !== curView.campaignId)
+            ) {
+              snapThisIframeTo(next.liveTurnEvent.campaignId, next.liveTurnEvent.branchId);
+              return;
+            }
+          }
+
+          // Layer 3b: Brand-new Fork discovered right after clicking Fork
+          if (
+            next.freshForkEvent?.updatedAt &&
+            next.freshForkEvent.updatedAt !== lastSeenForkAtRef.current
+          ) {
+            lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
+            const evMs = Date.parse(next.freshForkEvent.updatedAt);
+            const isFreshFrame =
+              !inStandby && Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
+            const happenedWhileVisible = Number.isFinite(evMs) && evMs >= becameVisAt - 1_000;
+            if (
+              (isFreshFrame || happenedWhileVisible) &&
+              (next.freshForkEvent.branchId !== curView.branchId ||
+                next.freshForkEvent.campaignId !== curView.campaignId)
+            ) {
+              const lbl = next.freshForkEvent.label ? `「${next.freshForkEvent.label}」` : '';
+              snapThisIframeTo(
+                next.freshForkEvent.campaignId,
+                next.freshForkEvent.branchId,
+                `🌿 已自动切至新分支${lbl}`,
+              );
+              return;
+            }
+          }
+
+          // Layer 2: Trajectory turn-bar mount/reveal/resize beacon
+          // Cross-campaign beacons ALWAYS switch card/campaign; same-campaign inCurrentArc guards against scroll-up snaps.
+          if (
+            next.turnBeaconEvent?.updatedAt &&
+            next.turnBeaconEvent.updatedAt !== lastSeenBeaconAtRef.current
+          ) {
+            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
+            const evMs = Date.parse(next.turnBeaconEvent.updatedAt);
+            const isDifferentCampaign = next.turnBeaconEvent.campaignId !== curView.campaignId;
+            const isDifferentBranch = next.turnBeaconEvent.branchId !== curView.branchId;
+            const blockedBySameArcScrollUp =
+              !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
+            if (
+              Number.isFinite(evMs) &&
+              evMs >= becameVisAt - beaconWindowMs &&
+              !blockedBySameArcScrollUp &&
+              (isDifferentCampaign || isDifferentBranch)
+            ) {
+              snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
+              return;
+            }
           }
         }
       }
@@ -503,7 +530,7 @@ function AgyTavernApp() {
       if (!isPoll) {
         if (hydratedNext.focusTab) {
           const ft = hydratedNext.focusTab as string;
-          setTab(ft === 'reader' || ft === 'setup' || ft === 'logs' ? ft : 'setup');
+          setTab(ft === 'setup' ? 'setup' : 'reader');
         }
         if (hydratedNext.toast) showToast(hydratedNext.toast, 'ok');
         if (hydratedNext.activeCampaign) {
@@ -643,7 +670,7 @@ function AgyTavernApp() {
             try {
               const res = (await app.callServerTool({
                 name: 'rp_app_dispatch',
-                arguments: { action: 'get_state', payload: { standby: true } },
+                arguments: { action: 'get_state', payload: {} },
               })) as McpToolResult;
               const sc = res?.structuredContent;
               if (isStudioState(sc)) applyIncomingState(sc);
@@ -682,7 +709,7 @@ function AgyTavernApp() {
           arguments: {
             action: 'get_state',
             payload: {
-              ...(curView.campaignId ? { campaignId: curView.campaignId } : { standby: true }),
+              ...(curView.campaignId ? { campaignId: curView.campaignId } : {}),
               ...(curView.branchId ? { branchId: curView.branchId } : {}),
               ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
               omitCardListAvatars: true,
@@ -709,17 +736,21 @@ function AgyTavernApp() {
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
-    // Quick post-mount check so a sibling turn-bar beacon that lands right after cold open snaps in <1s
-    const mountTimer = window.setTimeout(() => {
+    // Rapid post-mount checks (180ms, 600ms) so a sibling turn-bar resize/mount beacon aligns immediately
+    const fastTimer1 = window.setTimeout(() => {
       void pollOnce();
-    }, 650);
+    }, 180);
+    const fastTimer2 = window.setTimeout(() => {
+      void pollOnce();
+    }, 600);
     const timer = window.setInterval(() => {
       void pollOnce();
     }, 2500);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (visTimer !== undefined) window.clearTimeout(visTimer);
-      window.clearTimeout(mountTimer);
+      window.clearTimeout(fastTimer1);
+      window.clearTimeout(fastTimer2);
       window.clearInterval(timer);
     };
   }, [connected, applyIncomingState]);
@@ -1137,7 +1168,11 @@ function AgyTavernApp() {
     : '';
 
   // Reader continuity: keep ALL prior compacted arc turns + current arc turns in one seamless stream
-  const priorArcTurns = state?.priorArcTurns || [];
+  const priorCtxKey = `${camp?.id || ''}:${state?.activeBranch?.id || ''}`;
+  const priorArcTurns =
+    loadedFullPriorTurns && loadedFullPriorTurns.key === priorCtxKey && loadedFullPriorTurns.turns
+      ? loadedFullPriorTurns.turns
+      : state?.priorArcTurns || [];
   const allCurrentTurns = state?.currentArcTurns || [];
   const allReaderTurns = useMemo(
     () => [...priorArcTurns, ...allCurrentTurns],
@@ -1699,14 +1734,16 @@ function AgyTavernApp() {
               title={`当前角色卡：${state?.activeCard?.name || '未选中（待机）'} · 点击切换存档剧目或返回待机`}
               onChange={(e) => {
                 if (e.target.value) {
+                  manualStandbyRef.current = false;
                   callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
                 } else {
-                  viewCtxRef.current = { campaignId: '', branchId: '' };
-                  callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
+                  manualStandbyRef.current = true;
+                  viewCtxRef.current = { campaignId: '__none__', branchId: '' };
+                  callTool('rp_app_get_state', { campaignId: '__none__' });
                 }
               }}
             >
-              <option value="">— 未选中剧目（待机）—</option>
+              <option value="">— 选卡 / 开新局大厅 —</option>
               {campaignsByCard
                 .filter((g) => g.runs.length > 0)
                 .map((g) => (
@@ -1775,9 +1812,6 @@ function AgyTavernApp() {
           {(state?.dataWarnings?.length || 0) > 0 ? (
             <span className="tab-dot" title={`检测到 ${state?.dataWarnings?.length} 条数据校验告警`} />
           ) : null}
-        </button>
-        <button className={`tab-btn ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
-          归档日志
         </button>
       </div>
 
@@ -2934,8 +2968,28 @@ function AgyTavernApp() {
                       <span>
                         上方还有更早的 <strong>{(state.archivedTotalCount || 0) - priorArcTurns.length}</strong> 楼历史原文
                       </span>
-                      <button className="btn sm" onClick={() => setTab('logs')}>
-                        去「归档日志」翻阅 →
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={loadingOlderPrior || busy}
+                        onClick={async () => {
+                          setLoadingOlderPrior(true);
+                          try {
+                            const res = await callTool('rp_app_search_floors', {
+                              limit: 2000,
+                              offset: 0,
+                              includeCurrentArc: false,
+                            });
+                            const sc = res?.structuredContent as { turns?: StudioState['priorArcTurns'] } | undefined;
+                            if (Array.isArray(sc?.turns)) {
+                              setLoadedFullPriorTurns({ key: priorCtxKey, turns: sc.turns });
+                            }
+                          } finally {
+                            setLoadingOlderPrior(false);
+                          }
+                        }}
+                      >
+                        {loadingOlderPrior ? '加载中…' : '展开全部更早楼层'}
                       </button>
                     </div>
                   )}
@@ -3604,16 +3658,6 @@ function AgyTavernApp() {
               applyingUpdate={applyingUpdate}
               onCheckUpdate={() => void runUpdateCheck(true)}
               onApplyUpdate={() => void runApplyUpdate()}
-            />
-          )}
-
-          {state && tab === 'logs' && (
-            <LogsTab
-              state={state}
-              busy={busy}
-              callTool={callTool}
-              copyText={copyText}
-              readerWidthPx={readerWidthPx}
             />
           )}
         </div>
