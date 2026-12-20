@@ -84,6 +84,11 @@ import {
   resolveEffectiveCustomCss,
 } from '../shared/css-engine.js';
 import {
+  getHostThemePluginStatus,
+  installOrSyncHostThemePlugin,
+  uninstallHostThemePlugin,
+} from '../shared/host-theme-plugin.js';
+import {
   applySafeUpdate,
   checkForUpdates,
 } from '../shared/updater.js';
@@ -914,6 +919,7 @@ function buildStatePayload(
       target: 'sidebar',
     }),
     effectiveAllowedImageDomains: resolveAllowedImageDomains(config.allowedImageDomains),
+    hostThemePlugin: getHostThemePluginStatus({ bundleVersion: AGY_TAVERN_VERSION }),
   };
 }
 
@@ -2109,7 +2115,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'rp_app_update_campaign': {
         const action = String(args.action || 'update');
-        if (action === 'update_ui_config') {
+        if (action === 'sync_host_themes') {
+          const op = String(args.op || 'install');
+          if (op === 'uninstall') {
+            uninstallHostThemePlugin();
+          } else {
+            installOrSyncHostThemePlugin({ bundleVersion: AGY_TAVERN_VERSION });
+            if (args.followHost === true) {
+              store.saveConfig({ themePreset: 'auto' });
+            }
+          }
+        } else if (action === 'update_ui_config') {
           const widthPx = toFiniteNumber(args.readerWidthPx);
           store.saveConfig({
             ...(typeof args.fontSizePx === 'number' && Number.isFinite(args.fontSizePx)
@@ -2559,7 +2575,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ? {
                 campaignId: viewCampId,
                 branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
-                ...(action === 'update_ui_config' && !viewCampId ? { standby: true } : {}),
+                ...((action === 'update_ui_config' || action === 'sync_host_themes') && !viewCampId
+                  ? { standby: true }
+                  : {}),
               }
             : { standby: action === 'delete_campaign' },
         );

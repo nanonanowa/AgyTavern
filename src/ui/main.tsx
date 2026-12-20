@@ -1,13 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+import { App } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
 import { RichPanelContent, RpMarkdown } from './markdown';
-import { applyLayeredCustomCssToDocument, syncDocumentColorScheme } from './html-panel';
+import { applyLayeredCustomCssToDocument, syncHostThemeContext } from './html-panel';
 import { SetupTab } from './SetupTab';
 import { LogsTab } from './LogsTab';
 import {
@@ -619,9 +615,7 @@ function AgyTavernApp() {
     };
 
     app.onhostcontextchanged = (ctx) => {
-      if (ctx.theme) applyDocumentTheme(ctx.theme);
-      syncDocumentColorScheme(document);
-      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      syncHostThemeContext(document, ctx);
     };
 
     let fallbackTimer: number | undefined;
@@ -630,10 +624,7 @@ function AgyTavernApp() {
       .connect()
       .then(async () => {
         setConnected(true);
-        const ctx = app.getHostContext();
-        if (ctx?.theme) applyDocumentTheme(ctx.theme);
-        syncDocumentColorScheme(document);
-        if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+        syncHostThemeContext(document, app.getHostContext());
         const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
         setCanSendMessage(Boolean(caps?.message));
         if (!hasStateRef.current) {

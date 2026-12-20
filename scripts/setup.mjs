@@ -3,25 +3,30 @@
  * AgyTavern Cross-Platform One-Click Installer / Uninstaller (Zero External Dependencies)
  *
  * Usage:
- *   node scripts/setup.mjs install              # Global registration (recommended)
+ *   node scripts/setup.mjs install              # Global registration + companion host themes (recommended)
+ *   node scripts/setup.mjs install --no-themes  # Global registration without companion host themes
  *   node scripts/setup.mjs install --workspace  # Workspace-only lazy-load registration
- *   node scripts/setup.mjs uninstall            # Unregister without deleting data/
+ *   node scripts/setup.mjs install-themes       # Install/update companion Antigravity UI themes only
+ *   node scripts/setup.mjs uninstall            # Unregister plugin & themes without deleting data/
  *   node scripts/setup.mjs status               # Inspect current registration state
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pluginDistDir = path.join(repoRoot, '.plugin-dist');
-const pluginJsonPath = path.join(pluginDistDir, 'agy-tavern', 'plugin.json');
+const mainPluginDir = path.join(pluginDistDir, 'agy-tavern');
+const pluginJsonPath = path.join(mainPluginDir, 'plugin.json');
+const hostThemeModulePath = path.join(mainPluginDir, 'dist', 'shared', 'host-theme-plugin.js');
 
 const args = process.argv.slice(2);
 const cmd = args.find((a) => !a.startsWith('--')) || 'install';
 const workspaceOnly = args.includes('--workspace');
+const skipThemes = args.includes('--no-themes');
 
 function normalizeSlash(p) {
   return path.resolve(p).replace(/\\/g, '/');
@@ -38,7 +43,47 @@ function checkNodeVersion() {
 }
 
 function getGlobalPluginsJsonPath() {
-  return path.join(os.homedir(), '.gemini', 'config', 'plugins.json');
+  const geminiDir = process.env.ANTIGRAVITY_GEMINI_DIR?.trim()
+    ? path.resolve(process.env.ANTIGRAVITY_GEMINI_DIR.trim())
+    : path.join(os.homedir(), '.gemini');
+  const configRel = process.env.ANTIGRAVITY_CONFIG_REL_DIR?.trim() || 'config';
+  return path.join(geminiDir, configRel, 'plugins.json');
+}
+
+function getGlobalThemePluginTargetDir() {
+  const geminiDir = process.env.ANTIGRAVITY_GEMINI_DIR?.trim()
+    ? path.resolve(process.env.ANTIGRAVITY_GEMINI_DIR.trim())
+    : path.join(os.homedir(), '.gemini');
+  const configRel = process.env.ANTIGRAVITY_CONFIG_REL_DIR?.trim() || 'config';
+  return path.join(geminiDir, configRel, 'plugins', 'agy-tavern-themes');
+}
+
+function getBundleVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+    if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch {
+    // fallback to plugin.json
+  }
+  try {
+    const pj = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8'));
+    if (typeof pj?.version === 'string' && pj.version.trim()) return pj.version.trim();
+  } catch {
+    // ignore
+  }
+  return '0.2.0';
+}
+
+async function loadHostThemeHelper() {
+  if (!fs.existsSync(hostThemeModulePath)) return null;
+  return import(pathToFileURL(hostThemeModulePath).href);
+}
+
+async function syncCompanionThemesToGlobal() {
+  const helper = await loadHostThemeHelper();
+  if (!helper?.installOrSyncHostThemePlugin) return null;
+  const status = helper.installOrSyncHostThemePlugin({ bundleVersion: getBundleVersion() });
+  return status.targetDir;
 }
 
 function getWorkspacePluginsJsonPath() {
@@ -49,9 +94,12 @@ function isAgyTavernEntry(entry) {
   if (!entry || typeof entry !== 'object') return false;
   const p = String(entry.path || '').replace(/\\/g, '/').toLowerCase();
   const normDist = normalizeSlash(pluginDistDir).toLowerCase();
+  const normMain = normalizeSlash(mainPluginDir).toLowerCase();
   return (
     p === normDist ||
+    p === normMain ||
     p === '.plugin-dist' ||
+    p === '.plugin-dist/agy-tavern' ||
     p.endsWith('/agytavern/.plugin-dist') ||
     p.endsWith('/agytavern/.plugin-dist/agy-tavern')
   );
@@ -111,6 +159,7 @@ checkNodeVersion();
 if (cmd === 'status') {
   const globalFp = getGlobalPluginsJsonPath();
   const wsFp = getWorkspacePluginsJsonPath();
+  const themeTarget = getGlobalThemePluginTargetDir();
   const globalCfg = fs.existsSync(globalFp) ? readPluginsJsonSafe(globalFp).data : null;
   const wsCfg = fs.existsSync(wsFp) ? readPluginsJsonSafe(wsFp).data : null;
   console.log(
@@ -123,11 +172,25 @@ if (cmd === 'status') {
         registeredGlobally: Boolean(globalCfg?.entries?.some(isAgyTavernEntry)),
         workspaceConfigPath: normalizeSlash(wsFp),
         registeredInWorkspace: Boolean(wsCfg?.entries?.some(isAgyTavernEntry)),
+        themesPluginPath: normalizeSlash(themeTarget),
+        themesInstalledGlobally: fs.existsSync(path.join(themeTarget, 'plugin.json')),
       },
       null,
       2,
     ),
   );
+  process.exit(0);
+}
+
+if (cmd === 'install-themes') {
+  ensurePluginBundleBuilt();
+  const synced = await syncCompanionThemesToGlobal();
+  if (!synced) {
+    console.error('❌ 未找到宿主主题模块，请先运行 npm run build。');
+    process.exit(1);
+  }
+  console.log(`✅ 已同步 AgyTavern 配套宿主主题包到：${normalizeSlash(synced)}`);
+  console.log('🎨 可前往 Antigravity Settings > Appearance > Preset 选用「AgyTavern」或「AgyTavern Pure」。');
   process.exit(0);
 }
 
@@ -144,6 +207,12 @@ if (cmd === 'uninstall') {
       removedAny = true;
     }
   }
+  const themeTarget = getGlobalThemePluginTargetDir();
+  if (fs.existsSync(themeTarget)) {
+    fs.rmSync(themeTarget, { recursive: true, force: true });
+    console.log(`✅ 已移除配套宿主主题包：${normalizeSlash(themeTarget)}`);
+    removedAny = true;
+  }
   if (!removedAny) {
     console.log('ℹ️ 当前未检测到已注册的 AgyTavern 插件项。');
   }
@@ -154,6 +223,7 @@ if (cmd === 'uninstall') {
 if (cmd === 'install') {
   ensurePluginBundleBuilt();
   const targetFp = workspaceOnly ? getWorkspacePluginsJsonPath() : getGlobalPluginsJsonPath();
+  // plugins.json entries scan one level deep, so register .plugin-dist (containing agy-tavern/plugin.json)
   const entryPath = workspaceOnly ? '.plugin-dist' : normalizeSlash(pluginDistDir);
   const { existed, data } = readPluginsJsonSafe(targetFp);
 
@@ -162,11 +232,19 @@ if (cmd === 'install') {
   data.entries = filtered;
   writePluginsJsonAtomic(targetFp, data, existed);
 
+  let syncedThemesDir = null;
+  if (!workspaceOnly && !skipThemes) {
+    syncedThemesDir = await syncCompanionThemesToGlobal();
+  }
+
   console.log('\n============================================================');
   console.log('✅ AgyTavern 安装注册成功！');
   console.log('============================================================');
   console.log(`📁 插件目录：${normalizeSlash(pluginDistDir)}`);
   console.log(`📝 注册文件：${normalizeSlash(targetFp)}${existed ? '（已保留原有插件并备份 .bak）' : ''}`);
+  if (syncedThemesDir) {
+    console.log(`🎨 宿主主题：${normalizeSlash(syncedThemesDir)}（可在 Settings > Appearance > Preset 选用 AgyTavern）`);
+  }
   console.log(`💾 存档位置：${normalizeSlash(path.join(repoRoot, 'data'))}`);
   console.log('\n👉 接下来只需 3 步即可开玩：');
   console.log('   1. 完全重启 Antigravity Desktop App');
@@ -181,5 +259,7 @@ if (cmd === 'install') {
   process.exit(0);
 }
 
-console.error(`未知子命令：${cmd}\n用法：node scripts/setup.mjs [install|uninstall|status] [--workspace]`);
+console.error(
+  `未知子命令：${cmd}\n用法：node scripts/setup.mjs [install|install-themes|uninstall|status] [--workspace] [--no-themes]`,
+);
 process.exit(1);

@@ -1,9 +1,5 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
-import { applyLayeredCustomCssToDocument, renderRichContentInto, syncDocumentColorScheme } from './html-panel';
+import { App } from '@modelcontextprotocol/ext-apps';
+import { applyLayeredCustomCssToDocument, renderRichContentInto, syncHostThemeContext } from './html-panel';
 
 interface ResolvedCustomCssPayload {
   themePreset: string;
@@ -538,19 +534,14 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  syncDocumentColorScheme(document);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  syncHostThemeContext(document, ctx);
 };
 
 app
   .connect()
   .then(() => {
     connected = true;
-    const ctx = app.getHostContext();
-    if (ctx?.theme) applyDocumentTheme(ctx.theme);
-    syncDocumentColorScheme(document);
-    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    syncHostThemeContext(document, app.getHostContext());
     const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
     canSendMessage = Boolean(caps?.message);
     render();

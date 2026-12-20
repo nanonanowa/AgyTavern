@@ -12,13 +12,15 @@
           color-scheme: dark;
           --bg-card: var(--color-background-secondary, #211e1b);
           --bg-soft: var(--color-background-tertiary, #2b2622);
+          --tb-surface: color-mix(in srgb, var(--bg-card) 86%, transparent);
+          --tb-soft-surface: color-mix(in srgb, var(--bg-soft) 84%, transparent);
           --text-main: var(--color-text-primary, #ede6db);
           --text-muted: var(--color-text-secondary, #a89f93);
           --border-main: var(--color-border-primary, rgba(217, 168, 108, 0.24));
-          --accent: #d9a86c;
-          --accent-contrast: #1c1610;
+          --accent: var(--agy-host-accent, var(--color-ring-primary, var(--color-text-info, #d9a86c)));
+          --accent-contrast: var(--agy-host-accent-contrast, #1c1610);
           --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
-          --dialogue-color: #f6e7cf;
+          --dialogue-color: color-mix(in srgb, var(--text-main) 76%, var(--accent));
           --warn: var(--color-text-warning, #ffb74d);
           --danger: var(--color-text-danger, #e57373);
           --ok: var(--color-text-success, #81c784);
@@ -28,18 +30,25 @@
           color-scheme: light;
           --bg-card: var(--color-background-secondary, #faf7f2);
           --bg-soft: var(--color-background-tertiary, #f1ebe0);
+          --tb-surface: color-mix(in srgb, var(--bg-card) 88%, transparent);
+          --tb-soft-surface: color-mix(in srgb, var(--bg-soft) 86%, transparent);
           --text-main: var(--color-text-primary, #2b241d);
           --text-muted: var(--color-text-secondary, #6e6459);
           --border-main: var(--color-border-primary, rgba(154, 101, 35, 0.22));
-          --accent: #9a6523;
-          --accent-contrast: #fffdf9;
+          --accent: var(--agy-host-accent, var(--color-ring-primary, var(--color-text-info, #9a6523)));
+          --accent-contrast: var(--agy-host-accent-contrast, #fffdf9);
           --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
-          --dialogue-color: #3d2812;
+          --dialogue-color: color-mix(in srgb, var(--text-main) 72%, var(--accent));
+          --warn: var(--color-text-warning, #b26a00);
+          --danger: var(--color-text-danger, #c62828);
+          --ok: var(--color-text-success, #2e7d32);
         }
         [data-agy-theme="dark-ink"] {
           color-scheme: dark;
           --bg-card: #211e1b;
           --bg-soft: #2b2622;
+          --tb-surface: #211e1b;
+          --tb-soft-surface: #2b2622;
           --text-main: #ede6db;
           --text-muted: #a89f93;
           --border-main: rgba(217, 168, 108, 0.24);
@@ -52,6 +61,8 @@
           color-scheme: light;
           --bg-card: #fbf7ef;
           --bg-soft: #f2eadc;
+          --tb-surface: #fbf7ef;
+          --tb-soft-surface: #f2eadc;
           --text-main: #2b241d;
           --text-muted: #706354;
           --border-main: rgba(154, 98, 32, 0.24);
@@ -64,6 +75,8 @@
           color-scheme: light;
           --bg-card: #ffffff;
           --bg-soft: #f2f4f7;
+          --tb-surface: #ffffff;
+          --tb-soft-surface: #f2f4f7;
           --text-main: #1f242c;
           --text-muted: #5d6675;
           --border-main: rgba(31, 36, 44, 0.14);
@@ -89,7 +102,7 @@
           gap: 8px;
           padding: 10px 12px;
           border-radius: 10px;
-          background: var(--bg-card);
+          background: var(--tb-surface, var(--bg-card));
           border: 1px solid var(--border-main);
         }
         .tb-head {
@@ -110,7 +123,7 @@
           align-items: center;
           padding: 2px 7px;
           border-radius: 999px;
-          background: var(--bg-soft);
+          background: var(--tb-soft-surface, var(--bg-soft));
           color: var(--text-muted);
           font-size: 11.5px;
           white-space: nowrap;
@@ -124,7 +137,7 @@
         .tb-tag.danger { color: var(--danger); font-weight: 600; }
         .tb-btn {
           border: 1px solid var(--border-main);
-          background: var(--bg-soft);
+          background: var(--tb-soft-surface, var(--bg-soft));
           color: var(--text-main);
           border-radius: 6px;
           padding: 3px 8px;
@@ -178,7 +191,7 @@
         .tb-panel {
           border: 1px solid var(--border-main);
           border-radius: 8px;
-          background: var(--bg-soft);
+          background: var(--tb-soft-surface, var(--bg-soft));
           overflow: hidden;
           font-size: 12.5px;
         }
@@ -218,7 +231,7 @@
           font-size: 0.9em;
           padding: 1px 4px;
           border-radius: 4px;
-          background: rgba(0, 0, 0, 0.16);
+          background: color-mix(in srgb, var(--text-main) 8%, transparent);
         }
         .tb-md-dialogue { color: var(--dialogue-color); }
         .tb-md-link { color: var(--accent); text-decoration: underline; }
@@ -253,7 +266,7 @@
           padding: 7px 11px;
           border-radius: 8px;
           border: 1px solid var(--border-main);
-          background: var(--bg-soft);
+          background: var(--tb-soft-surface, var(--bg-soft));
           color: var(--text-main);
           font-family: inherit;
           font-size: 13px;
@@ -271,7 +284,7 @@
           padding: 0 9px;
           border-radius: 8px;
           border: 1px solid var(--border-main);
-          background: var(--bg-soft);
+          background: var(--tb-soft-surface, var(--bg-soft));
           color: var(--text-muted);
           font-family: inherit;
           font-size: 11.5px;

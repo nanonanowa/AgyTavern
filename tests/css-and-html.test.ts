@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ALLOWED_IMAGE_DOMAINS,
@@ -7,7 +10,20 @@ import {
   resolveEffectiveCustomCss,
   sanitizeCustomCss,
 } from '../src/shared/css-engine.js';
-import { looksLikeRichHtml, sanitizeRichHtmlForPanel } from '../src/ui/html-panel.js';
+import {
+  buildHostThemePluginFiles,
+  getHostThemePluginStatus,
+  installOrSyncHostThemePlugin,
+  uninstallHostThemePlugin,
+} from '../src/shared/host-theme-plugin.js';
+import {
+  computeContrastRatio,
+  looksLikeRichHtml,
+  parseCssColorToRgb,
+  resolveHostAccentTokens,
+  sanitizeRichHtmlForPanel,
+  syncHostThemeContext,
+} from '../src/ui/html-panel.js';
 import { DEFAULT_CONFIG } from '../src/shared/storage.js';
 import type { CharacterCardData, PresetProfile } from '../src/shared/types.js';
 
@@ -146,5 +162,195 @@ describe('Phase 2: CSS Engine, Image CDN Allowlist & HTML Panel Sanitizer', () =
     expect(safe).not.toMatch(/<iframe/i);
     expect(safe).not.toMatch(/onclick|onmouseover|onerror/i);
     expect(safe).not.toMatch(/javascript:/i);
+  });
+
+  it('parses host CSS colors (#hex, rgb, hsl, oklch) and derives WCAG-readable accent tokens', () => {
+    expect(parseCssColorToRgb('#abc')).toEqual({ r: 170, g: 187, b: 204, a: 1 });
+    expect(parseCssColorToRgb('#7aa2f780')?.r).toBe(122);
+    expect(parseCssColorToRgb('#7aa2f780')?.a).toBeCloseTo(128 / 255, 2);
+    expect(parseCssColorToRgb('rgb(52, 102, 204)')).toEqual({ r: 52, g: 102, b: 204, a: 1 });
+    expect(parseCssColorToRgb('hsl(220 60% 50% / 80%)')?.a).toBeCloseTo(0.8, 2);
+    const oklchBlue = parseCssColorToRgb('oklch(0.68 0.14 255)');
+    expect(oklchBlue).not.toBeNull();
+    expect(oklchBlue!.b).toBeGreaterThan(oklchBlue!.r);
+
+    // Cold dark theme (Tokyo Night style): bright pastel blue gets dark contrast text
+    const tokyo = resolveHostAccentTokens(
+      {
+        '--color-background-primary': '#1a1b26',
+        '--color-background-secondary': '#24283b',
+        '--color-ring-primary': 'rgba(122, 162, 247, 0.5)',
+      },
+      'dark',
+    );
+    expect(tokyo).toEqual({ accent: '#7aa2f7', accentContrast: '#111113' });
+
+    // Light theme with deep saturated blue primary: gets crisp white contrast text
+    const royal = resolveHostAccentTokens(
+      {
+        '--color-background-primary': '#f5f7fa',
+        '--color-background-secondary': '#ffffff',
+        '--color-ring-primary': '#2c5cc5',
+      },
+      'light',
+    );
+    expect(royal).toEqual({ accent: '#2c5cc5', accentContrast: '#ffffff' });
+
+    // Low-contrast / ultra-faint ring is skipped in favor of --color-text-info
+    const fallbackToInfo = resolveHostAccentTokens(
+      {
+        '--color-background-primary': '#171513',
+        '--color-ring-primary': 'rgba(255, 255, 255, 0.08)',
+        '--color-text-info': '#88c0d0',
+      },
+      'dark',
+    );
+    expect(fallbackToInfo).toEqual({ accent: '#88c0d0', accentContrast: '#111113' });
+  });
+
+  it('syncs host theme variables cleanly and scrubs stale keys across live theme switches', () => {
+    const attrs = new Map<string, string>();
+    const props = new Map<string, string>();
+    const appendedHeadEls: Array<{ id: string; textContent: string }> = [];
+    const mockDoc = {
+      documentElement: {
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        style: {
+          colorScheme: 'dark',
+          setProperty: (k: string, v: string) => props.set(k, v),
+          removeProperty: (k: string) => props.delete(k),
+        },
+      },
+      getElementById: (id: string) => appendedHeadEls.find((e) => e.id === id) ?? null,
+      createElement: () => ({ id: '', textContent: '' }),
+      head: {
+        appendChild: (el: { id: string; textContent: string }) => appendedHeadEls.push(el),
+      },
+    } as unknown as Document;
+
+    syncHostThemeContext(mockDoc, {
+      theme: 'dark',
+      styles: {
+        variables: {
+          '--color-background-primary': '#1e1e2e',
+          '--color-ring-primary': '#cba6f7',
+          '--color-text-warning': '#f9e2af',
+        },
+        css: { fonts: '@font-face { font-family: "Test"; }' },
+      },
+    });
+    expect(attrs.get('data-theme')).toBe('dark');
+    expect(props.get('--agy-host-accent')).toBe('#cba6f7');
+    expect(props.get('--color-text-warning')).toBe('#f9e2af');
+    expect(appendedHeadEls).toHaveLength(1);
+
+    // Switch to a light theme that omits --color-text-warning while user pinned warm-paper
+    attrs.set('data-agy-theme', 'warm-paper');
+    syncHostThemeContext(mockDoc, {
+      theme: 'light',
+      styles: {
+        variables: {
+          '--color-background-primary': '#ffffff',
+          '--color-ring-primary': '#2c5cc5',
+        },
+      },
+    });
+    expect(attrs.get('data-theme')).toBe('light');
+    expect(props.has('--color-text-warning')).toBe(false);
+    expect(props.get('--agy-host-accent')).toBe('#2c5cc5');
+    expect(props.get('--agy-host-accent-contrast')).toBe('#ffffff');
+    expect(mockDoc.documentElement.style.colorScheme).toBe('light');
+  });
+
+  it('builds WCAG-AA compliant companion Antigravity theme plugin files and installs/uninstalls cleanly', () => {
+    const files = buildHostThemePluginFiles('0.2.0');
+    const reservedLabels = new Set([
+      'Default',
+      'Catppuccin',
+      'Everforest',
+      'Gruvbox Material',
+      'Default Light',
+      'Legacy Light',
+      'One Light',
+      'Solarized Light',
+      'Default Dark',
+      'Legacy Dark',
+      'Dracula',
+      'Monokai',
+      'Nord',
+      'One Dark Pro',
+      'Solarized Dark',
+      'Tokyo Night',
+      'Vesper',
+    ]);
+
+    const themeEntries = Object.entries(files).filter(([k]) => k.startsWith('themes/') && k.endsWith('.json'));
+    expect(themeEntries.length).toBe(5);
+
+    for (const [relPath, rawJson] of themeEntries) {
+      const theme = JSON.parse(rawJson) as {
+        id: string;
+        label: string;
+        mode: 'dark' | 'light';
+        seeds: Record<string, string>;
+        syntax: Record<string, string>;
+        wallpapers?: Record<string, { src: string; opacity?: number }>;
+      };
+      expect(reservedLabels.has(theme.label)).toBe(false);
+
+      // Core seeds must be strictly opaque #rrggbb
+      for (const coreKey of ['background', 'foreground', 'primary', 'primaryForeground', 'codeForeground']) {
+        expect(theme.seeds[coreKey], `${relPath}:${coreKey}`).toMatch(/^#[0-9a-fA-F]{6}$/);
+      }
+
+      const bg = parseCssColorToRgb(theme.seeds.background)!;
+      const card = parseCssColorToRgb(theme.seeds.card)!;
+      const fg = parseCssColorToRgb(theme.seeds.foreground)!;
+      const pri = parseCssColorToRgb(theme.seeds.primary)!;
+      const priFg = parseCssColorToRgb(theme.seeds.primaryForeground)!;
+
+      // WCAG AA >= 4.5:1 for body & primary control text
+      expect(computeContrastRatio(fg, bg), `${relPath}:fg/bg`).toBeGreaterThanOrEqual(4.5);
+      expect(computeContrastRatio(fg, card), `${relPath}:fg/card`).toBeGreaterThanOrEqual(4.5);
+      expect(computeContrastRatio(priFg, pri), `${relPath}:priFg/pri`).toBeGreaterThanOrEqual(4.5);
+
+      // WCAG AA >= 3.0:1 for inline code, links, status badges & comments over background and card
+      for (const [tokName, hex] of [
+        ['codeForeground', theme.seeds.codeForeground],
+        ['link', theme.seeds.link],
+        ['success', theme.seeds.success],
+        ['warning', theme.seeds.warning],
+        ['error', theme.seeds.error],
+        ['syntax.comment', theme.syntax.comment],
+      ] as const) {
+        const c = parseCssColorToRgb(hex)!;
+        expect(computeContrastRatio(c, bg), `${relPath}:${tokName}/bg`).toBeGreaterThanOrEqual(3.0);
+        expect(computeContrastRatio(c, card), `${relPath}:${tokName}/card`).toBeGreaterThanOrEqual(3.0);
+      }
+
+      if (theme.wallpapers) {
+        for (const [surface, wp] of Object.entries(theme.wallpapers)) {
+          const svg = files[wp.src];
+          expect(svg, `${relPath}:${surface}:${wp.src}`).toBeDefined();
+          expect(Buffer.byteLength(svg, 'utf8')).toBeLessThanOrEqual(512 * 1024);
+          expect(svg.trimStart().startsWith('<svg xmlns="http://www.w3.org/2000/svg"')).toBe(true);
+          expect(svg).not.toMatch(/<!DOCTYPE|<script/i);
+        }
+      }
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-theme-test-'));
+    try {
+      expect(getHostThemePluginStatus({ pluginsRootDir: tmpRoot }).installed).toBe(false);
+      const installed = installOrSyncHostThemePlugin({ pluginsRootDir: tmpRoot, bundleVersion: '0.2.0' });
+      expect(installed.installed).toBe(true);
+      expect(installed.upToDate).toBe(true);
+      expect(fs.existsSync(path.join(installed.targetDir, 'plugin.json'))).toBe(true);
+      expect(uninstallHostThemePlugin({ pluginsRootDir: tmpRoot })).toBe(true);
+      expect(getHostThemePluginStatus({ pluginsRootDir: tmpRoot }).installed).toBe(false);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

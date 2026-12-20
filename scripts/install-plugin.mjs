@@ -8,6 +8,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const distSrc = path.join(repoRoot, 'dist');
 const targetDir = path.join(repoRoot, '.plugin-dist', 'agy-tavern');
+const legacyThemesTargetDir = path.join(repoRoot, '.plugin-dist', 'agy-tavern-themes');
 const legacyWorkspaceDir = path.join(repoRoot, '.agents', 'plugins', 'agy-tavern');
 
 function copyRecursive(src, dst) {
@@ -29,6 +30,7 @@ if (!fs.existsSync(distSrc)) {
 }
 
 fs.rmSync(legacyWorkspaceDir, { recursive: true, force: true });
+fs.rmSync(legacyThemesTargetDir, { recursive: true, force: true });
 fs.rmSync(targetDir, { recursive: true, force: true });
 
 // 1. Copy plugin manifests, agents, skills, hooks.json, mcp_config.json, assets

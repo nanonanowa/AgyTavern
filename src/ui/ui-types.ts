@@ -125,6 +125,23 @@ export interface CustomCssBundle {
 
 export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
 
+export interface HostThemePresetSummary {
+  label: string;
+  modes: Array<'dark' | 'light'>;
+  hasWallpaper: boolean;
+  desc: string;
+}
+
+export interface HostThemePluginStatus {
+  installed: boolean;
+  installedVersion: string | null;
+  bundleVersion: string;
+  upToDate: boolean;
+  pluginDirName: string;
+  targetDir: string;
+  presets: HostThemePresetSummary[];
+}
+
 export interface UpdateCheckInfo {
   status: 'update_available' | 'up_to_date' | 'offline';
   currentVersion: string;
@@ -456,6 +473,7 @@ export interface StudioState {
   stateVersion?: string;
   resolvedCss?: ResolvedCustomCssPayload;
   effectiveAllowedImageDomains?: string[];
+  hostThemePlugin?: HostThemePluginStatus;
 }
 
 export interface McpToolResult {

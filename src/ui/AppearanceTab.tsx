@@ -22,7 +22,7 @@ const THEME_CHOICES: Array<{
   {
     id: 'auto',
     label: '跟随宿主',
-    desc: '自动匹配 Antigravity 浅色/深色',
+    desc: '自动联动宿主任意主题色板与壁纸',
     swatches: ['#2b2622', '#f6f2ea', '#d9a86c'],
   },
   {
@@ -242,6 +242,34 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
 
   const currentTheme: BuiltinThemeId = state.config.themePreset || 'auto';
   const safeMode = Boolean(state.config.customCssSafeMode);
+  const hostTheme = state.hostThemePlugin;
+
+  const handleSyncHostThemes = async (followHost: boolean) => {
+    const res = await callTool('rp_app_update_campaign', {
+      action: 'sync_host_themes',
+      op: 'install',
+      followHost,
+    });
+    if (res && !res.isError) {
+      showToast(
+        followHost
+          ? '已同步宿主主题包并切换为「跟随宿主」！可在 Settings > Appearance > Preset 选用 AgyTavern'
+          : '已更新 Antigravity 宿主主题包（agy-tavern-themes）',
+        'ok',
+      );
+    }
+  };
+
+  const handleRemoveHostThemes = async () => {
+    const res = await callTool('rp_app_update_campaign', {
+      action: 'sync_host_themes',
+      op: 'uninstall',
+    });
+    if (res && !res.isError) {
+      showToast('已移除全局配套主题包 agy-tavern-themes', 'info');
+    }
+  };
+
   const canEditScope =
     scope === 'global' ||
     (scope === 'preset' && Boolean(state.activePreset)) ||
@@ -277,6 +305,73 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t.desc}</span>
             </button>
           ))}
+        </div>
+
+        <div
+          style={{
+            marginTop: 10,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'var(--bg-soft)',
+            border: '1px solid var(--border-main)',
+            fontSize: 12,
+          }}
+        >
+          <div className="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+            <strong style={{ fontSize: 12.5 }}>🖥 Antigravity 宿主联动主题包</strong>
+            {hostTheme?.installed ? (
+              <span className={`tag ${hostTheme.upToDate ? 'gold' : ''}`}>
+                {hostTheme.upToDate
+                  ? `已安装 v${hostTheme.installedVersion || hostTheme.bundleVersion}`
+                  : `可更新 v${hostTheme.installedVersion || '?'} → v${hostTheme.bundleVersion}`}
+              </span>
+            ) : (
+              <span className="tag">尚未安装到宿主</span>
+            )}
+          </div>
+          <p style={{ margin: '4px 0 8px', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+            将墨夜酒馆（Dark）与暖纸书卷（Light）注册到 Antigravity 桌面端主题列表（含带低干扰书页暗纹壁纸的{' '}
+            <code>AgyTavern</code> 与纯色版 <code>AgyTavern Pure</code>），让左侧主对话区与右侧阅读器完全同色沉浸阅读。
+          </p>
+          <div className="row" style={{ justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={busy}
+                onClick={() => handleSyncHostThemes(true)}
+              >
+                {hostTheme?.installed
+                  ? currentTheme === 'auto'
+                    ? '↻ 重新同步宿主主题包'
+                    : '✓ 同步并切换为「跟随宿主」'
+                  : '✨ 一键安装宿主主题并设为「跟随宿主」'}
+              </button>
+              {hostTheme?.installed && currentTheme !== 'auto' && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={busy}
+                  onClick={() => handleSyncHostThemes(false)}
+                >
+                  仅更新主题文件
+                </button>
+              )}
+              {hostTheme?.installed && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={busy}
+                  onClick={handleRemoveHostThemes}
+                >
+                  移除宿主主题包
+                </button>
+              )}
+            </div>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              启用位置：Settings &gt; Appearance &gt; Preset
+            </span>
+          </div>
         </div>
       </div>
 
