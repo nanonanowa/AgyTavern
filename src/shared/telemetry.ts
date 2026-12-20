@@ -576,6 +576,18 @@ export interface LatestTurnTranscriptCapture {
   userMessage: string;
   streamedProse: string;
   latestCommittedTurnId?: string;
+  hadTransitionNote?: boolean;
+}
+
+export interface UncommittedTurnInspection {
+  /** step_index of the originating uncommitted story USER_INPUT (#A) */
+  anchorUserStepIndex: number;
+  /** Original sanitized player message from #A */
+  originalUserMessage: string;
+  /** Accumulated cleaned prose streamed across #A (and any prior partial /continue retries) */
+  accumulatedProse: string;
+  /** True if #A ended with a transition note like "*(本轮正文已完成，以下提交元数据)*" */
+  hadTransitionNote: boolean;
 }
 
 const HOST_META_BLOCK_RE =
@@ -625,77 +637,234 @@ function isBareTurnStub(text: string): boolean {
   return false;
 }
 
+const TRAILING_COMMIT_TRANSITION_RE =
+  /(?:\r?\n)*[ \t]*[*_~`]*[（(【\[]\s*(?:本轮|以上|当前)?(?:剧情)?正文已?(?:完成|结束|输出完毕|写完|落笔)[，,、：:\s]*(?:以下|接下来|正在|准备|开始|即将)?(?:调用工具)?提交(?:本轮)?元数据[^）)】\]\n]*[）)】\]][*_~`]*\s*$/u;
+
+/**
+ * Strip trailing meta-announcements like `*(本轮正文已完成，以下提交元数据)*` that models
+ * sometimes emit right before stopping without calling `rp_commit_turn`.
+ */
+export function stripTrailingCommitTransitionNote(raw: string): {
+  cleaned: string;
+  hadTransitionNote: boolean;
+} {
+  const s = String(raw || '');
+  if (!TRAILING_COMMIT_TRANSITION_RE.test(s)) {
+    return { cleaned: s.trim(), hadTransitionNote: false };
+  }
+  return {
+    cleaned: s.replace(TRAILING_COMMIT_TRANSITION_RE, '').trim(),
+    hadTransitionNote: true,
+  };
+}
+
+function isContinueSlashInput(rawContent: string, cleanCmdInput: string): boolean {
+  return (
+    /^\/(continue|rp-continue)(?:\s+[\s\S]*)?$/i.test(cleanCmdInput) ||
+    /\/(continue|rp-continue)\s+is a \[Slash Command\]:/i.test(rawContent)
+  );
+}
+
+function isNonStorySlashUtilityInput(rawContent: string, cleanCmdInput: string): boolean {
+  if (/^\/(ooc|compact|sessions|history|rp|rp-open|theater)\b/i.test(cleanCmdInput)) {
+    return true;
+  }
+  if (/\/(ooc|compact|sessions)\s+is a \[Slash Command\]:/i.test(rawContent)) {
+    return true;
+  }
+  // Bare `/rp-start` (0-token greeting binding without an attached first story action)
+  if (/^\/rp-start$/i.test(cleanCmdInput)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Extract the latest turn's user input, full untruncated streamed assistant prose,
  * and committed turn ID from Antigravity's transcript_full.jsonl (fallback transcript.jsonl).
- * Enables chat-first streaming mode without requiring the model to repeat prose in tool args.
+ * Supports `opts.fromUserStepIndex` so `/continue` can seamlessly stitch an interrupted
+ * turn's original `userMessage` and partial/complete `streamedProse` across multiple turns.
  */
 export function extractLatestTurnFromTranscript(
   transcriptPath?: string,
   conversationId?: string,
+  opts?: { fromUserStepIndex?: number },
 ): LatestTurnTranscriptCapture | null {
-  const baseFp = resolveTranscriptPath(transcriptPath, conversationId);
-  if (!baseFp) return null;
+  const active = readActiveTranscriptRecords(transcriptPath, conversationId, true);
+  if (!active || active.activeSteps.length === 0) return null;
+  const records = active.activeSteps;
 
-  const fullCandidate = path.join(path.dirname(baseFp), 'transcript_full.jsonl');
-  const fp = fs.existsSync(fullCandidate) ? fullCandidate : baseFp;
-
-  try {
-    const raw = fs.readFileSync(fp, 'utf8');
-    const lines = raw.split('\n');
-    const records: Array<Record<string, unknown>> = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        records.push(JSON.parse(trimmed) as Record<string, unknown>);
-      } catch {
-        // skip partially flushed line
+  let anchorUserIdx = -1;
+  if (typeof opts?.fromUserStepIndex === 'number' && Number.isFinite(opts.fromUserStepIndex)) {
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (rec.type !== 'USER_INPUT') continue;
+      const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
+      if (stepIdx === opts.fromUserStepIndex) {
+        anchorUserIdx = i;
+        break;
+      }
+      if (stepIdx > opts.fromUserStepIndex && anchorUserIdx === -1) {
+        const raw = typeof rec.content === 'string' ? rec.content : '';
+        const clean = stripUserRequestTag(raw);
+        if (!isContinueSlashInput(raw, stripLeadingMentionsForCommand(clean))) {
+          anchorUserIdx = i;
+          break;
+        }
       }
     }
-    if (records.length === 0) return null;
+  }
 
-    let lastUserIdx = -1;
+  if (anchorUserIdx === -1) {
     for (let i = records.length - 1; i >= 0; i--) {
       if (records[i].type === 'USER_INPUT') {
-        lastUserIdx = i;
+        anchorUserIdx = i;
         break;
       }
     }
-    if (lastUserIdx === -1) return null;
+  }
+  if (anchorUserIdx === -1) return null;
 
-    const userMessage =
-      typeof records[lastUserIdx].content === 'string'
-        ? stripUserRequestTag(records[lastUserIdx].content as string)
-        : '';
+  const userMessage =
+    typeof records[anchorUserIdx].content === 'string'
+      ? stripUserRequestTag(records[anchorUserIdx].content as string)
+      : '';
 
-    const proseParts: string[] = [];
-    let latestCommittedTurnId: string | undefined;
+  const proseParts: string[] = [];
+  let latestCommittedTurnId: string | undefined;
+  let hadTransitionNote = false;
 
-    for (let i = lastUserIdx + 1; i < records.length; i++) {
-      const rec = records[i];
-      const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
-      if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
-        const text = rec.content.trim();
-        if (text && !isBareTurnStub(text)) {
-          proseParts.push(text);
-        }
-      } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
-        const ref = parseCommittedRefFromText(rec.content, stepIdx);
-        if (ref?.turnId) {
-          latestCommittedTurnId = ref.turnId;
-        }
+  for (let i = anchorUserIdx + 1; i < records.length; i++) {
+    const rec = records[i];
+    const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
+    if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+      const stripped = stripTrailingCommitTransitionNote(rec.content);
+      if (stripped.hadTransitionNote) hadTransitionNote = true;
+      if (stripped.cleaned && !isBareTurnStub(stripped.cleaned)) {
+        proseParts.push(stripped.cleaned);
+      }
+    } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
+      const ref = parseCommittedRefFromText(rec.content, stepIdx);
+      if (ref?.turnId) {
+        latestCommittedTurnId = ref.turnId;
       }
     }
+  }
 
-    return {
-      userMessage,
-      streamedProse: stripLegacyStoryWrappers(proseParts.join('\n\n').trim()),
-      ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
-    };
-  } catch {
+  return {
+    userMessage,
+    streamedProse: stripLegacyStoryWrappers(proseParts.join('\n\n').trim()),
+    ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
+    ...(hadTransitionNote ? { hadTransitionNote: true } : {}),
+  };
+}
+
+/**
+ * Inspect `transcript_full.jsonl` (Revert-rewound) to check whether the conversation currently
+ * has an interrupted, uncommitted theater turn that `/continue` should resume or backfill.
+ */
+export function inspectUncommittedTurnForContinue(params: {
+  transcriptPath?: string;
+  conversationId?: string;
+  pendingUserStepIndex?: number;
+  lastTurnExpectCommit?: boolean;
+  lastTurnWasOoc?: boolean;
+}): UncommittedTurnInspection | null {
+  const active = readActiveTranscriptRecords(params.transcriptPath, params.conversationId, true);
+  if (!active || active.activeSteps.length === 0) return null;
+  const records = active.activeSteps;
+
+  interface TurnSeg {
+    stepIndex: number;
+    rawContent: string;
+    userMessage: string;
+    cmdInput: string;
+    isContinueCmd: boolean;
+    isNonStoryUtilityCmd: boolean;
+    proseParts: string[];
+    hadTransitionNote: boolean;
+    committedTurnId?: string;
+    hasCheckpoint: boolean;
+  }
+
+  const segments: TurnSeg[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
+    if (rec.type === 'USER_INPUT') {
+      const rawContent = typeof rec.content === 'string' ? rec.content : '';
+      const userMessage = stripUserRequestTag(rawContent);
+      const cmdInput = stripLeadingMentionsForCommand(userMessage);
+      segments.push({
+        stepIndex: stepIdx,
+        rawContent,
+        userMessage,
+        cmdInput,
+        isContinueCmd: isContinueSlashInput(rawContent, cmdInput),
+        isNonStoryUtilityCmd: isNonStorySlashUtilityInput(rawContent, cmdInput),
+        proseParts: [],
+        hadTransitionNote: false,
+        hasCheckpoint: false,
+      });
+      continue;
+    }
+    const cur = segments[segments.length - 1];
+    if (!cur) continue;
+    if (rec.type === 'CHECKPOINT') {
+      cur.hasCheckpoint = true;
+    } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+      const stripped = stripTrailingCommitTransitionNote(rec.content);
+      if (stripped.hadTransitionNote) cur.hadTransitionNote = true;
+      if (stripped.cleaned && !isBareTurnStub(stripped.cleaned)) {
+        cur.proseParts.push(stripped.cleaned);
+      }
+    } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
+      const ref = parseCommittedRefFromText(rec.content, stepIdx);
+      if (ref?.turnId) {
+        cur.committedTurnId = ref.turnId;
+      }
+    }
+  }
+
+  if (segments.length === 0) return null;
+
+  // Walk backward across 0 or more uncommitted `/continue` retry segments to reach the origin turn
+  let idx = segments.length - 1;
+  while (idx >= 0 && segments[idx].isContinueCmd) {
+    if (segments[idx].committedTurnId || segments[idx].hasCheckpoint) {
+      return null;
+    }
+    idx -= 1;
+  }
+  if (idx < 0) return null;
+
+  const originSeg = segments[idx];
+  if (originSeg.committedTurnId || originSeg.hasCheckpoint || originSeg.isNonStoryUtilityCmd) {
     return null;
   }
+
+  // Exclude persistent OOC / single-turn OOC turns unless an explicit pendingUserStepIndex matches
+  const hasMatchingAnchor =
+    typeof params.pendingUserStepIndex === 'number' &&
+    params.pendingUserStepIndex === originSeg.stepIndex;
+  if (!hasMatchingAnchor && (params.lastTurnWasOoc === true || params.lastTurnExpectCommit === false)) {
+    return null;
+  }
+
+  const chain = segments.slice(idx);
+  const accumulatedProse = stripLegacyStoryWrappers(
+    chain.flatMap((s) => s.proseParts).join('\n\n').trim(),
+  );
+  if (!originSeg.userMessage.trim() && !accumulatedProse) {
+    return null;
+  }
+
+  return {
+    anchorUserStepIndex: originSeg.stepIndex,
+    originalUserMessage: originSeg.userMessage,
+    accumulatedProse,
+    hadTransitionNote: chain.some((s) => s.hadTransitionNote),
+  };
 }
 
 function readActiveTranscriptRecords(

@@ -52,6 +52,9 @@ export async function runStop(
   const captured = extractLatestTurnFromTranscript(
     payload.transcriptPath || branch.transcriptPath || convState?.transcriptPath,
     payload.conversationId,
+    convState?.pendingUserStepIndex !== undefined
+      ? { fromUserStepIndex: convState.pendingUserStepIndex }
+      : undefined,
   );
   if (!captured?.streamedProse) {
     return {};
@@ -128,6 +131,10 @@ export async function runStop(
   );
 
   if (!needsProseBackfill && !needsUserBackfill && !needsAmendInstrBackfill) {
+    if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
+      delete convState.pendingUserStepIndex;
+      store.saveHookState(hookState);
+    }
     return {};
   }
 
@@ -178,6 +185,11 @@ export async function runStop(
     ...(nextPanels.length > 0 ? { panels: nextPanels } : {}),
     varsSnapshot: nextVarsSnapshot ? { ...nextVarsSnapshot } : {},
   });
+
+  if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
+    delete convState.pendingUserStepIndex;
+    store.saveHookState(hookState);
+  }
 
   return {};
 }

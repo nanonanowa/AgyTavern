@@ -8,6 +8,7 @@ import {
 } from '../shared/prompt-engine.js';
 import {
   inspectTranscriptForStartEligibility,
+  inspectUncommittedTurnForContinue,
   readTranscriptTelemetry,
   sanitizeHostUserMessage,
   stripLeadingMentionsForCommand,
@@ -521,6 +522,105 @@ export async function runPreInvocation(
     convState.triggeredLoreLog = rehydration.constantRecords;
   }
 
+  // Native `/continue` (or `/rp-continue`) recovery hook:
+  // Resumes an interrupted turn (quota exhausted / network drop) and stitches its original input + prose into the Reader.
+  const continueMatch = effectiveRawCmdInput.match(/^\/(continue|rp-continue)(?:\s+([\s\S]*))?$/i);
+  const hasContinueSlashChip =
+    effectiveStartAction === null &&
+    /\/(continue|rp-continue)\s+is a \[Slash Command\]:/i.test(rawInput);
+  if (continueMatch || hasContinueSlashChip) {
+    const continueExtra = (continueMatch ? continueMatch[2] || '' : effectiveInput).trim();
+    const pending = inspectUncommittedTurnForContinue({
+      transcriptPath: payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+      conversationId: payload.conversationId,
+      pendingUserStepIndex: convState.pendingUserStepIndex,
+      lastTurnExpectCommit: convState.lastTurnExpectCommit,
+      lastTurnWasOoc: convState.lastTurnWasOoc,
+    });
+
+    if (!pending) {
+      const latestFloor = arcTurns.length > 0 ? arcTurns[arcTurns.length - 1].floor : null;
+      const noPendingMsg = convState.lastTurnWasOoc
+        ? 'ℹ️ **当前无待补录的剧场楼层**（上一轮为 OOC 场外讨论，无需归档进阅读器）。请直接输入下一轮剧情行动继续游玩。'
+        : `ℹ️ **当前无未提交残局**${
+            latestFloor !== null ? `（最新第 #${latestFloor} 楼已正常归档至右侧阅读器）` : ''
+          }，无需补录，可直接输入下一轮行动。`;
+      return {
+        injectSteps: [
+          ...(forkNoticeStep ? [forkNoticeStep] : []),
+          {
+            systemMessage: {
+              systemMessage:
+                '[本地 /continue 检查完毕：当前分支无未提交残局，已结案；请忽略该 /continue 命令]',
+              metadata: { user_markdown: noPendingMsg },
+            },
+          },
+        ],
+        terminationBehavior: 'terminate',
+      };
+    }
+
+    if (payload.conversationId) {
+      store.saveActiveTurnContext({
+        conversationId: payload.conversationId,
+        campaignId: campaign.id,
+        branchId: branch.id,
+        arcNumber: branch.arcNumber,
+        transcriptPath: payload.transcriptPath || branch.transcriptPath,
+        updatedAt: new Date().toISOString(),
+        captureFromStepIndex: pending.anchorUserStepIndex,
+      });
+    }
+    convState.campaignId = campaign.id;
+    convState.arcNumber = branch.arcNumber;
+    convState.lastInjectedAt = new Date().toISOString();
+    convState.lastTurnExpectCommit = true;
+    convState.lastTurnWasOoc = false;
+    convState.pendingUserStepIndex = pending.anchorUserStepIndex;
+    if (payload.transcriptPath) {
+      convState.transcriptPath = payload.transcriptPath;
+    }
+    freshState.conversations[convId] = convState;
+    store.saveHookState(freshState);
+
+    const proseLen = pending.accumulatedProse.length;
+    const tailAnchor = pending.accumulatedProse.replace(/\s+/g, ' ').slice(-110);
+    const origActionSnippet = pending.originalUserMessage.replace(/\s+/g, ' ').slice(0, 180);
+    const recoveryLines: string[] = ['[AgyTavern · /continue 断点续传与元数据补录专项指令（必守）]'];
+
+    if (proseLen === 0) {
+      recoveryLines.push(
+        `- 检测到上一轮玩家行动「${origActionSnippet || '（见上一条玩家消息）'}」因额度或网络中断尚未生成任何剧情正文。`,
+        `- 请直接针对该上一轮玩家行动，在主对话框逐字流式输出本轮完整纯净剧情正文（严禁输出 \`<game>\`、\`<options>\` 等旧 XML 标签），写完后**必须在同一次响应内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交元数据（无需传 \`game\` 与 \`userMessage\`，服务端会自动绑定上一轮玩家原输入），工具返回后仅输出单个 \`✦\` 结束。`,
+      );
+    } else if (pending.hadTransitionNote) {
+      recoveryLines.push(
+        `- 检测到上一轮你已在主对话框完整输出了本轮剧情正文（共 ${proseLen} 字，末尾停在「…${tailAnchor}」后的元数据预告处），仅因额度中断漏掉了 \`rp_commit_turn\` 调用。`,
+        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动无损抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+      );
+    } else {
+      recoveryLines.push(
+        `- 检测到上一轮已输出 ${proseLen} 字剧情正文但尚未调用 \`rp_commit_turn\` 归档（已输出部分末尾停在：「…${tailAnchor}」）。`,
+        `- 请先判断该末尾落点：`,
+        `  1) **若上一轮剧情场景其实已自然收尾**（只差提交元数据）：**绝对不要重复输出任何正文**，立即直接调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`），工具返回后仅输出单个 \`✦\`；`,
+        `  2) **若上一轮正文在句子或段落中途被硬截断**：请**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字），写完后**必须在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与你续写的后半段严丝合缝拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
+      );
+    }
+    if (continueExtra) {
+      recoveryLines.push(`- 玩家补充说明：${continueExtra}`);
+    }
+
+    const continueSteps: HookInjectStep[] = [
+      ...rehydrationSteps,
+      ...(forkNoticeStep ? [forkNoticeStep] : []),
+      { systemMessage: { systemMessage: recoveryLines.join('\n') } },
+    ];
+    return {
+      injectSteps: continueSteps,
+      terminationBehavior: '',
+    };
+  }
+
   const estimatedTokens =
     liveTelemetry && liveTelemetry.realContextTokens > 0
       ? liveTelemetry.realContextTokens
@@ -664,6 +764,7 @@ export async function runPreInvocation(
   convState.lastInjectedAt = new Date().toISOString();
   convState.lastTurnExpectCommit = effectiveMode === 'theater' && !isSingleTurnOoc;
   convState.lastTurnWasOoc = effectiveMode === 'chat' || isSingleTurnOoc;
+  delete convState.pendingUserStepIndex;
   if (payload.transcriptPath) {
     convState.transcriptPath = payload.transcriptPath;
   }

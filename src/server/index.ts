@@ -1451,12 +1451,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const nextFloor = prevAncestryHead ? prevAncestryHead.floor + 1 : 1;
 
         // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
-        // if transcript hasn't flushed yet, Stop hook will backfill `game` right when the turn finishes.
+        // if `/continue` set `captureFromStepIndex`, stitch from the interrupted turn's anchor step_index!
+        const activeTurnCtx = store.getActiveTurnContext();
+        const hookStateNow = store.getHookState();
+        const convHookMeta = branch.conversationId
+          ? hookStateNow.conversations[branch.conversationId]
+          : undefined;
+        const captureFromStepIndex =
+          activeTurnCtx &&
+          activeTurnCtx.campaignId === camp.id &&
+          activeTurnCtx.branchId === branch.id &&
+          typeof activeTurnCtx.captureFromStepIndex === 'number'
+            ? activeTurnCtx.captureFromStepIndex
+            : convHookMeta?.pendingUserStepIndex;
+
         const captured =
           !rawGameArg || !String(args.userMessage || '').trim()
             ? extractLatestTurnFromTranscript(
                 branch.transcriptPath || ancestry.liveTelemetry?.transcriptPath,
                 branch.conversationId,
+                captureFromStepIndex !== undefined
+                  ? { fromUserStepIndex: captureFromStepIndex }
+                  : undefined,
               )
             : null;
         const rawGame = stripLegacyStoryWrappers(rawGameArg || captured?.streamedProse || '');

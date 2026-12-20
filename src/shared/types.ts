@@ -312,6 +312,8 @@ export interface ActiveTurnContext {
   arcNumber: number;
   transcriptPath?: string;
   updatedAt: string;
+  /** When set by `/continue`, instructs rp_commit_turn to capture userMessage & prose starting from this step_index */
+  captureFromStepIndex?: number;
 }
 
 export interface ExtensionSlashCommandSpec {
@@ -439,6 +441,8 @@ export interface HookRuntimeState {
       lastTurnExpectCommit?: boolean;
       /** True when the previous turn was an /ooc discussion (enables conditional amend reminder on next turn) */
       lastTurnWasOoc?: boolean;
+      /** Anchor step_index of an uncommitted theater turn being resumed via /continue */
+      pendingUserStepIndex?: number;
     }
   >;
 }
