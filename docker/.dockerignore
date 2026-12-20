@@ -1,0 +1,5 @@
+# Only the build recipe and its COPY inputs belong in the build context.
+**
+!Dockerfile
+!entrypoint.sh
+!sshd_config

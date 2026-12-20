@@ -9,6 +9,14 @@ data/
 docker/rp-home/
 docker/ssh-host-keys/
 docker/.env
+docker/.env.*
+!docker/.env.example
 docker/docker-compose.override.yml
+docker/docker-compose.override.yaml
+docker/compose.override.yml
+docker/compose.override.yaml
+docker/local/
+docker/proxy/
+*.har
 *.log
 .DS_Store

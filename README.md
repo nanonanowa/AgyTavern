@@ -122,27 +122,48 @@ node scripts/setup.mjs install --workspace
 </details>
 
 <details>
-<summary>选项 B：Docker + SSH 物理隔离部署（彻底分离 RP 历史与工作窗口）</summary>
+<summary>选项 B：用 Docker + SSH 分开管理 RP 与日常开发环境</summary>
 
-如果你希望把 RP 历史记录、登录态与日常开发窗口完全物理隔离，可使用内置 `docker/` 环境（宿主机 `~/.gemini` 零污染）：
+容器把 Antigravity 的登录状态和会话保存在 `docker/rp-home/`，与宿主机的 `~/.gemini` 分开。项目目录仍以可写方式挂载，容器和宿主机共享项目文件及 `data/`。
+
+**启动与连接**
+
+先确认 Docker 宿主机的 `~/.ssh/authorized_keys` 已包含客户端公钥。若使用单独的公钥列表，可在 `docker/.env` 中用 `HOST_SSH_AUTHORIZED_KEYS` 指定该文件的绝对路径。私钥留在客户端。
 
 ```bash
 cd docker
 docker compose up -d --build
 ```
 
-容器启动时若 `.plugin-dist` 不存在会自动构建，并在容器内以全局插件方式注册。随后在本机 SSH 配置中添加：
+首次启动时，容器会尝试构建缺失的插件包，并在容器内注册全局插件。默认 SSH 端口仅绑定宿主机回环地址。若客户端与 Docker 在同一台机器上，可在客户端 SSH 配置中添加以下条目。
 
 ```sshconfig
 Host agy-rp
-  HostName <your-docker-host>
+  HostName 127.0.0.1
   Port 2222
   User rp
-  IdentityFile "~/.ssh/<your-key>"
+  IdentityFile ~/.ssh/<your-key>
   ForwardAgent no
 ```
 
-在 Antigravity Desktop 中通过 **Connect to SSH Host… → `agy-rp`** 连接，即可在完全独立的远程窗口中畅玩。如需只读挂载本机 SillyTavern 目录，可创建被 `.gitignore` 忽略的 `docker/docker-compose.override.yml`。
+若 Docker 在另一台机器上，可在该条目中加一行 `ProxyJump <docker-host-alias>`，通过已配置的宿主机 SSH 别名访问其回环端口。然后在 Antigravity Desktop 中选择 **Connect to SSH Host… → agy-rp**。
+
+**侧栏或楼层底栏长时间空白**
+
+如果浏览器里加载正常，SSH 窗口却反复空白约 15 秒，可先检查远端能否访问 MCP App 沙盒。桌面端可能通过 SSH 动态转发加载 `*.scf.usercontent.goog`，此时由容器内的 `sshd` 建立外网连接。本机代理和容器内的 `RP_PROXY_URL` 都不一定覆盖这条路径。
+
+在 `docker/` 下运行以下命令，只统计最近的连接失败次数，避免打印完整日志。
+
+```bash
+docker compose logs --since 10m agy-rp | awk '/connect_to .*\.scf\.usercontent\.goog port 443: failed/ {n++} END {print n+0}'
+```
+
+若打开侧栏后失败次数增加，检查容器的出站路由。能直接访问沙盒的环境无需额外配置。需要代理时，可在本地 Compose 覆盖文件中添加透明代理服务，用 `network_mode: "service:agy-rp"` 共享网络，并按所选代理的要求配置路由。保留回环、内网、SSH 回程、DNS 和代理上游的可达性，避免代理循环。修改后重新打开侧栏和底栏验证。
+
+**本机配置与隐私**
+
+- 在 `docker/.env` 中设置 `RP_PROXY_URL` 等变量。自定义端口绑定、SillyTavern 只读挂载和额外服务放在 `docker/docker-compose.override.yml` 中。代理配置文件可放在仓库外或已忽略的 `docker/local/` 下。
+- 提交前检查 `git diff --cached`，确保没有登录数据、密钥、真实网络地址或本机路径。反馈问题时只提供脱敏后的错误摘要，避免上传原始日志、HAR 或完整的 Compose 展开结果。
 
 </details>
 
