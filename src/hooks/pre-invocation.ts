@@ -772,7 +772,7 @@ export async function runPreInvocation(
     } else if (pending.hadTransitionNote) {
       recoveryLines.push(
         `- 检测到上一轮你已在主对话框完整输出了本轮剧情正文（共 ${proseLen} 字，末尾停在「…${tailAnchor}」后的元数据预告处），仅因额度中断漏掉了 \`rp_commit_turn\` 调用。`,
-        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动无损抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动无损抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
       );
     } else {
       recoveryLines.push(

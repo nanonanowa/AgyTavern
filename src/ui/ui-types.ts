@@ -24,6 +24,7 @@ export interface StoryPanel {
   content: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  persist?: boolean;
 }
 
 export interface TurnRevisionItem {

@@ -38,7 +38,8 @@ tools: []
           - `options` (string[]): 玩家快捷行动选项数组（紧贴正文正下方渲染，点一下直接发送）。
           - `comment` (string): 简短场外备注/导演留言（可配合 `commentLabel` 自定义标题）。
           - `tags` (object): 顶部状态键值对徽章（如地点、时间、情绪、好感度等）。
-          - `panels` (array): 折叠/结构化板块 `{ title, content, collapsible?, defaultCollapsed? }`（支持 Markdown 或 HTML 状态卡片）。
+          - `panels` (array): 折叠/结构化板块 `{ key?, title, content, collapsible?, defaultCollapsed?, persist? }`（支持 Markdown 或 HTML 状态卡片）。对于跨轮长期维护的人物档案/关系网/状态账本，**仅首次建立时传完整 `panels`（带稳定 `key` 与 `persist: true`）**，后续楼层若无变化直接省略（系统自动继承上一楼面板），严禁每轮全量重抄未变动的静态设定或未出场角色。
+          - `panelPatches` (array): 持久化面板的**增量补丁** `{ key, title?, upsertItems?, upsertSections?, appendToSections?, removeSections?, upsertRootItems?, remove? }`。仅传本轮发生变化的局部条目或小节（例如 `{ key: "character_ledger", upsertItems: { "人物关系网": { "某角色": "新好感与近况" } } }`），系统会自动与上一楼合并并渲染完整面板。
           - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (string): 常用快捷状态字段。
           - `amend` (boolean, 可选) / `amendFloor` (number, 可选) / `amendAfterAnchor` (string, 可选): **仅在按玩家反馈重写/修订上一楼（而非推进下一楼）时使用**。整楼重写传 `amend: true`；若仅保留上一楼前半段、从中间某句起重写后半段，**只需流式输出改写后的后半段**，并传 `amend: true` + `amendAfterAnchor`（原楼保留部分的末尾 10~25 字精确原句），系统将自动无缝拼接并保留旧版历史。
      3. 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何额外文字、总结或道歉）。

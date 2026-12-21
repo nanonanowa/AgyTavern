@@ -17,6 +17,7 @@ interface StoryPanel {
   content: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  persist?: boolean;
 }
 
 interface TurnBarTurn {

@@ -202,6 +202,40 @@ export interface StoryPanel {
   content: string;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  /** When true (requires `key`), persist in branch state and auto-inherit across subsequent turns */
+  persist?: boolean;
+}
+
+export interface PanelPatch {
+  /** Stable panel key targeting an existing persisted/ancestor panel (or creating a new one with `title`) */
+  key: string;
+  /** Optional updated display title (or initial title when creating a new persisted panel via patch) */
+  title?: string;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+  /** Set true to remove and stop persisting this panel from this turn onward */
+  remove?: boolean;
+  /** Full content replacement shorthand for an existing persisted panel */
+  content?: string;
+  /** Replace or append entire `### <Heading>` Markdown sections (null or empty deletes the section) */
+  upsertSections?: Record<string, string | null>;
+  /** Delete entire `### <Heading>` Markdown sections by heading name */
+  removeSections?: string[];
+  /** Upsert bullet items (`- **Label**：value`) inside specific `### <Heading>` sections (null deletes item) */
+  upsertItems?: Record<string, Record<string, string | null>>;
+  /** Upsert top-level bullet items inside the root/preamble block (for panels without `###` headings) */
+  upsertRootItems?: Record<string, string | null>;
+  /** Append lines to specific `### <Heading>` sections without replacing existing content */
+  appendToSections?: Record<string, string>;
+}
+
+export interface PersistedPanelRecord {
+  key: string;
+  title: string;
+  content: string;
+  collapsible: boolean;
+  defaultCollapsed: boolean;
+  updatedFloor?: number;
 }
 
 export interface TurnStatusSnapshot {

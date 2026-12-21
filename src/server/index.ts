@@ -65,6 +65,12 @@ import {
   validateDataDirectory,
 } from '../shared/data-guard.js';
 import {
+  normalizePanelPatchesInput,
+  PERSISTED_PANELS_VAR_KEY,
+  readPersistedPanelsFromVars,
+  resolveCommitPanelsAndPersistedState,
+} from '../shared/panel-ledger.js';
+import {
   embedCardJsonIntoPng,
   exportCampaignBundle,
   exportCampaignToMarkdown,
@@ -1473,7 +1479,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           panels: {
             type: 'array',
-            description: 'Optional structured/collapsible blocks rendered below prose (status panel, summary card, inner thoughts, background NPC updates, etc.).',
+            description:
+              'Optional structured/collapsible blocks rendered below prose (status panel, summary card, inner thoughts, etc.). For long-lived character/relationship ledgers, submit the full panel ONCE with a stable `key` and `persist: true`; on subsequent turns omit unchanged persisted panels (auto-carried forward) or update only changed entries via `panelPatches`.',
             items: {
               type: 'object',
               required: ['title', 'content'],
@@ -1483,6 +1490,57 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                 content: { type: 'string' },
                 collapsible: { type: 'boolean' },
                 defaultCollapsed: { type: 'boolean' },
+                persist: {
+                  type: 'boolean',
+                  description:
+                    'Set true (with a stable `key`) to persist this panel across subsequent turns on this branch and enable incremental `panelPatches`.',
+                },
+              },
+            },
+          },
+          panelPatches: {
+            type: 'array',
+            description:
+              'Incremental delta updates for persisted panels (avoids rewriting unchanged character stats / NPCs every turn). Unmentioned sections and items stay intact and auto-carry forward.',
+            items: {
+              type: 'object',
+              required: ['key'],
+              properties: {
+                key: { type: 'string', description: 'Target persisted panel key (e.g. "character_ledger").' },
+                title: { type: 'string', description: 'Optional updated panel title (or initial title if creating new).' },
+                collapsible: { type: 'boolean' },
+                defaultCollapsed: { type: 'boolean' },
+                remove: { type: 'boolean', description: 'Set true to remove and stop persisting this panel.' },
+                content: { type: 'string', description: 'Optional full-content replacement shorthand.' },
+                upsertSections: {
+                  type: 'object',
+                  additionalProperties: { type: ['string', 'null'] },
+                  description: 'Replace or add entire `### <Heading>` sections (null deletes the section).',
+                },
+                removeSections: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Delete entire `### <Heading>` sections by heading name.',
+                },
+                upsertItems: {
+                  type: 'object',
+                  additionalProperties: {
+                    type: 'object',
+                    additionalProperties: { type: ['string', 'null'] },
+                  },
+                  description:
+                    'Update or append `- **Label**：value` items inside named `### <Heading>` sections: { "人物关系网": { "角色名": "新数值与近况" } } (null deletes the item).',
+                },
+                upsertRootItems: {
+                  type: 'object',
+                  additionalProperties: { type: ['string', 'null'] },
+                  description: 'Update or append top-level `- **Label**：value` items for flat panels without `###` headings.',
+                },
+                appendToSections: {
+                  type: 'object',
+                  additionalProperties: { type: 'string' },
+                  description: 'Append extra lines to named `### <Heading>` sections without overwriting existing lines.',
+                },
               },
             },
           },
@@ -1894,9 +1952,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 content: String(p.content || '').trim(),
                 collapsible: p.collapsible !== false,
                 defaultCollapsed: Boolean(p.defaultCollapsed),
+                ...(typeof p.persist === 'boolean' ? { persist: p.persist } : {}),
               }))
               .filter((p) => p.title && p.content)
           : [];
+        const panelPatches = normalizePanelPatchesInput(args.panelPatches);
 
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset =
@@ -2029,6 +2089,55 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           }
         }
 
+        // Resolve persisted panels + incremental `panelPatches` BEFORE post-commit processor
+        // so inline turn-bar UI, Reader, branch vars.json, Revert rollback, and `/compact` rehydration
+        // all share the exact merged snapshot (and deferred Stop backfill never double-applies patches).
+        const hasExplicitPanelOps = panels.length > 0 || panelPatches.length > 0;
+        let basePersistedVars = reconciledCommit.vars;
+        let patchAncestryTurns = allAncestry;
+        if (amendTarget) {
+          const targetIdx = allAncestry.findIndex((t) => t.id === amendTarget.id);
+          const preAmendTurn = targetIdx > 0 ? allAncestry[targetIdx - 1] : undefined;
+          if (hasExplicitPanelOps) {
+            // Re-apply new panels/patches cleanly against pre-amend baseline so appendToSections never duplicates
+            const preBase = readPersistedPanelsFromVars(
+              preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {},
+            );
+            const targetBase = readPersistedPanelsFromVars(amendTarget.varsSnapshot);
+            // If a patch updates a panel that was first created on amendTarget itself, keep that key reachable
+            const mergedBaseMap = new Map(preBase.map((r) => [r.key, r]));
+            for (const p of panelPatches) {
+              if (!mergedBaseMap.has(p.key)) {
+                const fromTarget = targetBase.find((r) => r.key === p.key);
+                if (fromTarget) mergedBaseMap.set(p.key, fromTarget);
+              }
+            }
+            basePersistedVars = {
+              ...reconciledCommit.vars,
+              [PERSISTED_PANELS_VAR_KEY]: [...mergedBaseMap.values()],
+            };
+            patchAncestryTurns = targetIdx >= 0 ? allAncestry.slice(0, targetIdx) : allAncestry;
+          } else if (amendTarget.varsSnapshot) {
+            basePersistedVars = amendTarget.varsSnapshot;
+          }
+        }
+
+        const basePersisted = readPersistedPanelsFromVars(basePersistedVars);
+        const resolvedPanels = resolveCommitPanelsAndPersistedState({
+          basePersisted,
+          ancestryTurns: patchAncestryTurns,
+          submittedPanels: panels,
+          panelPatches,
+          commitFloor,
+        });
+        if (resolvedPanels.persistedChanged || (amendTarget && hasExplicitPanelOps)) {
+          store.mergeCampaignVars(
+            camp.id,
+            { [PERSISTED_PANELS_VAR_KEY]: resolvedPanels.nextPersisted },
+            branch.id,
+          );
+        }
+
         const baseDraft = {
           mode,
           userMessage: effectiveUserMsg,
@@ -2040,7 +2149,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             preset?.commentLabel ||
             undefined,
           tags,
-          panels,
+          panels: resolvedPanels.mergedPanels,
           status,
         };
 

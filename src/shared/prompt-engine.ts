@@ -18,6 +18,10 @@ import {
   scanTriggeredLoreAdvanced,
 } from './lore-engine.js';
 import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
+import {
+  formatPersistedPanelsForRehydration,
+  readPersistedPanelsFromVars,
+} from './panel-ledger.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -242,7 +246,7 @@ export function buildSessionStartSections(params: {
     [
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-      '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels` 等，**无需重复传入 `game`**；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
+      '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
       '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
@@ -315,6 +319,14 @@ export function buildSessionStartSections(params: {
     );
   }
 
+  const persistedPanels = readPersistedPanelsFromVars(campaignVars);
+  if (persistedPanels.length > 0) {
+    const renderedPersisted = formatPersistedPanelsForRehydration(persistedPanels);
+    if (renderedPersisted) {
+      sections.push(renderedPersisted);
+    }
+  }
+
   // Opening Scene (#0)
   const greeting =
     includeOpeningGreeting && card
@@ -340,6 +352,30 @@ export function buildSessionStartSections(params: {
       .join('\n\n---\n\n');
     sections.push(
       `## 上次压缩保留的尾部原文衔接（最近 ${handoffTail.length} 轮，请无缝续写语感与当前场景状态）\n${tailText}`,
+    );
+  }
+
+  // Static post-history instructions & preset `tail` modules are injected ONCE at the very end
+  // of the SessionStart / post-compact bundle (Depth-0 placement) rather than duplicated into
+  // Antigravity's append-only conversation history on every PreInvocation turn.
+  const tailMods = (preset?.modules || []).filter(
+    (m) => m.enabled && m.placement === 'tail' && m.content.trim(),
+  );
+  const postHistoryParts: string[] = [];
+  if (tailMods.length > 0) {
+    postHistoryParts.push(
+      tailMods.map((m) => `### ${m.name}\n${sub(m.content).trim()}`).join('\n\n'),
+    );
+  }
+  if (card?.postHistoryInstructions?.trim()) {
+    postHistoryParts.push(
+      `### 卡片尾注（每轮创作纪律，必守）\n${sub(card.postHistoryInstructions.trim())}`,
+    );
+  }
+  if (postHistoryParts.length > 0) {
+    sections.push(
+      '## 后置创作纪律与尾注（Post-History Instructions）\n' +
+        postHistoryParts.join('\n\n'),
     );
   }
 
@@ -471,26 +507,18 @@ export function buildPreInvocationTail(params: {
     );
   }
 
-  const tailMods = (preset?.modules || []).filter((m) => m.enabled && m.placement === 'tail');
-
-  // Keep PreInvocation ultra-compact and preset-agnostic so repeated turns never bloat the trajectory
+  // Keep PreInvocation ultra-compact and preset-agnostic so repeated turns never bloat the trajectory.
+  // Static `card.postHistoryInstructions` and `placement: "tail"` preset modules are injected once
+  // at the end of SessionStart / post-`/compact` rehydration instead of repeated every turn.
   const ruleLines: string[] = [];
   if (modeSwitchNotice) {
     ruleLines.push(modeSwitchNotice);
   }
   if (effectiveMode === 'theater') {
-    if (tailMods.length > 0) {
-      ruleLines.push(
-        tailMods.map((m) => `- **${m.name}**：${sub(m.content)}`).join('\n'),
-      );
-    }
-    if (card?.postHistoryInstructions?.trim()) {
-      ruleLines.push(`- **卡片尾注**：${sub(card.postHistoryInstructions.trim())}`);
-    }
-    // Always place the streaming + tool-commit anchor LAST so it has highest recency weight
-    // and unambiguously overrides any legacy <options>/<game> tag reminders inside card/preset notes.
+    // Always place the compact streaming + tool-commit anchor LAST so it has highest recency weight
+    // without appending redundant kilobytes into Antigravity's append-only trajectory.
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 1) 直接在主对话框逐字流式输出纯净剧情正文（**不要输出 \`<game>\`、\`<options>\` 等旧 XML 外壳标签**）；2) 正文写完后**必须在同一次响应内直接附带调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）按当前预设契约提交 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\` 等元数据（无需重复传入 \`game\`，**严禁先写“以下提交元数据”等预告语后停下不调工具**）；3) 工具返回后**仅输出单个 \`✦\` 结束本轮**（不要再输出任何其他文字或总结）。`,
+      `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据（勿传 \`game\`），工具返回后仅输出 \`✦\`。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(

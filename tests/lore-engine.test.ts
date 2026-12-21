@@ -768,4 +768,70 @@ describe('prompt-engine: tasteAnchors, constantRecords & buildPreInvocationTail'
       },
     ]);
   });
+
+  it('injects static postHistoryInstructions and tail preset modules once in SessionStart (not duplicated every PreInvocation turn)', () => {
+    const card: CharacterCardData = {
+      ...makeCard([]),
+      firstMessage: '开场白：雾气笼罩着钟楼。',
+      postHistoryInstructions: '【每轮创作纪律】保持日系轻小说清透语感，严禁流水账。',
+    };
+    const preset: PresetProfile = {
+      id: 'preset_tail_test',
+      name: 'Tail Test Preset',
+      importedAt: new Date().toISOString(),
+      personaRolePrompt: '你是叙事导演。',
+      outputContractTheater: '流式输出正文。',
+      outputContractChat: 'OOC 自然讨论。',
+      modules: [
+        {
+          id: 'mod_sys',
+          name: '常驻文风',
+          category: '文风',
+          content: '短句清透。',
+          enabled: true,
+          placement: 'system',
+        },
+        {
+          id: 'mod_tail',
+          name: '后置节奏提醒',
+          category: '节奏',
+          content: '每段结尾干脆定格在具体动作上。',
+          enabled: true,
+          placement: 'tail',
+        },
+      ],
+    };
+
+    const startRes = buildSessionStartSections({
+      campaign: makeCampaign(),
+      card,
+      preset,
+      worldbooks: [],
+      archiveMarkdown: '',
+      handoffTail: [],
+    });
+    const joinedStart = startRes.sections.join('\n\n');
+    expect(joinedStart).toContain('## 后置创作纪律与尾注（Post-History Instructions）');
+    expect(joinedStart).toContain('【每轮创作纪律】保持日系轻小说清透语感');
+    expect(joinedStart).toContain('每段结尾干脆定格在具体动作上');
+    // Placed AFTER #0 opening greeting so it sits at true Depth-0 position
+    expect(joinedStart.indexOf('【每轮创作纪律】')).toBeGreaterThan(
+      joinedStart.indexOf('开场白：雾气笼罩着钟楼'),
+    );
+
+    const tail = buildPreInvocationTail({
+      campaign: makeCampaign(),
+      card,
+      preset,
+      worldbooks: [],
+      lastUserInput: '推门进去看看。',
+      recentTurns: [],
+      alreadyInjectedKeys: new Set(),
+      estimatedArcTokens: 5000,
+      turnNum: 2,
+    });
+    expect(tail.text).toContain('[本轮锚点 · 正文流式模式（必守）]');
+    expect(tail.text).not.toContain('【每轮创作纪律】');
+    expect(tail.text).not.toContain('每段结尾干脆定格在具体动作上');
+  });
 });
