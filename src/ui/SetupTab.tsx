@@ -2424,7 +2424,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       <button
                         className="btn sm"
                         disabled={busy}
-                        title="本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支清单"
+                        title={
+                          state.codexReader
+                            ? '本地零模型调用，输出带 codex://threads/ 链接的分支清单'
+                            : '本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支清单'
+                        }
                         onClick={() =>
                           canSendMessage
                             ? sendToChat('/sessions')
@@ -2569,10 +2573,10 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                 {b.conversationId && (
                                   <button
                                     className="btn sm"
-                                    title={`复制直跳链接：conversation://${b.conversationId}`}
+                                    title={`复制直跳链接：${b.conversationId?.startsWith('codex:') ? 'codex://threads/' + b.conversationId.slice(6) : 'conversation://' + b.conversationId}`}
                                     onClick={() =>
                                       copyText(
-                                        `[${camp.name} · ${b.label} (${floorSpan})](conversation://${b.conversationId})`,
+                                        `[${camp.name} · ${b.label} (${floorSpan})](${b.conversationId?.startsWith('codex:') ? 'codex://threads/' + b.conversationId.slice(6) : 'conversation://' + b.conversationId})`,
                                         '已复制直跳链接，粘贴到对话即可点击跳转',
                                       )
                                     }

@@ -1,5 +1,7 @@
 # AgyTavern
 
+[Codex 适配预览与项目配置](docs/codex.md) · 支持独立的游玩和改卡入口。
+
 基于 **Google Antigravity 原生插件体系**（Custom Agent + Local MCP Server + MCP App 侧边栏阅读器 + Lifecycle Hooks + Skills）打造的沉浸式 RP Studio & 小说阅读器。
 
 > **为什么做 AgyTavern？**

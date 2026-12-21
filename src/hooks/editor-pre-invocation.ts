@@ -7,6 +7,7 @@ import { resolveDefaultEditorPreset } from './editor-session-start.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface EditorPreInvocationPayload {
+  host?: 'agy' | 'codex';
   conversationId?: string;
   invocationNum?: number;
   lastUserInput?: string;
@@ -211,6 +212,7 @@ export async function runEditorPreInvocation(
     : store.getGlobalTasteAnchors().trim();
 
   const bundle = buildEditorPresetBundle({
+    host: payload.host,
     preset: targetPreset,
     tasteAnchors,
     campaignName: targetCampaign?.name,

@@ -1253,6 +1253,11 @@ function AgyTavernApp() {
         await app.sendMessage({
           role: 'user',
           content: [{ type: 'text', text }],
+          ...(state?.codexReader ? {codexTarget:{
+            campaignId:state.activeCampaign?.id || '',
+            branchId:state.activeBranch?.id || '',
+            head:state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
+          }} : {}),
         });
       } catch (err) {
         showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -1260,7 +1265,7 @@ function AgyTavernApp() {
         window.setTimeout(() => setSendingChat(false), 600);
       }
     },
-    [canSendMessage, copyText, sendingChat, showToast],
+    [canSendMessage, copyText, sendingChat, showToast, state],
   );
 
   const camp = state?.activeCampaign || null;
@@ -2034,7 +2039,7 @@ function AgyTavernApp() {
                   </div>
                   <div className="boot-sub">
                     {loadPhase === 'connecting'
-                      ? '正在与 Antigravity 宿主建立通道…'
+                      ? '正在与宿主建立通道…'
                       : '正在同步剧目、角色卡与预设…'}
                   </div>
                 </>
@@ -2087,23 +2092,32 @@ function AgyTavernApp() {
                         : isExistingNonRpChat
                           ? '✦ 当前对话已有其他聊天记录'
                           : '✦ 当前对话未启用 AgyTavern';
+                  const isCodex = Boolean(state.codexReader);
                   const lobbyTag = isGlobalView
                     ? '全局视图 · 仅浏览'
                     : canBindCurrentChat
-                      ? '✦ #0 锚点已就绪'
+                      ? isCodex
+                        ? '✦ Codex 线程已就绪'
+                        : '✦ #0 锚点已就绪'
                       : fgBoundCampId
                         ? '仅浏览其他存档'
                         : isExistingNonRpChat
                           ? '只读浏览'
                           : '静默待机中';
                   const lobbyDesc = isGlobalView
-                    ? '当前处于全局视图，可管理角色卡、世界书、预设与 CSS，或点击下方「浏览」阅读历史存档。要开启新局，请在左侧新建空白对话（Agent 选 rp-director）并发送 /rp。'
+                    ? isCodex
+                      ? '当前处于全局视图，可管理角色卡、世界书、预设与 CSS，或点击下方「浏览」阅读历史存档。要开启新局，请在 Codex 游玩项目新建空白线程并发送 /rp。'
+                      : '当前处于全局视图，可管理角色卡、世界书、预设与 CSS，或点击下方「浏览」阅读历史存档。要开启新局，请在左侧新建空白对话（Agent 选 rp-director）并发送 /rp。'
                     : canBindCurrentChat
-                      ? '左侧全新对话已通过 /rp 挂载 #0 锚点：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
+                      ? isCodex
+                        ? '当前 Codex 线程已就绪：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
+                        : '左侧全新对话已通过 /rp 挂载 #0 锚点：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
                       : fgBoundCampId
-                        ? `当前左侧对话正在进行「${fgBoundCamp?.name || fgBoundCampId}」，不允许在同一条对话内另开新局或切换到其他剧目；你可以点击下方「浏览」查看其他存档，或一键回到当前剧目。`
+                        ? `当前${isCodex ? ' Codex 线程' : '左侧对话'}正在进行「${fgBoundCamp?.name || fgBoundCampId}」，不允许在同一条对话内另开新局或切换到其他剧目；你可以点击下方「浏览」查看其他存档，或一键回到当前剧目。`
                         : isExistingNonRpChat
-                          ? '为防止串台或污染日常对话，仅支持在全新空白对话中开新局。你可以继续在此浏览历史存档或管理设定；要开新局请先点左侧 + New Conversation 新建空白对话并发送 /rp。'
+                          ? isCodex
+                            ? '当前 Codex 线程已有其他对话记录。你可以继续在此浏览历史存档或管理设定；要开新局请先新建空白线程并发送 /rp。'
+                            : '为防止串台或污染日常对话，仅支持在全新空白对话中开新局。你可以继续在此浏览历史存档或管理设定；要开新局请先点左侧 + New Conversation 新建空白对话并发送 /rp。'
                           : '当前对话尚未挂载会话锚点，所有 RP 钩子 100% 静默（日常编程完全无干扰）。若左侧是全新空白对话（Agent 选 rp-director），点击下方按钮即可挂载 #0 锚点并解锁选卡开局：';
 
                   return (
@@ -2335,7 +2349,15 @@ function AgyTavernApp() {
                       <strong>开箱即用预设</strong>：已内置原生叙事预设（随时可在「设定 → 预设模块」微调或导入你的酒馆预设）。
                     </li>
                     <li>
-                      <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，发送 <code>/rp</code> 并在右侧选卡点「▶ 新开并启动」即可开玩！
+                      {state.codexReader ? (
+                        <>
+                          <strong>新建空白 Codex 线程</strong>：在游玩项目发送 <code>/rp</code> 打开阅读器，选卡点「▶ 新开并启动」即可开玩！
+                        </>
+                      ) : (
+                        <>
+                          <strong>左侧新建空白对话</strong>：Agent 切为 <code>rp-director</code>，发送 <code>/rp</code> 并在右侧选卡点「▶ 新开并启动」即可开玩！
+                        </>
+                      )}
                     </li>
                   </ol>
 
@@ -3258,8 +3280,12 @@ function AgyTavernApp() {
                           </div>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
                             {canBindCurrentChat
-                              ? '当前左侧全新对话已挂载 #0 锚点，点击上方按钮即可将此导入存档静默续接到当前对话。'
-                              : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
+                              ? state.codexReader
+                                ? '当前 Codex 线程尚未发言，点击上方按钮即可将此导入存档静默续接到当前线程。'
+                                : '当前左侧全新对话已挂载 #0 锚点，点击上方按钮即可将此导入存档静默续接到当前对话。'
+                              : state.codexReader
+                                ? '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请在游玩项目新建空白 Codex 线程发送 /rp，再点击「续接此档」。'
+                                : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
                           </p>
                         </>
                       ) : (
@@ -3269,7 +3295,15 @@ function AgyTavernApp() {
                             <span className="tag">已绑定其他对话</span>
                           </div>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
-                            此剧目已绑定到另一条对话，不能在当前视图中重复启动。切回原对话即可继续本局；要开新局请新建空白对话（<code>rp-director</code>）并发送 <code>/rp</code>。
+                            {state.codexReader ? (
+                              <>
+                                此剧目已绑定到另一条对话，不能在当前线程中重复启动。切回原对话即可继续本局；要开新局请新建空白 Codex 线程并发送 <code>/rp</code>。
+                              </>
+                            ) : (
+                              <>
+                                此剧目已绑定到另一条对话，不能在当前视图中重复启动。切回原对话即可继续本局；要开新局请新建空白对话（<code>rp-director</code>）并发送 <code>/rp</code>。
+                              </>
+                            )}
                           </p>
                         </>
                       )}
@@ -3784,9 +3818,13 @@ function AgyTavernApp() {
                                 </button>
                                 <span
                                   className="amend-limit-hint"
-                                  title="受 Antigravity 宿主限制，插件无法改写历史气泡；完整回退或删楼请在左侧气泡点 Fork / Revert"
+                                  title={
+                                    state.codexReader
+                                      ? '完整回退或分叉请使用 Codex 原生 Fork / Revert，阅读器会自动同步楼层与变量'
+                                      : '受 Antigravity 宿主限制，插件无法改写历史气泡；完整回退或删楼请在左侧气泡点 Fork / Revert'
+                                  }
                                 >
-                                  彻底删楼/回退请用左侧 Fork·Revert
+                                  {state.codexReader ? '彻底回退/分叉请用 Codex Fork·Revert' : '彻底删楼/回退请用左侧 Fork·Revert'}
                                 </span>
                               </div>
                             )}
@@ -3798,14 +3836,14 @@ function AgyTavernApp() {
                                 <div className="amend-composer-box">
                                   {amendComposer.mode === 'splice' && (
                                     <label className="form-field" style={{ marginBottom: 6 }}>
-                                      <span>要修改的原句片段（锚点，直接复制本楼原文中的一句）</span>
+                                      <span>保留到哪里（复制保留部分末尾的一句，之后的内容将重写）</span>
                                       <input
                                         type="text"
                                         value={amendComposer.anchor}
                                         onChange={(e) =>
                                           setAmendComposer({ ...amendComposer, anchor: e.target.value })
                                         }
-                                        placeholder="粘贴本楼中你想改动的那一小段原句…"
+                                        placeholder="粘贴保留部分末尾的原句…"
                                       />
                                     </label>
                                   )}
@@ -3856,7 +3894,7 @@ function AgyTavernApp() {
                                                   ? `，具体要求：${amendComposer.instruction.trim()}`
                                                   : '，换一种更具画面感的写法重新演绎'
                                               }。完成后务必调用 rp_commit_turn(amend: true, amendMode: "replace") 原地更新本楼，不要新增楼层。`
-                                            : `[修订请求 · 局部改写 #${turn.floor}] 请仅修改上一楼（#${turn.floor}）中「${amendComposer.anchor.trim()}」这一片段，其余段落保持原样。修改要求：${amendComposer.instruction.trim()}。请只输出修改后的片段并调用 rp_commit_turn(amend: true, amendMode: "splice", amendAnchor: ${JSON.stringify(amendComposer.anchor.trim())})。`;
+                                            : `[修订请求 · 局部改写 #${turn.floor}] 请保留上一楼（#${turn.floor}）直到「${amendComposer.anchor.trim()}」为止的原文。修改要求：${amendComposer.instruction.trim()}。只输出锚点之后的完整新后文并调用 rp_commit_turn(amend: true, amendAfterAnchor: ${JSON.stringify(amendComposer.anchor.trim())})。`;
                                         setAmendComposer(null);
                                         void sendToChat(prompt);
                                       }}
@@ -3868,7 +3906,7 @@ function AgyTavernApp() {
                               )}
                             {isLast && !isViewingOldRev && viewingRev.options.length > 0 && (() => {
                               const isFreshForkZeroTurns = Boolean(
-                                state.activeBranch?.kind === 'fork' &&
+                                !state.codexReader && state.activeBranch?.kind === 'fork' &&
                                   state.activeBranch.forkedFromFloor !== undefined &&
                                   turn.floor <= state.activeBranch.forkedFromFloor,
                               );
@@ -3941,11 +3979,23 @@ function AgyTavernApp() {
                           {formatBranchLabel(state.activeBranch?.label, camp.arcNumber, true)}」
                         </strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                          在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带本分支新版 6 维档案
-                          {state.handoffTail && state.handoffTail.length > 0
-                            ? ` + 最近 ${state.handoffTail.length} 轮原文`
-                            : ''}
-                          ），新楼层将直接续接在下方。
+                          {state.codexReader ? (
+                            <>
+                              在 Codex 游玩项目新建线程并绑定本剧目即可无缝续写（自动携带本分支新版 6 维档案
+                              {state.handoffTail && state.handoffTail.length > 0
+                                ? ` + 最近 ${state.handoffTail.length} 轮原文`
+                                : ''}
+                              ），新楼层将直接续接在下方。
+                            </>
+                          ) : (
+                            <>
+                              在左侧新建一条对话（选 <code>rp-director</code>）即可无缝续写（自动携带本分支新版 6 维档案
+                              {state.handoffTail && state.handoffTail.length > 0
+                                ? ` + 最近 ${state.handoffTail.length} 轮原文`
+                                : ''}
+                              ），新楼层将直接续接在下方。
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>

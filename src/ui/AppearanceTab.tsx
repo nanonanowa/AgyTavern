@@ -307,72 +307,74 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           ))}
         </div>
 
-        <div
-          style={{
-            marginTop: 10,
-            padding: '10px 12px',
-            borderRadius: 10,
-            background: 'var(--bg-soft)',
-            border: '1px solid var(--border-main)',
-            fontSize: 12,
-          }}
-        >
-          <div className="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
-            <strong style={{ fontSize: 12.5 }}>🖥 Antigravity 宿主联动主题包</strong>
-            {hostTheme?.installed ? (
-              <span className={`tag ${hostTheme.upToDate ? 'gold' : ''}`}>
-                {hostTheme.upToDate
-                  ? `已安装 v${hostTheme.installedVersion || hostTheme.bundleVersion}`
-                  : `可更新 v${hostTheme.installedVersion || '?'} → v${hostTheme.bundleVersion}`}
-              </span>
-            ) : (
-              <span className="tag">尚未安装到宿主</span>
-            )}
-          </div>
-          <p style={{ margin: '4px 0 8px', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-            将墨夜酒馆（Dark）与暖纸书卷（Light）注册到 Antigravity 桌面端主题列表（含带低干扰书页暗纹壁纸的{' '}
-            <code>AgyTavern</code> 与纯色版 <code>AgyTavern Pure</code>），让左侧主对话区与右侧阅读器完全同色沉浸阅读。
-          </p>
-          <div className="row" style={{ justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn sm primary"
-                disabled={busy}
-                onClick={() => handleSyncHostThemes(true)}
-              >
-                {hostTheme?.installed
-                  ? currentTheme === 'auto'
-                    ? '↻ 重新同步宿主主题包'
-                    : '✓ 同步并切换为「跟随宿主」'
-                  : '✨ 一键安装宿主主题并设为「跟随宿主」'}
-              </button>
-              {hostTheme?.installed && currentTheme !== 'auto' && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={busy}
-                  onClick={() => handleSyncHostThemes(false)}
-                >
-                  仅更新主题文件
-                </button>
-              )}
-              {hostTheme?.installed && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={busy}
-                  onClick={handleRemoveHostThemes}
-                >
-                  移除宿主主题包
-                </button>
+        {!state.codexReader && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--bg-soft)',
+              border: '1px solid var(--border-main)',
+              fontSize: 12,
+            }}
+          >
+            <div className="row" style={{ justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+              <strong style={{ fontSize: 12.5 }}>🖥 Antigravity 宿主联动主题包</strong>
+              {hostTheme?.installed ? (
+                <span className={`tag ${hostTheme.upToDate ? 'gold' : ''}`}>
+                  {hostTheme.upToDate
+                    ? `已安装 v${hostTheme.installedVersion || hostTheme.bundleVersion}`
+                    : `可更新 v${hostTheme.installedVersion || '?'} → v${hostTheme.bundleVersion}`}
+                </span>
+              ) : (
+                <span className="tag">尚未安装到宿主</span>
               )}
             </div>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              启用位置：Settings &gt; Appearance &gt; Preset
-            </span>
+            <p style={{ margin: '4px 0 8px', color: 'var(--text-muted)', lineHeight: 1.55 }}>
+              将墨夜酒馆（Dark）与暖纸书卷（Light）注册到 Antigravity 桌面端主题列表（含带低干扰书页暗纹壁纸的{' '}
+              <code>AgyTavern</code> 与纯色版 <code>AgyTavern Pure</code>），让左侧主对话区与右侧阅读器完全同色沉浸阅读。
+            </p>
+            <div className="row" style={{ justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={busy}
+                  onClick={() => handleSyncHostThemes(true)}
+                >
+                  {hostTheme?.installed
+                    ? currentTheme === 'auto'
+                      ? '↻ 重新同步宿主主题包'
+                      : '✓ 同步并切换为「跟随宿主」'
+                    : '✨ 一键安装宿主主题并设为「跟随宿主」'}
+                </button>
+                {hostTheme?.installed && currentTheme !== 'auto' && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busy}
+                    onClick={() => handleSyncHostThemes(false)}
+                  >
+                    仅更新主题文件
+                  </button>
+                )}
+                {hostTheme?.installed && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busy}
+                    onClick={handleRemoveHostThemes}
+                  >
+                    移除宿主主题包
+                  </button>
+                )}
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                启用位置：Settings &gt; Appearance &gt; Preset
+              </span>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* 2. 3-Layer Custom CSS Studio */}
@@ -618,6 +620,13 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           <h3 style={{ margin: 0 }}>🔄 版本与更新</h3>
           <span className="tag gold">v{state.serverVersion || UI_CLIENT_VERSION}</span>
         </div>
+        {state.codexReader ? (
+          <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
+            当前运行在 Codex 本地阅读器模式；请在 AgyTavern 源码目录通过 Git 更新并重新运行{' '}
+            <code>npm run build:server &amp;&amp; npm run build:ui</code>。
+          </p>
+        ) : (
+        <>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <label className="check-label" style={{ fontSize: 12 }}>
             <input
@@ -699,6 +708,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               </pre>
             )}
           </div>
+        )}
+        </>
         )}
       </div>
     </>

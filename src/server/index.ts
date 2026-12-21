@@ -7,10 +7,14 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  type CallToolRequest,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  acquireCodexLock, bindDirector, boundBranch, captureCodexProse, codexDiscussions, codexStore, deleteSession, parseCodexSource, readSession, resolveCodexCall, saveSession,
+} from '../shared/codex-session.js';
 import { sanitizeId, TavernStore } from '../shared/storage.js';
 import {
   parseCharacterCardFile,
@@ -135,7 +139,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://agy-tavern/reader.html';
 const TURN_BAR_URI = 'ui://agy-tavern/turn-bar.html';
 
-const store = new TavernStore();
+const readerThread = process.argv[2] === '--codex-reader' ? process.argv[3] : undefined;
+const codexHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex';
+const editorHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex-editor';
+const editorTools = new Set(['rp_recall_floors','rp_search_lore','rp_read_reference','rp_list_sessions','rp_inspect_campaign_index','rp_validate_data']);
+const codexTools = new Set(['rp_commit_turn', 'rp_recall_floors', 'rp_search_lore', 'rp_ext_call', 'rp_list_sessions', 'rp_read_reference']);
+const store = codexHost || editorHost || readerThread ? codexStore() : new TavernStore();
 
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
 let cachedTurnBarHtml: { fp: string; mtimeMs: number; html: string } | null = null;
@@ -677,6 +686,10 @@ function getBindableForegroundConversation(nowMs = Date.now()): {
   conversationId: string;
   transcriptPath?: string;
 } | null {
+  if (readerThread) {
+    const session = readSession(store, readerThread);
+    return session?.turnCount || session?.active ? null : { conversationId: 'codex:' + readerThread };
+  }
   const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
   const activeTurnCtx = store.getActiveTurnContext();
   const hookState = store.getHookState();
@@ -724,6 +737,29 @@ function trySilentBindForegroundConversation(
   if (!fg) {
     const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
     return { silentBound: false, reason: leader?.conversationId ? 'not_bindable' : 'no_anchor' };
+  }
+
+  if (readerThread) {
+    const release = acquireCodexLock(store, readerThread);
+    try {
+      const session = bindDirector(
+        store,
+        readerThread,
+        targetCampId,
+        undefined,
+        true,
+        Boolean(opts?.cleanupEphemeralPrev),
+      );
+      if (opts?.initialMode) {
+        session.ooc = opts.initialMode === 'chat';
+        saveSession(store, session);
+      }
+      return { silentBound: true, ...boundBranch(store, session) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const reason = msg.includes('剧目已有绑定') ? 'campaign_already_bound' : msg;
+      return { silentBound: false, reason };
+    } finally { release(); }
   }
 
   const res = preBindConversationToCampaign({
@@ -819,9 +855,15 @@ function buildStatePayload(
     latestFreshForkEvent = null;
   }
 
-  const activeTurnCtx = store.getActiveTurnContext();
+  const session = readerThread ? readSession(store,readerThread) : null;
+  const activeTurnCtx = readerThread ? null : store.getActiveTurnContext();
   const hookState = store.getHookState();
   const foreground = resolveStandbyForegroundCampaign(activeTurnCtx, nowMs);
+  if (readerThread) {
+    foreground.campaign = session ? store.getCampaign(session.campaignId) : null;
+    foreground.branchId = session?.branchId;
+    config.autoCheckUpdates = false;
+  }
 
   let activeCampaign: CampaignMeta | null = null;
   let autoDetectedBranchId: string | undefined;
@@ -861,7 +903,7 @@ function buildStatePayload(
     const shouldSyncBrain =
       Boolean(opts.forceCatalogRefresh) || nowMs - lastSyncAt >= BRAIN_SYNC_TTL_MS;
     const beforeIds = new Set(store.ensureBranches(activeCampaign.id).map((b) => b.id));
-    if (shouldSyncBrain) {
+    if (shouldSyncBrain && !readerThread) {
       lastBrainSyncByCamp.set(activeCampaign.id, nowMs);
       const afterBranches = syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
       const newlyDiscoveredForks = afterBranches.filter(
@@ -944,6 +986,9 @@ function buildStatePayload(
     }
   }
 
+  if (session && activeCampaign?.id === session.campaignId && activeBranch?.id === session.branchId) {
+    activeCampaign.mode = session.ooc ? 'chat' : 'theater';
+  }
   const branches = activeCampaign
     ? buildBranchTreeSummaries({
         store,
@@ -1012,14 +1057,23 @@ function buildStatePayload(
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  const liveTelemetry = ancestry?.liveTelemetry || null;
-  const activeTimelineId = activeBranch?.conversationId || liveTelemetry?.conversationId || null;
+  const viewedSession = readerThread && activeBranch?.conversationId?.startsWith('codex:')
+    ? readSession(store,activeBranch.conversationId.slice(6)) : null;
+  const usage = viewedSession?.usage;
+  const liveTelemetry = usage ? {
+    realContextTokens:usage.total_tokens, promptTokens:usage.input_tokens,
+    lastInputTokens:usage.input_tokens,lastOutputTokens:usage.output_tokens,lastCacheReadTokens:usage.cached_input_tokens,
+    cacheHitRatePct:usage.input_tokens ? Math.round(100*usage.cached_input_tokens/usage.input_tokens):null,
+    totalUserTurns:viewedSession!.turnCount,model:'Codex',
+  } : ancestry?.liveTelemetry || null;
+  const activeTimelineId =
+    activeBranch?.conversationId || ancestry?.liveTelemetry?.conversationId || null;
   const activeWorldbooks = activeCampaign
     ? activeCampaign.activeWorldbookIds
         .map((id) => worldbooks.find((w) => w.id === id))
         .filter((w): w is WorldbookData => Boolean(w))
     : [];
-  const triggeredLore = resolveTriggeredLore(
+  const triggeredLore = viewedSession?.lore ?? resolveTriggeredLore(
     hookState,
     activeCampaign,
     activeTimelineId,
@@ -1037,7 +1091,7 @@ function buildStatePayload(
     ) {
       campaignSessions = cachedSess.value;
     } else {
-      campaignSessions = discoverAllCampaignSessions(activeCampaign, store, hookState);
+      campaignSessions = readerThread ? [] : discoverAllCampaignSessions(activeCampaign, store, hookState);
       cachedSessionsByCamp.set(activeCampaign.id, { at: nowMs, value: campaignSessions });
     }
   }
@@ -1110,6 +1164,7 @@ function buildStatePayload(
 
   return {
     config,
+    ...(readerThread ? {codexReader:true} : {}),
     campaigns: enrichedCampaigns,
     activeCampaign,
     activeBranch: activeBranch
@@ -1168,6 +1223,12 @@ function buildStatePayload(
         }
       : null,
     foregroundConversation: (() => {
+      if (readerThread) return {
+        conversationId:'codex:' + readerThread,
+        campaignId:session?.campaignId || '',
+        bindable:!session?.turnCount,
+        sessionInjected:Boolean(session?.turnCount),
+      };
       const fgLeader = foreground.leader;
       if (fgLeader?.conversationId) {
         const cMeta = hookState.conversations?.[fgLeader.conversationId];
@@ -1453,8 +1514,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'rp_commit_turn',
-      description:
-        'Commit a completed RP story turn and render inline floor controls (action options, status tags, comment, star bookmark, context meter). In chat-first streaming mode (default), omit `game` (prose is streamed directly in chat and auto-archived from transcript); in side-panel mode, pass full prose in `game`.',
+      description: codexHost
+        ? 'Archive the story just streamed in this turn. Send metadata only, omit game and userMessage. Never call for OOC.'
+        : 'Commit a completed RP story turn and render inline floor controls (action options, status tags, comment, star bookmark, context meter). In chat-first streaming mode (default), omit `game` (prose is streamed directly in chat and auto-archived from transcript); in side-panel mode, pass full prose in `game`.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1580,6 +1642,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
+          branchId: { type:'string',description:'Exact target branch ID for workshop recall.' },
           floors: {
             type: 'array',
             description:
@@ -1635,6 +1698,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           query: { type: 'string', description: 'Keyword to match against lorebook titles, keys, or content.' },
           limit: { type: 'number', description: 'Max entries to return (default 8).' },
+          campaignId: {
+            type: 'string',
+            description: 'Optional target campaign ID (required for rp-studio-editor inspecting a specific campaign).',
+          },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -1762,10 +1829,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
-  ],
+  ].filter(tool => editorHost ? editorTools.has(tool.name) : !codexHost || codexTools.has(tool.name)),
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+async function handleTool(req: CallToolRequest) {
   const { name, arguments: rawArgs } = req.params;
   const topArgs = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
   const isDispatch = name === 'rp_app_dispatch';
@@ -1781,7 +1848,26 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       : topArgs
   ) as Record<string, unknown>;
 
+  let release: (() => void) | undefined;
   try {
+    const meta = req.params._meta;
+    if (!codexHost && !editorHost && meta?.['x-codex-turn-metadata'] !== undefined) {
+      throw new Error('请为 Codex 单独配置 AGY_TAVERN_HOST=codex。');
+    }
+    if (editorHost && !editorTools.has(name)) throw new Error('工坊仅开放只读酒馆工具。');
+    if (editorHost && ['rp_recall_floors','rp_search_lore','rp_inspect_campaign_index'].includes(name) &&
+        (typeof args.campaignId !== 'string' || !args.campaignId.trim() || store.getCampaign(args.campaignId)?.id !== args.campaignId))
+      throw new Error('请明确指定有效的目标剧目 ID。');
+    if (codexHost && !codexTools.has(name)) throw new Error('Codex 导演无权执行该操作。');
+    const source = codexHost ? parseCodexSource(meta) : null;
+    if (source) release = acquireCodexLock(store, source.threadId);
+    const codex = source ? resolveCodexCall(store, source) : null;
+    if (codex) {
+      if ((args.campaignId !== undefined && args.campaignId !== codex.campaign.id) ||
+          (args.branchId !== undefined && args.branchId !== codex.branch.id)) {
+        throw new Error('请求的剧目或分支与当前线程不一致。');
+      }
+    }
     switch (effectiveName) {
       case 'rp_open_reader': {
         const state = buildStatePayload({ standby: true });
@@ -1918,7 +2004,25 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_commit_turn': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const { campaign: camp, branch } = codex ?? resolveBranchForModelTool();
+        if (codex) {
+          if (!codex.active.canCommit || args.mode === 'chat') {
+            throw new Error('OOC 讨论不写入剧情楼。');
+          }
+          const existing = store.readArcTurns(camp.id, branch.arcNumber).find(t =>
+            t.codex?.threadId === codex.source.threadId && t.codex.turnId === codex.source.turnId);
+          if (existing) {
+            return {
+              content: [{ type: 'text', text: `第 #${existing.floor} 楼已归档 [id:${existing.id}]` }],
+            };
+          }
+          // Reject incomplete rollouts before any panel or variable mutation.
+          const game = stripLegacyStoryWrappers(await captureCodexProse(codex));
+          if (!game) throw new Error('Codex 正文为空，未归档。');
+          args.game = game;
+          args.userMessage = codex.active.prompt;
+          args.mode = 'theater';
+        }
         const cfg = store.getConfig();
         const outputMode = cfg.outputMode || 'chat_inline';
         const rawGameArg = String(args.game || '').trim();
@@ -1982,10 +2086,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
         // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
         // if `/continue` set `captureFromStepIndex`, stitch from the interrupted turn's anchor step_index!
-        const activeTurnCtx = store.getActiveTurnContext();
-        const hookStateNow = store.getHookState();
-        const convHookMeta = branch.conversationId
-          ? hookStateNow.conversations[branch.conversationId]
+        const activeTurnCtx = codex ? null : store.getActiveTurnContext();
+        const convHookMeta = !codex && branch.conversationId
+          ? store.getHookState().conversations[branch.conversationId]
           : undefined;
         const captureFromStepIndex =
           activeTurnCtx &&
@@ -2181,6 +2284,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             branchId: branch.id,
             ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
+            ...(codex ? { codex: codex.source } : {}),
             varsSnapshot: { ...processed.vars },
             ...(amendTarget
               ? {
@@ -2202,18 +2306,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
         store.saveBranch(camp.id, {
           ...reconciledCommit.branch,
+          ...(codex && branch.codexTimeline ? {codexTimeline:[...branch.codexTimeline, turn.id]} : {}),
           lastSyncedHeadTurnId: turn.id,
           lastVarsWriteUserTurns: undefined,
           lastVarsWriteAt: undefined,
         });
-        store.saveCampaign({
-          ...camp,
-          activeBranchId: branch.id,
-          lastSyncedHeadTurnId: turn.id,
-          pinnedTimelineId: undefined,
-        });
+        if (!codex) {
+          store.saveCampaign({
+            ...camp,
+            activeBranchId: branch.id,
+            lastSyncedHeadTurnId: turn.id,
+            pinnedTimelineId: undefined,
+          });
+        }
         if (branch.conversationId) {
-          recordPendingCommit(branch.conversationId, turn.id);
+          if (!codex) recordPendingCommit(branch.conversationId, turn.id);
           store.upsertCampaignSession(camp.id, {
             conversationId: branch.conversationId,
             arcNumber: branch.arcNumber,
@@ -2224,6 +2331,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           });
         }
         invalidateDataWarningsCache();
+
+        if (codex) {
+          // Codex feeds structuredContent back into the model. Do not echo the
+          // story, variable snapshot or presentation data after every commit.
+          bumpStateMutationNonce();
+          return {
+            content: [{ type: 'text', text: `第 #${turn.floor} 楼已${amendTarget ? '修订' : '归档'} [id:${turn.id}]。本轮结束。` }],
+          };
+        }
 
         const badge = [
           turn.status?.location,
@@ -2300,7 +2416,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           typeof args.campaignId === 'string' && args.campaignId.trim()
             ? args.campaignId.trim()
             : undefined;
-        const { campaign: camp, branch } = resolveBranchForModelTool(reqCampId);
+        const { campaign: camp, branch } = codex ?? (editorHost
+          ? resolveCampaignOrThrowForApp(args) : resolveBranchForModelTool(reqCampId));
+        if (!branch || (editorHost && args.branchId && branch.id !== args.branchId)) throw new Error('未找到指定分支。');
+        if (editorHost && !args.branchId && store.listBranches(camp.id).length > 1) throw new Error('该剧目存在多条分支，请指定 branchId。');
         const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
         const parsedFloors = parseFloorsArg(args.floors);
@@ -2336,7 +2455,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const convState = branch.conversationId
             ? hookState.conversations[branch.conversationId]
             : undefined;
-          const oocExcerpts = extractOocExcerptsFromTranscript(
+          const oocExcerpts = branch.conversationId?.startsWith('codex:')
+            ? await codexDiscussions(store,branch.conversationId)
+            : extractOocExcerptsFromTranscript(
             branch.transcriptPath || convState?.transcriptPath,
             branch.conversationId,
             40,
@@ -2393,7 +2514,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_search_lore': {
-        const { campaign: camp } = resolveBranchForModelTool();
+        const reqCampId =
+          typeof args.campaignId === 'string' && args.campaignId.trim()
+            ? args.campaignId.trim()
+            : undefined;
+        const { campaign: camp } = codex ?? (editorHost
+          ? resolveCampaignOrThrowForApp(args)
+          : resolveBranchForModelTool(reqCampId));
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const wbs = camp.activeWorldbookIds
           .map((id) => store.getWorldbook(id))
@@ -2425,7 +2552,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_ext_call': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const { campaign: camp, branch } = codex ?? resolveBranchForModelTool();
         const cfg = store.getConfig();
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset = camp.presetId
@@ -2467,13 +2594,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_list_sessions': {
+        if (codex) {
+          const { listCodexSessions } = await import('../shared/codex-timeline.js');
+          return {content:[{type:'text',text:listCodexSessions(store,codex.source.threadId,args.allCampaigns===true)}]};
+        }
         const cfg = store.getConfig();
         const hookState = store.getHookState();
         const cardsById = new Map(store.listCards().map((c) => [c.id, c.name]));
         const allCamps = store.listCampaigns();
         const requestedId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
         const targetCamps =
-          args.allCampaigns === true
+          args.allCampaigns === true || (editorHost && !requestedId)
             ? allCamps
             : requestedId
               ? allCamps.filter((c) => c.id === requestedId)
@@ -2496,8 +2627,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           };
         });
 
-        const turnCtx = store.getActiveTurnContext();
-        const activeCamp = targetCamps[0];
+        const turnCtx = editorHost ? null : store.getActiveTurnContext();
+        const activeCamp = editorHost ? null : targetCamps[0];
         const currentConversationId =
           turnCtx?.conversationId ||
           (activeCamp ? store.getActiveBranch(activeCamp.id)?.conversationId : undefined);
@@ -2612,7 +2743,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const standby = Boolean(args.standby) || explicitNone;
         const forceRefresh = Boolean(args.forceRefresh);
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
-        if (!forceRefresh && sinceVersion) {
+        if (!readerThread && !forceRefresh && sinceVersion) {
           let effectiveVerCampId = explicitNone ? '' : reqCampId;
           let effectiveVerBranchId = explicitNone ? undefined : reqBranchId;
           if (!effectiveVerCampId && standby && !explicitNone) {
@@ -2891,7 +3022,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             args.initialMode === 'chat' || args.initialMode === 'theater'
               ? args.initialMode
               : undefined;
-          store.saveConfig({ activeCampaignId: target.id });
+          if (!readerThread) {
+            store.saveConfig({ activeCampaignId: target.id });
+          }
           const bindRes =
             args.bindToForeground === true
               ? trySilentBindForegroundConversation(target.id, {
@@ -2914,7 +3047,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             bindToast =
               bindRes.reason === 'campaign_already_bound'
                 ? `⚠️「${target.name}」已绑定到原有对话，不允许在新对话中重新启动；当前已切换为只读浏览，请切回原对话继续游玩。`
-                : '⚠️ 当前对话不可绑定（请先在全新空白对话发送 /rp 挂载锚点）；当前已切换为只读浏览。';
+                : readerThread
+                  ? '⚠️ 当前 Codex 线程不可重新绑定（已开始发言或正在生成）；当前已切换为只读浏览，要续接请新建空白线程发 /rp。'
+                  : '⚠️ 当前对话不可绑定（请先在全新空白对话发送 /rp 挂载锚点）；当前已切换为只读浏览。';
           }
           return {
             content: [{ type: 'text', text: `switched:${target.id}` }],
@@ -2929,7 +3064,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const fg = getBindableForegroundConversation();
           if (!fg) {
             throw new Error(
-              '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再选卡开新局。',
+              readerThread
+                ? '当前 Codex 线程已开始发言或正在生成，无法重新开局：请新建空白线程并发送 /rp 后再选卡开新局。'
+                : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再选卡开新局。',
             );
           }
           const cardId = String(args.cardId || '');
@@ -2961,6 +3098,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             ...(Array.isArray(args.activeExtensionIds)
               ? { activeExtensionIds: args.activeExtensionIds.map(String) }
               : {}),
+            ...(readerThread ? { skipActivate: true } : {}),
           });
           if (prevCamp || initialMode === 'chat') {
             created = store.saveCampaign({
@@ -3001,7 +3139,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           const fg = getBindableForegroundConversation();
           if (!fg) {
             throw new Error(
-              '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再开新局。',
+              readerThread
+                ? '当前 Codex 线程已开始发言或正在生成，无法重新开局：请新建空白线程并发送 /rp 后再开新局。'
+                : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再开新局。',
             );
           }
           const { campaign: prev } = resolveCampaignOrThrowForApp(args);
@@ -3017,6 +3157,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             userPersona: prev.userPersona,
             activeWorldbookIds: [...prev.activeWorldbookIds],
             activeExtensionIds: [...(prev.activeExtensionIds || [])],
+            ...(readerThread ? { skipActivate: true } : {}),
           });
           store.saveCampaign({
             ...created,
@@ -3061,7 +3202,22 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         } else if (action === 'delete_campaign') {
           const targetId = String(args.campaignId || '').trim();
           if (!targetId) throw new Error('campaignId 不能为空');
+          const codexOwners = store
+            .listBranches(targetId)
+            .map((b) => b.conversationId)
+            .filter((cid): cid is string => Boolean(cid?.startsWith('codex:')))
+            .map((cid) => cid.slice(6));
+          for (const tid of codexOwners) {
+            const ownerSession = readSession(store, tid);
+            if (ownerSession?.campaignId === targetId && ownerSession.active) {
+              throw new Error('该剧目关联的 Codex 线程正在生成，请稍后再删除。');
+            }
+          }
           store.deleteCampaign(targetId);
+          for (const tid of codexOwners) {
+            const ownerSession = readSession(store, tid);
+            if (ownerSession?.campaignId === targetId) deleteSession(store, tid);
+          }
           foregroundLeaseTracker.clearCampaignLeases(targetId);
         } else if (action === 'rename_campaign') {
           const targetId =
@@ -3081,16 +3237,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             structuredContent: { ...state, toast: `已重命名剧目为「${nextName}」` },
           };
         } else if (action === 'switch_timeline') {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const timelineId = typeof args.timelineId === 'string' ? args.timelineId.trim() : '';
           const matchedBranch = timelineId
             ? store.findBranchByConversation(camp.id, timelineId)
             : null;
-          store.saveCampaign({
-            ...camp,
-            ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
-            pinnedTimelineId: timelineId || undefined,
-          });
+          if (!readerThread) {
+            store.saveCampaign({
+              ...camp,
+              ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
+              pinnedTimelineId: timelineId || undefined,
+            });
+          }
         } else if (action === 'switch_branch') {
           const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const branchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
@@ -3098,11 +3256,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (!target || target.id !== branchId) {
             throw new Error(`未找到分支：${branchId}`);
           }
-          store.saveCampaign({
-            ...camp,
-            activeBranchId: target.id,
-            pinnedTimelineId: undefined,
-          });
+          if (!readerThread) {
+            store.saveCampaign({
+              ...camp,
+              activeBranchId: target.id,
+              pinnedTimelineId: undefined,
+            });
+          }
           invalidateDataWarningsCache();
           const state = buildStatePayload({ campaignId: camp.id, branchId: target.id });
           return {
@@ -3174,7 +3334,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           }
         } else if (action === 'toggle_module') {
           const cfg = store.getConfig();
-          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          const { campaign: camp } = resolveCampaignAndBranchForApp(args);
           const presetId =
             (typeof args.presetId === 'string' && args.presetId) ||
             camp?.presetId ||
@@ -3215,7 +3375,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             throw new Error(`Unsupported targetKind: ${targetKind}`);
           }
         } else if (action === 'toggle_worldbook') {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
           const wbId = String(args.worldbookId || '').trim();
           if (!wbId) throw new Error('worldbookId 不能为空');
           const attach = Boolean(args.attached);
@@ -3280,7 +3440,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (!wbId) throw new Error('worldbookId 不能为空');
           store.deleteWorldbook(wbId);
         } else if (action === 'apply_persona') {
-          const camp = getActiveCampaignOrThrow();
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
           const personaId = String(args.personaId || '').trim();
           const persona = personaId ? store.getPersona(personaId) : null;
           if (!persona) throw new Error(`未找到用户人设：${personaId}`);
@@ -3291,7 +3451,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             userPersona: persona.description,
           });
           invalidateDataWarningsCache();
-          const state = buildStatePayload();
+          const state = buildStatePayload({
+            campaignId: camp.id,
+            ...(activeBranch?.id ? { branchId: activeBranch.id } : {}),
+          });
           return {
             content: [{ type: 'text', text: `applied_persona:${persona.id}` }],
             structuredContent: {
@@ -3300,12 +3463,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
             },
           };
         } else {
-          const { campaign: camp } = resolveCampaignOrThrowForApp(args);
+          const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
+          if (readerThread && (args.mode === 'chat' || args.mode === 'theater')) {
+            const unlock = acquireCodexLock(store, readerThread);
+            try {
+              const session = readSession(store, readerThread);
+              const targetBranchId =
+                (typeof args.branchId === 'string' && args.branchId.trim()) || activeBranch?.id;
+              if (!session || session.campaignId !== camp.id || session.branchId !== targetBranchId || session.active)
+                throw new Error('仅能在已绑定且空闲的线程切换模式。');
+              session.ooc = args.mode === 'chat';
+              saveSession(store, session);
+            } finally { unlock(); }
+          }
           const scanDepth = toFiniteNumber(args.loreScanDepth);
           const maxRecursion = toFiniteNumber(args.loreMaxRecursion);
           store.saveCampaign({
             ...camp,
-            ...(typeof args.mode === 'string' && (args.mode === 'theater' || args.mode === 'chat')
+            ...(!readerThread && typeof args.mode === 'string' && (args.mode === 'theater' || args.mode === 'chat')
               ? { mode: args.mode }
               : {}),
             ...(typeof args.presetId === 'string' ? { presetId: args.presetId } : {}),
@@ -4378,10 +4553,24 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       isError: true,
       content: [{ type: 'text', text: `Error: ${msg}` }],
     };
+  } finally {
+    release?.();
   }
-});
+}
 
 async function main() {
+  if (readerThread) {
+    readSession(store, readerThread); // validate the explicit thread before opening a port
+    const { startReader } = await import('./codex-reader.js');
+    const reader = await startReader(store, readerThread, readReaderHtmlCached(), (action,payload) =>
+      handleTool({method:'tools/call',params:{name:'rp_app_dispatch',arguments:{action,payload}}}));
+    const shutdown = () => { reader.server.close(); };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    process.stdout.write(reader.url + '\n');
+    return;
+  }
+  server.setRequestHandler(CallToolRequestSchema,handleTool);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

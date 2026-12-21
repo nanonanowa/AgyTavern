@@ -294,6 +294,7 @@ export interface ActiveBranchInfo {
 }
 
 export interface StudioState {
+  codexReader?: boolean;
   config: {
     activeCampaignId: string;
     activePresetId: string;

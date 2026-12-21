@@ -167,6 +167,7 @@ export function filterPromptVisibleCampaignVars(
 }
 
 export function buildSessionStartSections(params: {
+  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -246,8 +247,13 @@ export function buildSessionStartSections(params: {
     [
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
-      '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
-      '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
+      ...(params.host === 'codex' ? [
+        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches。',
+        '- 归档成功即结束本轮，无需额外回复。归档失败时如实告知玩家。',
+      ] : [
+        '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
+        '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
+      ]),
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
   );
@@ -431,6 +437,7 @@ export function buildSessionStartBundle(params: {
  * Appending at the end keeps the entire prior conversation prefix cache intact.
  */
 export function buildPreInvocationTail(params: {
+  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -518,7 +525,9 @@ export function buildPreInvocationTail(params: {
     // Always place the compact streaming + tool-commit anchor LAST so it has highest recency weight
     // without appending redundant kilobytes into Antigravity's append-only trajectory.
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据（勿传 \`game\`），工具返回后仅输出 \`✦\`。`,
+      params.host === 'codex'
+        ? '直接在主聊天中写正文，写完同轮调用一次 `rp_commit_turn`，只交元数据。成功后结束本轮。'
+        : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据（勿传 \`game\`），工具返回后仅输出 \`✦\`。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
@@ -679,6 +688,7 @@ export function buildNativeCompactionPreGuide(params: {
  * and last N verbatim full turns so RP style, persona, and continuity never degrade.
  */
 export function buildPostCheckpointRehydrationSections(params: {
+  host?: 'agy' | 'codex';
   campaign: CampaignMeta;
   card: CharacterCardData | null;
   preset: PresetProfile | null;
@@ -723,6 +733,7 @@ export function buildPostCheckpointRehydrationSections(params: {
   // <CONTEXT_SUMMARY> already supersedes older segment archives and prevents
   // outdated physical/scene snapshots from contradicting the latest state.
   const built = buildSessionStartSections({
+    host: params.host,
     campaign: params.campaign,
     card: params.card,
     preset: params.preset,
@@ -738,7 +749,9 @@ export function buildPostCheckpointRehydrationSections(params: {
 
   const banner = [
     CHECKPOINT_REHYDRATION_MARKER,
-    `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。为确保角色卡、预设文风与破限规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮正文语感不被压缩稀释，以下为自动一次性原样重注的完整静态设定与尾部原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的动态剧情摘要无缝衔接并继续推进故事。`,
+    params.host === 'codex'
+      ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
+      : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。为确保角色卡、预设文风与破限规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮正文语感不被压缩稀释，以下为自动一次性原样重注的完整静态设定与尾部原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的动态剧情摘要无缝衔接并继续推进故事。`,
   ].join('\n');
 
   return {
@@ -760,6 +773,7 @@ const DEFAULT_IMPORTER_PERSONA_LINE_RE =
  * and adds crisp editor workflow rules.
  */
 export function buildEditorPresetBundle(params: {
+  host?: 'agy' | 'codex';
   preset: PresetProfile | null;
   tasteAnchors?: string;
   campaignName?: string;
@@ -802,7 +816,9 @@ export function buildEditorPresetBundle(params: {
     [
       '## 工坊模式前置说明（rp-studio-editor）',
       '以下是当前工作区激活的创作预设（原样完整载入）。你当前担任 **AgyTavern 资产工坊（`rp-studio-editor`）** 的执笔与维护助手：',
-      '- 照常调用 `read_file` / `edit_file` / `write_file` / `run_command` 与 `git` 维护资产；写入磁盘的 JSON、CSS、脚本、命令与 `---json` 元数据必须保持严格准确的语法与技术事实。',
+      params.host === 'codex'
+        ? '- 使用当前项目可用的文件工具与 Git 维护资产，保留模板占位符和 JSON、CSS、脚本、元数据的准确语法。'
+        : '- 照常调用 `read_file` / `edit_file` / `write_file` / `run_command` 与 `git` 维护资产；写入磁盘的 JSON、CSS、脚本、命令与 `---json` 元数据必须保持严格准确的语法与技术事实。',
       '- **严禁调用 `rp_commit_turn`**，也不要在角色卡文本、世界书条目或小说精修正文中额外附带剧场回合的 `<options>`、`<comment>`、`<summary>` 等回合交互外壳（除非用户明确要求编写示例）。',
     ].join('\n'),
   );

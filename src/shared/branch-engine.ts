@@ -473,6 +473,11 @@ function resolveSegmentTurnsForBranch(
 ): StoryTurn[] {
   const stored = store.readArcTurns(campaign.id, branch.arcNumber);
 
+  if (branch.codexTimeline && branch.conversationId?.startsWith('codex:')) {
+    const byId = new Map(stored.map(t => [t.id, t]));
+    const live = branch.codexTimeline.map(id => byId.get(id)).filter(t => t !== undefined);
+    return foldAmendedTurns(sliceTurnsUpToId(live, cutoffTurnId));
+  }
   // Best source of truth: this branch's live transcript.jsonl (handles Revert & Fork prefix natively!)
   if (branch.conversationId) {
     const tel = readTranscriptTelemetry(branch.transcriptPath, branch.conversationId);
@@ -762,8 +767,11 @@ export function formatBranchTreeJumpMarkdown(params: {
       const title = `${displayLabel}（${floorSpan} · ${b.totalUserTurns} 轮）`;
 
       if (b.conversationId) {
+        const href = b.conversationId.startsWith('codex:')
+          ? `codex://threads/${b.conversationId.slice(6)}`
+          : `conversation://${b.conversationId}`;
         lines.push(
-          `${indent}- [${title}](conversation://${b.conversationId})${curTag}${draftTag}${hint}`,
+          `${indent}- [${title}](${href})${curTag}${draftTag}${hint}`,
         );
       } else {
         lines.push(`${indent}- ${title}${pendingTag}${draftTag}${hint}`);

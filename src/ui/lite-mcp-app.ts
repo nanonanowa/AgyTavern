@@ -266,6 +266,7 @@ export class LiteMcpApp {
   }
 
   sendMessage(params: {
+    codexTarget?: {campaignId:string; branchId:string; head:string};
     role: 'user';
     content: Array<{ type: 'text'; text: string }>;
   }): Promise<unknown> {

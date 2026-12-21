@@ -277,7 +277,9 @@ export interface StoryTurn {
   tags?: Record<string, string>;
   /** Open structured blocks rendered below prose (status cards, summaries, inner thoughts, etc.) */
   panels?: StoryPanel[];
-  /** Originating Antigravity conversation ID for branch/fork disambiguation */
+  /** Codex host identity is independent of story floors, including revisions. */
+  codex?: { threadId: string; turnId: string; callId: string };
+  /** Originating conversation ID for branch/fork disambiguation */
   conversationId?: string;
   /** Branch ID within campaign branches.json */
   branchId?: string;
@@ -318,6 +320,8 @@ export interface HandoffTailTurn {
 export type BranchKind = 'root' | 'compaction' | 'fork';
 
 export interface CampaignBranch {
+  /** Ordered raw turn IDs retained by a native Codex fork or revert. */
+  codexTimeline?: string[];
   id: string;
   label: string;
   arcNumber: number;

@@ -738,6 +738,7 @@ export class TavernStore {
     userPersona?: string;
     activeWorldbookIds?: string[];
     activeExtensionIds?: string[];
+    skipActivate?: boolean;
   }): CampaignMeta {
     const now = new Date().toISOString();
     const cfg = this.getConfig();
@@ -770,7 +771,9 @@ export class TavernStore {
       authorsNote: '',
     };
     this.saveCampaign(meta);
-    this.saveConfig({ activeCampaignId: meta.id });
+    if (!input.skipActivate) {
+      this.saveConfig({ activeCampaignId: meta.id });
+    }
     return meta;
   }
 

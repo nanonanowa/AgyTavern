@@ -5,6 +5,7 @@ import type { HookInjectStep } from '../shared/session-binder.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface EditorSessionStartPayload {
+  host?: 'agy' | 'codex';
   conversationId?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
@@ -41,7 +42,7 @@ export function resolveDefaultEditorPreset(store: TavernStore): PresetProfile | 
  * with 100% prefix caching and zero pollution of coding chats or `rp-director`.
  */
 export async function runEditorSessionStart(
-  _payload: EditorSessionStartPayload,
+  payload: EditorSessionStartPayload,
   workspaceRoot?: string,
 ): Promise<{
   injectSteps?: HookInjectStep[];
@@ -51,6 +52,7 @@ export async function runEditorSessionStart(
   const tasteAnchors = store.getGlobalTasteAnchors().trim();
 
   const bundle = buildEditorPresetBundle({
+    host: payload.host,
     preset,
     tasteAnchors,
   });
