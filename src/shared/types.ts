@@ -346,6 +346,8 @@ export interface ActiveTurnContext {
   arcNumber: number;
   transcriptPath?: string;
   updatedAt: string;
+  /** True while this conversation's turn is actively running (PreInvocation -> Stop/commit) */
+  inFlight?: boolean;
   /** When set by `/continue`, instructs rp_commit_turn to capture userMessage & prose starting from this step_index */
   captureFromStepIndex?: number;
   /** Recorded by bare `/rp` on an unbound conversation so rp_session_anchor knows whether sidebar silent-bind is allowed */
@@ -462,32 +464,31 @@ export interface GlobalConfig {
   defaultExtensionIds?: string[];
 }
 
+export interface ConversationHookState {
+  campaignId: string;
+  arcNumber: number;
+  injectedLoreUids: Record<string, number>;
+  triggeredLoreLog?: TriggeredLoreRecord[];
+  turnCounter: number;
+  lastInjectedAt: string;
+  transcriptPath?: string;
+  /** True when the latest user turn is an active theater turn expected to finish with rp_commit_turn */
+  lastTurnExpectCommit?: boolean;
+  /** True when the previous turn was an /ooc discussion (enables conditional amend reminder on next turn) */
+  lastTurnWasOoc?: boolean;
+  /** Anchor step_index of an uncommitted theater turn being resumed via /continue */
+  pendingUserStepIndex?: number;
+  /**
+   * False when silently pre-bound from the right sidebar before the first user turn;
+   * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.
+   */
+  sessionInjected?: boolean;
+  /** True once an inline `#0` rp_session_anchor card has been mounted in this conversation */
+  sessionAnchored?: boolean;
+}
+
 export interface HookRuntimeState {
-  conversations: Record<
-    string,
-    {
-      campaignId: string;
-      arcNumber: number;
-      injectedLoreUids: Record<string, number>;
-      triggeredLoreLog?: TriggeredLoreRecord[];
-      turnCounter: number;
-      lastInjectedAt: string;
-      transcriptPath?: string;
-      /** True when the latest user turn is an active theater turn expected to finish with rp_commit_turn */
-      lastTurnExpectCommit?: boolean;
-      /** True when the previous turn was an /ooc discussion (enables conditional amend reminder on next turn) */
-      lastTurnWasOoc?: boolean;
-      /** Anchor step_index of an uncommitted theater turn being resumed via /continue */
-      pendingUserStepIndex?: number;
-      /**
-       * False when silently pre-bound from the right sidebar before the first user turn;
-       * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.
-       */
-      sessionInjected?: boolean;
-      /** True once an inline `#0` rp_session_anchor card has been mounted in this conversation */
-      sessionAnchored?: boolean;
-    }
-  >;
+  conversations: Record<string, ConversationHookState>;
 }
 
 export interface DataIntegrityIssue {

@@ -22,6 +22,7 @@ import type {
   CampaignMeta,
   CampaignSessionRecord,
   CharacterCardData,
+  ConversationHookState,
   GlobalConfig,
   HandoffTailTurn,
   HookRuntimeState,
@@ -787,17 +788,18 @@ export class TavernStore {
       const remaining = this.listCampaigns();
       this.saveConfig({ activeCampaignId: remaining[0]?.id || '' });
     }
-    // Remove stale runtime conversation bindings & active turn context for the deleted campaign
+    // Remove stale runtime conversation bindings & active turn contexts for the deleted campaign
     const hookState = this.getHookState();
-    let hookChanged = false;
     for (const [convId, meta] of Object.entries(hookState.conversations || {})) {
       if (meta?.campaignId === safeCampId || meta?.campaignId === campaignId) {
-        delete hookState.conversations[convId];
-        hookChanged = true;
+        this.deleteConversationHookState(convId);
+        this.clearActiveTurnContext(convId);
       }
     }
-    if (hookChanged) {
-      this.saveHookState(hookState);
+    for (const turnCtx of this.listActiveTurnContexts(365 * 24 * 60 * 60 * 1000)) {
+      if (turnCtx.campaignId === safeCampId || turnCtx.campaignId === campaignId) {
+        this.clearActiveTurnContext(turnCtx.conversationId);
+      }
     }
     const activeTurn = this.getActiveTurnContext();
     if (activeTurn && (activeTurn.campaignId === safeCampId || activeTurn.campaignId === campaignId)) {
@@ -1426,7 +1428,13 @@ export class TavernStore {
     return { archive: targetContent, backupSnapshot };
   }
 
-  // ---- Active Turn Routing Context (set by PreInvocation, read by MCP model tools) ----
+  // ---- Active Turn Routing Context (per-conversation isolated + latest pointer) ----
+  private convTurnPath(conversationId: string): string {
+    return this.assertInDataDir(
+      path.join(this.dataDir, 'runtime', 'conv-turns', `${sanitizeId(conversationId, 'conv')}.json`),
+    );
+  }
+
   getActiveTurnContext(): ActiveTurnContext | null {
     return this.readJsonSafe<ActiveTurnContext | null>(
       path.join(this.dataDir, 'runtime', 'active-turn.json'),
@@ -1434,11 +1442,94 @@ export class TavernStore {
     );
   }
 
+  getConversationTurnContext(conversationId: string): ActiveTurnContext | null {
+    const convId = (conversationId || '').trim();
+    if (!convId) return null;
+    const perConv = this.readJsonSafe<ActiveTurnContext | null>(this.convTurnPath(convId), null);
+    if (perConv && perConv.conversationId === convId) return perConv;
+    const legacy = this.getActiveTurnContext();
+    if (legacy && legacy.conversationId === convId) return legacy;
+    return null;
+  }
+
+  listActiveTurnContexts(maxAgeMs = 10 * 60 * 1000): ActiveTurnContext[] {
+    const dir = path.join(this.dataDir, 'runtime', 'conv-turns');
+    const out: ActiveTurnContext[] = [];
+    const seen = new Set<string>();
+    const nowMs = Date.now();
+    if (fs.existsSync(dir)) {
+      let files: string[] = [];
+      try {
+        files = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.includes('.tmp.'));
+      } catch {
+        files = [];
+      }
+      for (const f of files) {
+        const fp = path.join(dir, f);
+        const rec = this.readJsonSafe<ActiveTurnContext | null>(fp, null);
+        if (!rec || !rec.conversationId) continue;
+        const ts = Date.parse(rec.updatedAt || '');
+        if (Number.isFinite(ts) && nowMs - ts > 24 * 60 * 60 * 1000) {
+          try {
+            fs.unlinkSync(fp);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (Number.isFinite(ts) && nowMs - ts >= -60_000 && nowMs - ts <= maxAgeMs) {
+          out.push(rec);
+          seen.add(rec.conversationId);
+        }
+      }
+    }
+    const legacy = this.getActiveTurnContext();
+    if (legacy && legacy.conversationId && !seen.has(legacy.conversationId)) {
+      const ts = Date.parse(legacy.updatedAt || '');
+      if (Number.isFinite(ts) && nowMs - ts >= -60_000 && nowMs - ts <= maxAgeMs) {
+        out.push(legacy);
+      }
+    }
+    out.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    return out;
+  }
+
   saveActiveTurnContext(ctx: ActiveTurnContext): void {
+    if (ctx.conversationId && ctx.conversationId.trim()) {
+      this.writeJsonAtomic(this.convTurnPath(ctx.conversationId.trim()), ctx);
+    }
     this.writeJsonAtomic(path.join(this.dataDir, 'runtime', 'active-turn.json'), ctx);
   }
 
+  markConversationTurnFinished(conversationId?: string): void {
+    const convId = (conversationId || '').trim();
+    if (!convId) return;
+    const existing = this.getConversationTurnContext(convId);
+    if (!existing) return;
+    const next: ActiveTurnContext = {
+      ...existing,
+      inFlight: false,
+      captureFromStepIndex: undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeJsonAtomic(this.convTurnPath(convId), next);
+    const legacy = this.getActiveTurnContext();
+    if (legacy && legacy.conversationId === convId) {
+      this.writeJsonAtomic(path.join(this.dataDir, 'runtime', 'active-turn.json'), next);
+    }
+  }
+
   clearActiveTurnContext(conversationId?: string): void {
+    if (conversationId && conversationId.trim()) {
+      const convFp = this.convTurnPath(conversationId.trim());
+      if (fs.existsSync(convFp)) {
+        try {
+          fs.unlinkSync(convFp);
+        } catch {
+          // ignore
+        }
+      }
+    }
     const fp = this.assertInDataDir(path.join(this.dataDir, 'runtime', 'active-turn.json'));
     if (!fs.existsSync(fp)) return;
     if (conversationId) {
@@ -1540,15 +1631,97 @@ export class TavernStore {
     return merged;
   }
 
-  // ---- Hook Runtime State ----
-  getHookState(): HookRuntimeState {
-    return this.readJsonSafe<HookRuntimeState>(
-      path.join(this.dataDir, 'runtime', 'hook-state.json'),
-      { conversations: {} },
+  // ---- Hook Runtime State (per-conversation atomic files + legacy merge) ----
+  private convHookStatePath(conversationId: string): string {
+    return this.assertInDataDir(
+      path.join(
+        this.dataDir,
+        'runtime',
+        'conversations',
+        `${sanitizeId(conversationId, 'conv')}.json`,
+      ),
     );
   }
 
+  getConversationHookState(conversationId: string): ConversationHookState | undefined {
+    const convId = (conversationId || '').trim();
+    if (!convId) return undefined;
+    const perConv = this.readJsonSafe<{
+      conversationId?: string;
+      state?: ConversationHookState;
+    } | null>(this.convHookStatePath(convId), null);
+    if (perConv?.state) return perConv.state;
+    const legacy = this.readJsonSafe<HookRuntimeState>(
+      path.join(this.dataDir, 'runtime', 'hook-state.json'),
+      { conversations: {} },
+    );
+    return legacy.conversations?.[convId];
+  }
+
+  saveConversationHookState(conversationId: string, convState: ConversationHookState): void {
+    const convId = (conversationId || '').trim();
+    if (!convId) return;
+    this.writeJsonAtomic(this.convHookStatePath(convId), {
+      conversationId: convId,
+      state: convState,
+    });
+  }
+
+  deleteConversationHookState(conversationId: string): void {
+    const convId = (conversationId || '').trim();
+    if (!convId) return;
+    const fp = this.convHookStatePath(convId);
+    if (fs.existsSync(fp)) {
+      try {
+        fs.unlinkSync(fp);
+      } catch {
+        // ignore
+      }
+    }
+    const legacyFp = path.join(this.dataDir, 'runtime', 'hook-state.json');
+    if (fs.existsSync(legacyFp)) {
+      const legacy = this.readJsonSafe<HookRuntimeState>(legacyFp, { conversations: {} });
+      if (legacy.conversations && convId in legacy.conversations) {
+        delete legacy.conversations[convId];
+        this.writeJsonAtomic(legacyFp, legacy);
+      }
+    }
+  }
+
+  getHookState(): HookRuntimeState {
+    const legacy = this.readJsonSafe<HookRuntimeState>(
+      path.join(this.dataDir, 'runtime', 'hook-state.json'),
+      { conversations: {} },
+    );
+    const merged: Record<string, ConversationHookState> = { ...(legacy.conversations || {}) };
+    const dir = path.join(this.dataDir, 'runtime', 'conversations');
+    if (fs.existsSync(dir)) {
+      let files: string[] = [];
+      try {
+        files = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && !f.includes('.tmp.'));
+      } catch {
+        files = [];
+      }
+      for (const f of files) {
+        const rec = this.readJsonSafe<{
+          conversationId?: string;
+          state?: ConversationHookState;
+        } | null>(path.join(dir, f), null);
+        if (rec?.conversationId && rec.state) {
+          merged[rec.conversationId] = rec.state;
+        }
+      }
+    }
+    return { conversations: merged };
+  }
+
   saveHookState(state: HookRuntimeState): void {
+    const convs = state?.conversations || {};
+    for (const [convId, convState] of Object.entries(convs)) {
+      if (convId && convState) {
+        this.saveConversationHookState(convId, convState);
+      }
+    }
     this.writeJsonAtomic(path.join(this.dataDir, 'runtime', 'hook-state.json'), state);
   }
 }

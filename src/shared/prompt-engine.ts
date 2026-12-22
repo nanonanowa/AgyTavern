@@ -446,6 +446,8 @@ export function buildPreInvocationTail(params: {
   isSingleTurnOoc?: boolean;
   modeSwitchNotice?: string;
   skipLoreScan?: boolean;
+  /** Active branch ID for unambiguous concurrent multi-conversation tool routing */
+  branchId?: string;
   /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
   suggestAmendHint?: boolean;
 }): {
@@ -467,6 +469,7 @@ export function buildPreInvocationTail(params: {
     isSingleTurnOoc = false,
     modeSwitchNotice,
     skipLoreScan = false,
+    branchId,
     suggestAmendHint = false,
   } = params;
 
@@ -517,8 +520,11 @@ export function buildPreInvocationTail(params: {
   if (effectiveMode === 'theater') {
     // Always place the compact streaming + tool-commit anchor LAST so it has highest recency weight
     // without appending redundant kilobytes into Antigravity's append-only trajectory.
+    const routeHint = branchId
+      ? `（传 \`campaignId: "${campaign.id}", branchId: "${branchId}"\`，勿传 \`game\`）`
+      : `（传 \`campaignId: "${campaign.id}"\`，勿传 \`game\`）`;
     ruleLines.push(
-      `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据（勿传 \`game\`），工具返回后仅输出 \`✦\`。`,
+      `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(

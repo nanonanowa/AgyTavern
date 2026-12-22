@@ -42,8 +42,13 @@ import {
   getBranchAncestryTurns,
   reconcileBranchVarsOnRevert,
   resolveBranchFromTurnBeacon,
+  resolveOrRegisterConversationBranch,
   syncDiscoveredBranchesFromBrain,
 } from '../shared/branch-engine.js';
+import {
+  claimToolRoutingTicket,
+  type ToolRoutingTicket,
+} from '../shared/tool-routing.js';
 import { preBindConversationToCampaign } from '../shared/session-binder.js';
 import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
@@ -1279,35 +1284,142 @@ const ACTIVE_TURN_CTX_TTL_MS = 10 * 60 * 1000;
 
 /**
  * Resolve which campaign & branch a model-invoked MCP tool (`rp_commit_turn`,
- * `rp_recall_floors`, `rp_get_compaction_context`, `rp_save_archive_draft`) should operate on.
- * Prefers the fresh routing context written by `PreInvocation` seconds earlier so simultaneous
- * side-panel branch browsing NEVER hijacks the live chatting branch!
+ * `rp_recall_floors`, `rp_search_lore`, `rp_ext_call`, etc.) should operate on.
+ *
+ * 3-tier concurrent-safe routing order (eliminates multi-conversation cross-talk):
+ * 1. Host-authenticated `PreToolUse` ticket (exact `conversationId` + `campaignId` + `branchId`).
+ * 2. Explicit per-call `conversationId` / `campaignId` / `branchId` args (stamped by `PreInvocation`).
+ * 3. Per-conversation `conv-turns/` registry (preferring active `inFlight` turns), then legacy fallback.
  */
-function resolveBranchForModelTool(fallbackCampaignId?: string): {
+function resolveBranchForModelTool(
+  args: Record<string, unknown> = {},
+  ticket?: ToolRoutingTicket | null,
+  opts?: { forbidUnboundTicketOverride?: boolean },
+): {
   campaign: CampaignMeta;
   branch: CampaignBranch;
+  conversationId?: string;
+  transcriptPath?: string;
+  captureFromStepIndex?: number;
 } {
-  const ctx = store.getActiveTurnContext();
-  if (ctx && ctx.campaignId && ctx.branchId) {
-    const ageMs = Date.now() - Date.parse(ctx.updatedAt || '');
-    if (Number.isFinite(ageMs) && ageMs >= -60_000 && ageMs <= ACTIVE_TURN_CTX_TTL_MS) {
-      const ctxCamp = store.getCampaign(ctx.campaignId);
-      if (ctxCamp && (!fallbackCampaignId || ctxCamp.id === fallbackCampaignId)) {
-        const ctxBranch = store.getBranch(ctxCamp.id, ctx.branchId);
-        if (ctxBranch) {
-          return { campaign: ctxCamp, branch: ctxBranch };
+  const reqConvId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
+  const reqCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+  const reqBranchId = typeof args.branchId === 'string' ? args.branchId.trim() : '';
+
+  // Tier 1: Host-authenticated PreToolUse routing ticket (100% immune to concurrent cross-talk)
+  if (ticket?.conversationId) {
+    const convTurnCtx = store.getConversationTurnContext(ticket.conversationId);
+    if (ticket.campaignId && ticket.branchId) {
+      const tCamp = store.getCampaign(ticket.campaignId);
+      if (tCamp) {
+        const tBranch = store.getBranch(tCamp.id, ticket.branchId) || store.getActiveBranch(tCamp.id);
+        if (tBranch) {
+          return {
+            campaign: tCamp,
+            branch: tBranch,
+            conversationId: ticket.conversationId,
+            transcriptPath: ticket.transcriptPath || convTurnCtx?.transcriptPath || tBranch.transcriptPath,
+            captureFromStepIndex: ticket.captureFromStepIndex ?? convTurnCtx?.captureFromStepIndex,
+          };
         }
       }
     }
+    const byConv = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: ticket.conversationId,
+      transcriptPath: ticket.transcriptPath,
+      hookState: store.getHookState(),
+      allowFallback: false,
+    });
+    if (byConv) {
+      return {
+        campaign: byConv.campaign,
+        branch: byConv.branch,
+        conversationId: ticket.conversationId,
+        transcriptPath: ticket.transcriptPath || convTurnCtx?.transcriptPath || byConv.branch.transcriptPath,
+        captureFromStepIndex: ticket.captureFromStepIndex ?? convTurnCtx?.captureFromStepIndex,
+      };
+    }
+    // Never let an unbound conversation commit or mutate another concurrent RP conversation!
+    if (opts?.forbidUnboundTicketOverride || !reqCampId) {
+      throw new Error('当前对话尚未绑定 AgyTavern 剧目，请先发送 /rp 并在右侧选择角色卡启动。');
+    }
   }
+
+  // Tier 2: Explicit per-call routing args (`conversationId` / `campaignId` + `branchId`)
+  if (reqConvId) {
+    const convTurnCtx = store.getConversationTurnContext(reqConvId);
+    const byConv = resolveOrRegisterConversationBranch({
+      store,
+      conversationId: reqConvId,
+      transcriptPath: convTurnCtx?.transcriptPath,
+      hookState: store.getHookState(),
+      allowFallback: false,
+    });
+    if (byConv) {
+      return {
+        campaign: byConv.campaign,
+        branch: byConv.branch,
+        conversationId: reqConvId,
+        transcriptPath: convTurnCtx?.transcriptPath || byConv.branch.transcriptPath,
+        captureFromStepIndex: convTurnCtx?.captureFromStepIndex,
+      };
+    }
+  }
+  if (reqCampId) {
+    const explicitCamp = store.getCampaign(reqCampId);
+    if (explicitCamp) {
+      const explicitBranch =
+        (reqBranchId ? store.getBranch(explicitCamp.id, reqBranchId) : null) ||
+        store.getActiveBranch(explicitCamp.id);
+      if (explicitBranch) {
+        const convTurnCtx = explicitBranch.conversationId
+          ? store.getConversationTurnContext(explicitBranch.conversationId)
+          : null;
+        return {
+          campaign: explicitCamp,
+          branch: explicitBranch,
+          conversationId: explicitBranch.conversationId,
+          transcriptPath: convTurnCtx?.transcriptPath || explicitBranch.transcriptPath,
+          captureFromStepIndex: convTurnCtx?.captureFromStepIndex,
+        };
+      }
+    }
+  }
+
+  // Tier 3: Per-conversation active turn contexts (prefer active in-flight turn), then legacy fallback
+  const contexts = store
+    .listActiveTurnContexts(ACTIVE_TURN_CTX_TTL_MS)
+    .filter((c) => Boolean(c.campaignId && c.branchId));
+  const preferredCtx = contexts.find((c) => c.inFlight === true) || contexts[0] || null;
+  if (preferredCtx) {
+    const ctxCamp = store.getCampaign(preferredCtx.campaignId);
+    if (ctxCamp && (!reqCampId || ctxCamp.id === reqCampId)) {
+      const ctxBranch = store.getBranch(ctxCamp.id, preferredCtx.branchId);
+      if (ctxBranch) {
+        return {
+          campaign: ctxCamp,
+          branch: ctxBranch,
+          conversationId: preferredCtx.conversationId || ctxBranch.conversationId,
+          transcriptPath: preferredCtx.transcriptPath || ctxBranch.transcriptPath,
+          captureFromStepIndex: preferredCtx.captureFromStepIndex,
+        };
+      }
+    }
+  }
+
   const camp =
-    (fallbackCampaignId ? store.getCampaign(fallbackCampaignId) : null) ||
-    getActiveCampaignOrThrow();
+    (reqCampId ? store.getCampaign(reqCampId) : null) || getActiveCampaignOrThrow();
   const branch = store.getActiveBranch(camp.id);
   if (!branch) {
     throw new Error(`剧目「${camp.name}」尚无有效分支节点`);
   }
-  return { campaign: camp, branch };
+  return {
+    campaign: camp,
+    branch,
+    conversationId: branch.conversationId,
+    transcriptPath: branch.transcriptPath,
+  };
 }
 
 const server = new Server(
@@ -1421,6 +1533,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             enum: ['reader', 'setup'],
             description: 'Optional tab to focus in the UI.',
           },
+          conversationId: { type: 'string', description: 'Optional calling conversation ID for concurrent isolation.' },
+          campaignId: { type: 'string', description: 'Optional target campaign ID.' },
+          branchId: { type: 'string', description: 'Optional target branch ID.' },
         },
       },
       _meta: {
@@ -1442,7 +1557,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         'Mount a lightweight zero-floor `#0` inline session anchor card in a new or 0-floor OOC conversation so the AgyTavern side panel automatically detects and silently binds this conversation. Does not create any story floor.',
       inputSchema: {
         type: 'object',
-        properties: {},
+        properties: {
+          conversationId: { type: 'string', description: 'Optional calling conversation ID for concurrent isolation.' },
+          campaignId: { type: 'string', description: 'Optional bound campaign ID.' },
+          branchId: { type: 'string', description: 'Optional bound branch ID.' },
+        },
       },
       _meta: {
         'antigravity/alwaysLoad': true,
@@ -1564,6 +1683,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               'Optional exact 10-30 char phrase from the original target floor when rewriting ONLY from the middle onward. Everything up to and including this anchor is kept verbatim, and the newly streamed prose replaces everything after it.',
           },
+          campaignId: {
+            type: 'string',
+            description: 'Optional target campaign ID (recommended for concurrent multi-conversation safety).',
+          },
+          branchId: {
+            type: 'string',
+            description: 'Optional target branch ID (recommended for concurrent multi-branch safety).',
+          },
+          conversationId: {
+            type: 'string',
+            description: 'Optional calling conversation ID.',
+          },
         },
       },
       _meta: {
@@ -1620,7 +1751,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           campaignId: {
             type: 'string',
-            description: 'Optional target campaign ID (useful for rp-studio-editor inspecting a specific campaign).',
+            description: 'Optional target campaign ID (useful for rp-studio-editor or concurrent sessions).',
+          },
+          branchId: {
+            type: 'string',
+            description: 'Optional target branch ID.',
+          },
+          conversationId: {
+            type: 'string',
+            description: 'Optional calling conversation ID.',
           },
         },
       },
@@ -1635,6 +1774,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           query: { type: 'string', description: 'Keyword to match against lorebook titles, keys, or content.' },
           limit: { type: 'number', description: 'Max entries to return (default 8).' },
+          campaignId: { type: 'string', description: 'Optional target campaign ID.' },
+          branchId: { type: 'string', description: 'Optional target branch ID.' },
+          conversationId: { type: 'string', description: 'Optional calling conversation ID.' },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -1658,6 +1800,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'object',
             description: 'Action parameters object (e.g. { expr: "1d10", reason: "...", options: [...] }).',
           },
+          campaignId: { type: 'string', description: 'Optional target campaign ID.' },
+          branchId: { type: 'string', description: 'Optional target branch ID.' },
+          conversationId: { type: 'string', description: 'Optional calling conversation ID.' },
         },
       },
       _meta: { 'antigravity/alwaysLoad': true },
@@ -1670,6 +1815,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         properties: {
           campaignId: { type: 'string', description: 'Optional specific campaign ID (defaults to active campaign).' },
+          branchId: { type: 'string', description: 'Optional target branch ID.' },
+          conversationId: { type: 'string', description: 'Optional calling conversation ID.' },
           allCampaigns: { type: 'boolean', description: 'If true, list sessions across every saved campaign.' },
         },
       },
@@ -1723,7 +1870,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         'Validate all JSON and JSONL files under AgyTavern data/ and report syntax errors, corrupted lines, or missing required fields.',
       inputSchema: {
         type: 'object',
-        properties: {},
+        properties: {
+          conversationId: { type: 'string', description: 'Optional calling conversation ID for concurrent isolation.' },
+          campaignId: { type: 'string', description: 'Optional bound campaign ID.' },
+          branchId: { type: 'string', description: 'Optional bound branch ID.' },
+        },
       },
     },
     // ---- Multiplexed App-only dispatcher (keeps total MCP tools strictly <= 9, well under AGY's 20-tool cap) ----
@@ -1781,10 +1932,38 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       : topArgs
   ) as Record<string, unknown>;
 
+  const routingTicket = !isDispatch
+    ? claimToolRoutingTicket(store.dataDir, effectiveName, args)
+    : null;
+
   try {
     switch (effectiveName) {
       case 'rp_open_reader': {
-        const state = buildStatePayload({ standby: true });
+        const nowMs = Date.now();
+        const existingLeader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+        const targetCampId =
+          routingTicket?.campaignId ||
+          (typeof args.campaignId === 'string' ? args.campaignId.trim() : '');
+        const targetBranchId =
+          routingTicket?.branchId ||
+          (typeof args.branchId === 'string' ? args.branchId.trim() : '');
+        const targetConvId =
+          routingTicket?.conversationId ||
+          (typeof args.conversationId === 'string' ? args.conversationId.trim() : '');
+        const otherChatOwnsForeground = Boolean(
+          existingLeader &&
+            targetConvId &&
+            existingLeader.conversationId &&
+            existingLeader.conversationId !== targetConvId,
+        );
+        const state = buildStatePayload(
+          targetCampId && !otherChatOwnsForeground
+            ? {
+                campaignId: targetCampId,
+                ...(targetBranchId ? { branchId: targetBranchId } : {}),
+              }
+            : { standby: true },
+        );
         const tab = args.tab === 'setup' ? 'setup' : 'reader';
         const openBranchLabel = state.activeCampaign
           ? formatBranchLabel(
@@ -1815,13 +1994,39 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           activeTurnCtx &&
           Number.isFinite(Date.parse(activeTurnCtx.updatedAt || '')) &&
           nowMs - Date.parse(activeTurnCtx.updatedAt) < ACTIVE_TURN_CTX_TTL_MS;
-        const convId = ctxFresh ? activeTurnCtx?.conversationId || '' : '';
-        const bindable = ctxFresh ? activeTurnCtx?.eligibleForBind !== false : true;
+        const explicitConvId =
+          typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
+        const explicitCampId =
+          typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+        const explicitBranchId =
+          typeof args.branchId === 'string' ? args.branchId.trim() : '';
+        const convId =
+          routingTicket?.conversationId ||
+          explicitConvId ||
+          (ctxFresh ? activeTurnCtx?.conversationId || '' : '');
+        const convTurnCtx = convId ? store.getConversationTurnContext(convId) : null;
+        const bindable =
+          routingTicket?.eligibleForBind !== undefined
+            ? routingTicket.eligibleForBind !== false
+            : convTurnCtx?.eligibleForBind !== undefined
+              ? convTurnCtx.eligibleForBind !== false
+              : ctxFresh
+                ? activeTurnCtx?.eligibleForBind !== false
+                : true;
 
         let camp: CampaignMeta | null = null;
         let branch: CampaignBranch | null = null;
-        if (convId) {
-          const convMeta = hookState.conversations?.[convId];
+        if (routingTicket?.campaignId) {
+          camp = store.getCampaign(routingTicket.campaignId);
+          if (camp) {
+            branch =
+              (routingTicket.branchId ? store.getBranch(camp.id, routingTicket.branchId) : null) ||
+              (convId ? store.findBranchByConversation(camp.id, convId) : null) ||
+              store.getActiveBranch(camp.id);
+          }
+        }
+        if (!camp && convId) {
+          const convMeta = store.getConversationHookState(convId) || hookState.conversations?.[convId];
           if (convMeta?.campaignId) {
             camp = store.getCampaign(convMeta.campaignId);
             if (camp) {
@@ -1830,33 +2035,58 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
                 store.getActiveBranch(camp.id);
             }
           }
-          if (!camp && ctxFresh && activeTurnCtx?.campaignId) {
-            camp = store.getCampaign(activeTurnCtx.campaignId);
+          if (!camp && convTurnCtx?.campaignId) {
+            camp = store.getCampaign(convTurnCtx.campaignId);
             if (camp) {
               branch =
-                (activeTurnCtx.branchId ? store.getBranch(camp.id, activeTurnCtx.branchId) : null) ||
+                (convTurnCtx.branchId ? store.getBranch(camp.id, convTurnCtx.branchId) : null) ||
                 store.getActiveBranch(camp.id);
             }
           }
         }
-        if (convId && camp && hookState.conversations[convId]) {
-          hookState.conversations[convId].sessionAnchored = true;
-          store.saveHookState(hookState);
+        if (!camp && explicitCampId) {
+          camp = store.getCampaign(explicitCampId);
+          if (camp) {
+            branch =
+              (explicitBranchId ? store.getBranch(camp.id, explicitBranchId) : null) ||
+              (convId ? store.findBranchByConversation(camp.id, convId) : null) ||
+              store.getActiveBranch(camp.id);
+          }
+        }
+        if (convId && camp) {
+          const existingConv = store.getConversationHookState(convId) || hookState.conversations?.[convId];
+          if (existingConv) {
+            store.saveConversationHookState(convId, {
+              ...existingConv,
+              sessionAnchored: true,
+            });
+          }
         }
 
         const anchorTurnId = `__anchor__:${convId || branch?.id || 'session'}`;
-        foregroundLeaseTracker.upsertBeacon({
-          turnId: anchorTurnId,
-          campaignId: camp?.id || '',
-          branchId: branch?.id || '',
-          label: branch?.label,
-          floor: 0,
-          conversationId: convId || undefined,
-          isAnchor: true,
-          bindable: camp ? hookState.conversations?.[convId]?.sessionInjected === false : bindable,
-          nowMs,
-          ttlMs: effectiveLeaseTtlMs(),
-        });
+        const existingLeader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+        const canSeedLease =
+          !existingLeader ||
+          !convId ||
+          !existingLeader.conversationId ||
+          existingLeader.conversationId === convId;
+        if (canSeedLease) {
+          foregroundLeaseTracker.upsertBeacon({
+            turnId: anchorTurnId,
+            campaignId: camp?.id || '',
+            branchId: branch?.id || '',
+            label: branch?.label,
+            floor: 0,
+            conversationId: convId || undefined,
+            isAnchor: true,
+            bindable: camp
+              ? (store.getConversationHookState(convId) || hookState.conversations?.[convId])
+                  ?.sessionInjected === false
+              : bindable,
+            nowMs,
+            ttlMs: effectiveLeaseTtlMs(),
+          });
+        }
 
         const card = camp?.cardId ? store.getCard(camp.cardId) : null;
         const preset =
@@ -1918,7 +2148,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_commit_turn': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const resolvedTool = resolveBranchForModelTool(args, routingTicket, {
+          forbidUnboundTicketOverride: true,
+        });
+        const { campaign: camp, branch } = resolvedTool;
+        const effConvId = resolvedTool.conversationId || branch.conversationId;
         const cfg = store.getConfig();
         const outputMode = cfg.outputMode || 'chat_inline';
         const rawGameArg = String(args.game || '').trim();
@@ -1980,26 +2214,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const prevAncestryHead = allAncestry[allAncestry.length - 1];
         const nextFloor = prevAncestryHead ? prevAncestryHead.floor + 1 : 1;
 
-        // In chat_inline mode, if `game` was omitted, try immediate capture from transcript_full.jsonl;
+        // In chat_inline mode, if `game` was omitted, try immediate capture from THIS conversation's transcript_full.jsonl;
         // if `/continue` set `captureFromStepIndex`, stitch from the interrupted turn's anchor step_index!
-        const activeTurnCtx = store.getActiveTurnContext();
-        const hookStateNow = store.getHookState();
-        const convHookMeta = branch.conversationId
-          ? hookStateNow.conversations[branch.conversationId]
-          : undefined;
+        const convTurnCtx = effConvId ? store.getConversationTurnContext(effConvId) : null;
+        const convHookMeta = effConvId ? store.getConversationHookState(effConvId) : undefined;
         const captureFromStepIndex =
-          activeTurnCtx &&
-          activeTurnCtx.campaignId === camp.id &&
-          activeTurnCtx.branchId === branch.id &&
-          typeof activeTurnCtx.captureFromStepIndex === 'number'
-            ? activeTurnCtx.captureFromStepIndex
-            : convHookMeta?.pendingUserStepIndex;
+          resolvedTool.captureFromStepIndex !== undefined
+            ? resolvedTool.captureFromStepIndex
+            : convTurnCtx &&
+                convTurnCtx.campaignId === camp.id &&
+                convTurnCtx.branchId === branch.id &&
+                typeof convTurnCtx.captureFromStepIndex === 'number'
+              ? convTurnCtx.captureFromStepIndex
+              : convHookMeta?.pendingUserStepIndex;
 
         const captured =
           !rawGameArg || !String(args.userMessage || '').trim()
             ? extractLatestTurnFromTranscript(
-                branch.transcriptPath || ancestry.liveTelemetry?.transcriptPath,
-                branch.conversationId,
+                resolvedTool.transcriptPath ||
+                  convTurnCtx?.transcriptPath ||
+                  branch.transcriptPath ||
+                  ancestry.liveTelemetry?.transcriptPath,
+                effConvId,
                 captureFromStepIndex !== undefined
                   ? { fromUserStepIndex: captureFromStepIndex }
                   : undefined,
@@ -2212,12 +2448,16 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           lastSyncedHeadTurnId: turn.id,
           pinnedTimelineId: undefined,
         });
-        if (branch.conversationId) {
-          recordPendingCommit(branch.conversationId, turn.id);
+        if (effConvId) {
+          recordPendingCommit(effConvId, turn.id);
+          store.markConversationTurnFinished(effConvId);
           store.upsertCampaignSession(camp.id, {
-            conversationId: branch.conversationId,
+            conversationId: effConvId,
             arcNumber: branch.arcNumber,
-            transcriptPath: branch.transcriptPath || ancestry.liveTelemetry?.transcriptPath,
+            transcriptPath:
+              resolvedTool.transcriptPath ||
+              branch.transcriptPath ||
+              ancestry.liveTelemetry?.transcriptPath,
             lastFloor: turn.floor,
             lastActiveAt: new Date().toISOString(),
             ...(turn.status?.summary ? { lastSummary: turn.status.summary } : {}),
@@ -2296,11 +2536,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_recall_floors': {
-        const reqCampId =
-          typeof args.campaignId === 'string' && args.campaignId.trim()
-            ? args.campaignId.trim()
-            : undefined;
-        const { campaign: camp, branch } = resolveBranchForModelTool(reqCampId);
+        const { campaign: camp, branch } = resolveBranchForModelTool(args, routingTicket);
         const { allAncestryTurns } = getBranchAncestryTurns({ store, campaign: camp, branch });
 
         const parsedFloors = parseFloorsArg(args.floors);
@@ -2393,7 +2629,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_search_lore': {
-        const { campaign: camp } = resolveBranchForModelTool();
+        const { campaign: camp } = resolveBranchForModelTool(args, routingTicket);
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const wbs = camp.activeWorldbookIds
           .map((id) => store.getWorldbook(id))
@@ -2425,7 +2661,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'rp_ext_call': {
-        const { campaign: camp, branch } = resolveBranchForModelTool();
+        const { campaign: camp, branch } = resolveBranchForModelTool(args, routingTicket, {
+          forbidUnboundTicketOverride: true,
+        });
         const cfg = store.getConfig();
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset = camp.presetId
@@ -2471,7 +2709,10 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const hookState = store.getHookState();
         const cardsById = new Map(store.listCards().map((c) => [c.id, c.name]));
         const allCamps = store.listCampaigns();
-        const requestedId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+        const requestedId =
+          (typeof args.campaignId === 'string' ? args.campaignId.trim() : '') ||
+          routingTicket?.campaignId ||
+          '';
         const targetCamps =
           args.allCampaigns === true
             ? allCamps
@@ -2499,6 +2740,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const turnCtx = store.getActiveTurnContext();
         const activeCamp = targetCamps[0];
         const currentConversationId =
+          routingTicket?.conversationId ||
+          (typeof args.conversationId === 'string' && args.conversationId.trim()) ||
           turnCtx?.conversationId ||
           (activeCamp ? store.getActiveBranch(activeCamp.id)?.conversationId : undefined);
         const markdown = formatBranchTreeJumpMarkdown({

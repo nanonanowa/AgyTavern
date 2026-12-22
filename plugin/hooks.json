@@ -14,6 +14,18 @@
         "timeout": 15
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp_tool|call_mcp_tool|mcp_agy-tavern.*|rp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/pre-tool-use.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

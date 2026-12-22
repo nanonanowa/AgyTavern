@@ -291,7 +291,7 @@ export function preBindConversationToCampaign(params: {
 
   const effectiveArc = targetBranch.arcNumber ?? campaign.arcNumber;
   const now = new Date().toISOString();
-  state.conversations[convId] = {
+  const nextConvState = {
     campaignId: campaign.id,
     arcNumber: effectiveArc,
     injectedLoreUids: existing?.campaignId === campaign.id ? existing.injectedLoreUids || {} : {},
@@ -302,7 +302,7 @@ export function preBindConversationToCampaign(params: {
     sessionInjected: existing?.campaignId === campaign.id ? existing.sessionInjected ?? false : false,
     sessionAnchored: true,
   };
-  store.saveHookState(state);
+  store.saveConversationHookState(convId, nextConvState);
   store.upsertCampaignSession(campaign.id, {
     conversationId: convId,
     arcNumber: effectiveArc,
@@ -331,8 +331,17 @@ export async function bindConversationAndBuildSessionStart(params: {
   transcriptPath?: string;
   campaignId?: string;
   branchId?: string;
+  /** When true (lazy Turn 1 injection inside PreInvocation), do not overwrite global config.activeCampaignId */
+  preserveActiveConfig?: boolean;
 }): Promise<BindSessionResult | null> {
-  const { store, conversationId, transcriptPath, campaignId, branchId: explicitBranchId } = params;
+  const {
+    store,
+    conversationId,
+    transcriptPath,
+    campaignId,
+    branchId: explicitBranchId,
+    preserveActiveConfig,
+  } = params;
   const cfg = store.getConfig();
   const targetCampId = (campaignId || cfg.activeCampaignId || '').trim();
   if (!targetCampId) return null;
@@ -365,7 +374,7 @@ export async function bindConversationAndBuildSessionStart(params: {
         ? { pendingNextBranchId: undefined }
         : {}),
     });
-    if (cfg.activeCampaignId !== campaign.id) {
+    if (!preserveActiveConfig && cfg.activeCampaignId !== campaign.id) {
       store.saveConfig({ activeCampaignId: campaign.id });
     }
   }
@@ -421,11 +430,10 @@ export async function bindConversationAndBuildSessionStart(params: {
   const chunks = splitIntoHookChunks(processed.sections.join('\n\n---\n\n'));
 
   if (conversationId) {
-    const state = store.getHookState();
-    const prevConv = state.conversations[conversationId];
+    const prevConv = store.getConversationHookState(conversationId);
     const injectedLoreUids: Record<string, number> = {};
     for (const k of built.constantKeys) injectedLoreUids[k] = 0;
-    state.conversations[conversationId] = {
+    store.saveConversationHookState(conversationId, {
       campaignId: campaign.id,
       arcNumber: effectiveArc,
       injectedLoreUids,
@@ -435,8 +443,7 @@ export async function bindConversationAndBuildSessionStart(params: {
       ...(transcriptPath ? { transcriptPath } : {}),
       sessionInjected: true,
       ...(prevConv?.sessionAnchored ? { sessionAnchored: true } : {}),
-    };
-    store.saveHookState(state);
+    });
     store.upsertCampaignSession(campaign.id, {
       conversationId,
       arcNumber: effectiveArc,
@@ -450,6 +457,7 @@ export async function bindConversationAndBuildSessionStart(params: {
       arcNumber: effectiveArc,
       transcriptPath,
       updatedAt: new Date().toISOString(),
+      ...(preserveActiveConfig ? { inFlight: true } : {}),
     });
   }
 
