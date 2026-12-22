@@ -75,6 +75,24 @@ export class CodexApp {
     const {thread} = z.object({thread: z.object({id:z.literal(threadId),status:z.object({type:z.string()})})}).parse(result);
     return thread.status.type;
   }
+  async threadMeta(threadId: string) {
+    const result = await this.request('thread/read', { threadId, includeTurns: false });
+    const { thread } = z
+      .object({
+        thread: z.object({
+          id: z.literal(threadId),
+          path: z.string().nullish(),
+          forkedFromId: z.string().nullish(),
+          status: z.object({ type: z.string() }).optional(),
+        }),
+      })
+      .parse(result);
+    return {
+      path: thread.path || undefined,
+      forkedFromId: thread.forkedFromId || undefined,
+      status: thread.status?.type,
+    };
+  }
   async attach(threadId: string) {
     if (await this.status(threadId) === 'notLoaded') throw new Error('请先在 Codex 打开对应线程。');
     await this.request('thread/resume', {threadId, excludeTurns:true});

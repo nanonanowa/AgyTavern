@@ -157,6 +157,8 @@ function AgyTavernApp() {
   const lastSeenBlurAtRef = useRef<string>('');
   const snappingRef = useRef<boolean>(false);
   const pollInFlightRef = useRef<boolean>(false);
+  const toolInFlightRef = useRef<number>(0);
+  const mutationSeqRef = useRef<number>(0);
 
   const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -718,6 +720,8 @@ function AgyTavernApp() {
         }
       }
 
+      mutationSeqRef.current += 1;
+      toolInFlightRef.current += 1;
       setBusy(true);
       try {
         const dispatchAction = toDispatchAction(name, scopedArgs);
@@ -737,6 +741,7 @@ function AgyTavernApp() {
         }
         const sc = res?.structuredContent;
         if (isStudioState(sc)) {
+          mutationSeqRef.current += 1;
           applyIncomingState(sc);
         }
         return res;
@@ -749,6 +754,7 @@ function AgyTavernApp() {
         showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
         return null;
       } finally {
+        toolInFlightRef.current = Math.max(0, toolInFlightRef.current - 1);
         setBusy(false);
       }
     },
@@ -824,9 +830,10 @@ function AgyTavernApp() {
     let visTimer: number | undefined;
     const pollOnce = async () => {
       if (document.visibilityState === 'hidden') return;
-      if (pollInFlightRef.current || snappingRef.current) return;
+      if (pollInFlightRef.current || snappingRef.current || toolInFlightRef.current > 0) return;
       const app = appRef.current;
       if (!app) return;
+      const seqAtStart = mutationSeqRef.current;
       pollInFlightRef.current = true;
       try {
         const curView = viewCtxRef.current;
@@ -842,6 +849,7 @@ function AgyTavernApp() {
             },
           },
         })) as McpToolResult;
+        if (mutationSeqRef.current !== seqAtStart || toolInFlightRef.current > 0) return;
         const sc = res?.structuredContent;
         if (sc && (sc as { unchanged?: boolean }).unchanged === true) return;
         if (isStudioState(sc)) applyIncomingState(sc, true);
@@ -1307,12 +1315,13 @@ function AgyTavernApp() {
     state?.foregroundConversation?.campaignId || state?.foregroundPresence?.campaignId || '';
   const fgBranchId = state?.foregroundPresence?.branchId || '';
   const isViewingBoundChat = Boolean(
-    canSendMessage &&
+    (canSendMessage || hasCodexThread) &&
       camp &&
       fgCampId &&
       fgCampId === camp.id &&
       (!fgBranchId || !state?.activeBranch || fgBranchId === state.activeBranch.id),
   );
+  const canDirectSendToBoundChat = Boolean(canSendMessage && isViewingBoundChat);
   const viewedCampaignMeta = camp ? state?.campaigns.find((c) => c.id === camp.id) || null : null;
   const viewedCampaignHasBoundConv = Boolean(
     viewedCampaignMeta?.hasBoundConversation ||
@@ -1762,7 +1771,7 @@ function AgyTavernApp() {
         !e.shiftKey &&
         (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4')
       ) {
-        if (busy || sendingChat || !actualLastTurn || !isViewingBoundChat) return;
+        if (busy || sendingChat || !actualLastTurn || !canDirectSendToBoundChat) return;
         const isFreshFork = Boolean(
           state?.activeBranch?.kind === 'fork' &&
             state.activeBranch.forkedFromFloor !== undefined &&
@@ -1785,7 +1794,7 @@ function AgyTavernApp() {
   }, [
     tab,
     camp,
-    isViewingBoundChat,
+    canDirectSendToBoundChat,
     state?.activeBranch,
     navItems,
     activeNavIdx,
@@ -3944,7 +3953,7 @@ function AgyTavernApp() {
                                   state.activeBranch.forkedFromFloor !== undefined &&
                                   turn.floor <= state.activeBranch.forkedFromFloor,
                               );
-                              const canDirectSendOpt = isViewingBoundChat && !isFreshForkZeroTurns;
+                              const canDirectSendOpt = canDirectSendToBoundChat && !isFreshForkZeroTurns;
                               return (
                                 <div className="options-list">
                                   {isFreshForkZeroTurns && isViewingBoundChat && (

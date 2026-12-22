@@ -65,7 +65,7 @@ export function projectHistory(store: TavernStore, previous: CodexSession, threa
     turnCount: history.filter(m=>m.input).length,
     injectedKeys: [...new Set(history.slice(Math.max(0, latestReset)).flatMap(m=>m.keys))],
     lastWasOoc: !!history.filter(m=>m.input).at(-1)?.chat,
-    ooc: last?.ooc ?? (campaign.mode === 'chat'),
+    ooc: fork ? (last?.ooc ?? previous.ooc) : previous.ooc,
     rehydrate: true,
   };
   saveSession(store, session);
@@ -84,6 +84,60 @@ export async function syncHistory(store: TavernStore, threadId: string, file: st
       return projectHistory(store, source, threadId, file, retained);
     } finally {release();}
   } finally {if (!app) client.close();}
+}
+
+export async function syncForkIfNeeded(
+  store: TavernStore,
+  threadId: string,
+  opts: { app?: CodexApp; maxDepth?: number } = {},
+): Promise<{ session: CodexSession | null; verifiedNonFork: boolean }> {
+  const existing = readSession(store, threadId);
+  if (existing) return { session: existing, verifiedNonFork: false };
+  const maxDepth = opts.maxDepth ?? 4;
+  let client = opts.app;
+  let ownsClient = false;
+  try {
+    if (!client) {
+      client = await CodexApp.connect();
+      ownsClient = true;
+    }
+    const meta = await client.threadMeta(threadId);
+    let parent = meta.forkedFromId;
+    if (!parent && meta.path && fs.existsSync(meta.path)) {
+      try {
+        parent = (await rolloutHeader(meta.path, threadId)).parent;
+      } catch {
+        // Fresh thread whose rollout header isn't flushed yet.
+      }
+    }
+    if (!parent || parent === threadId) {
+      return { session: null, verifiedNonFork: true };
+    }
+    let parentSession = readSession(store, parent);
+    if (!parentSession && maxDepth > 0) {
+      const parentSync = await syncForkIfNeeded(store, parent, { app: client, maxDepth: maxDepth - 1 });
+      parentSession = parentSync.session;
+    }
+    if (!parentSession) {
+      return { session: null, verifiedNonFork: true };
+    }
+    if (!meta.path) {
+      return { session: null, verifiedNonFork: false };
+    }
+    const release = acquireCodexLock(store, threadId);
+    try {
+      const rechecked = readSession(store, threadId);
+      if (rechecked) return { session: rechecked, verifiedNonFork: false };
+      const synced = await syncHistory(store, threadId, meta.path, parent, client);
+      return { session: synced, verifiedNonFork: false };
+    } finally {
+      release();
+    }
+  } catch {
+    return { session: null, verifiedNonFork: false };
+  } finally {
+    if (ownsClient) client?.close();
+  }
 }
 
 export function listCodexSessions(store: TavernStore, threadId: string, all: boolean) {

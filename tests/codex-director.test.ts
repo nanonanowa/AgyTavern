@@ -738,4 +738,73 @@ describe('Codex long sessions',()=>{
       ).isError,
     ).toBe(true);
   }, 15000);
+
+  it('preserves toggled mode across active turns and same-thread reverts, and auto-detects forks on open', async () => {
+    const { projectHistory, syncForkIfNeeded } = await import('../src/shared/codex-timeline.js');
+    const mcp = await connect();
+    const camp = store.createCampaign({ name: '安科工坊', cardId: '' });
+    const a = thread('orig_mode');
+    await a.submit('bind', '/rp ' + camp.id);
+
+    // Turn 1: OOC discussion
+    await a.submit('ooc_on', '/ooc on');
+    await a.submit('turn1', '我们聊一下设定');
+    await a.stop('turn1');
+    expect(readSession(store, 'orig_mode')?.ooc).toBe(true);
+
+    // Turn 2 starts in OOC; user clicks Theater in sidebar WHILE Astra is still generating
+    await a.submit('turn2', '继续讨论');
+    expect(readSession(store, 'orig_mode')?.active?.canCommit).toBe(false);
+    const switchedMidTurn = await mcp.callTool({
+      name: 'rp_app_dispatch',
+      _meta: { threadId: 'orig_mode' },
+      arguments: {
+        action: 'update_campaign',
+        payload: { action: 'update', campaignId: camp.id, branchId: 'main_arc1', mode: 'theater' },
+      },
+    });
+    expect(switchedMidTurn.isError).toBeFalsy();
+    expect((switchedMidTurn.structuredContent as { activeCampaign: { mode: string }; toast?: string })).toMatchObject({
+      activeCampaign: { mode: 'theater' },
+      toast: expect.stringContaining('剧场模式'),
+    });
+    // In-flight turn keeps its frozen canCommit=false, while next turn is theater (ooc=false)
+    expect(readSession(store, 'orig_mode')?.ooc).toBe(false);
+    expect(readSession(store, 'orig_mode')?.active?.canCommit).toBe(false);
+    await a.stop('turn2');
+
+    // Same-thread edit/revert back to turn1 (which was OOC): must preserve the user's explicit Theater toggle!
+    const beforeRevert = readSession(store, 'orig_mode')!;
+    const reverted = projectHistory(store, beforeRevert, 'orig_mode', a.transcript_path, new Set(['turn1']));
+    expect(reverted.ooc).toBe(false);
+
+    // Forking to a brand-new thread before sending any message auto-detects via syncForkIfNeeded
+    const forkFile = path.join(path.dirname(a.transcript_path), 'fork_child.jsonl');
+    fs.writeFileSync(
+      forkFile,
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'fork_child', forked_from_id: 'orig_mode' },
+      }) + '\n',
+    );
+    const fakeApp = {
+      threadMeta: async (tid: string) =>
+        tid === 'fork_child'
+          ? { path: forkFile, forkedFromId: 'orig_mode', status: 'idle' }
+          : { path: undefined, forkedFromId: undefined, status: 'idle' },
+      history: async () => new Set(['turn1']),
+      close: () => {},
+    } as unknown as import('../src/shared/codex-app.js').CodexApp;
+
+    const nonFork = await syncForkIfNeeded(store, 'fresh_non_fork', { app: fakeApp });
+    expect(nonFork).toEqual({ session: null, verifiedNonFork: true });
+
+    const syncedFork = await syncForkIfNeeded(store, 'fork_child', { app: fakeApp });
+    expect(syncedFork.verifiedNonFork).toBe(false);
+    expect(syncedFork.session?.campaignId).toBe(camp.id);
+    expect(syncedFork.session?.branchId).not.toBe('main_arc1');
+    // Fork inherits the historical fork point's mode (turn1 was OOC)
+    expect(syncedFork.session?.ooc).toBe(true);
+    expect(readSession(store, 'fork_child')?.campaignId).toBe(camp.id);
+  }, 15000);
 });

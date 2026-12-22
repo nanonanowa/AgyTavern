@@ -15,6 +15,7 @@ import {
 import {
   acquireCodexLock, bindDirector, boundBranch, captureCodexProse, codexDiscussions, codexStore, deleteSession, parseCodexSource, parseCodexThreadId, readSession, resolveCodexCall, saveSession,
 } from '../shared/codex-session.js';
+import { syncForkIfNeeded } from '../shared/codex-timeline.js';
 import { sanitizeId, TavernStore } from '../shared/storage.js';
 import {
   parseCharacterCardFile,
@@ -1007,7 +1008,7 @@ function buildStatePayload(
   }
 
   if (session && activeCampaign?.id === session.campaignId && activeBranch?.id === session.branchId) {
-    activeCampaign.mode = session.ooc ? 'chat' : 'theater';
+    activeCampaign = { ...activeCampaign, mode: session.ooc ? 'chat' : 'theater' };
   }
   const branches = activeCampaign
     ? buildBranchTreeSummaries({
@@ -1875,6 +1876,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ].filter(tool => editorHost ? editorTools.has(tool.name) : !codexHost || codexTools.has(tool.name)),
 }));
 
+const verifiedNonForkCodexThreads = new Set<string>();
+
+async function ensureCodexForkSynced(threadId?: string) {
+  if (!threadId) return;
+  if (readSession(store, threadId)) {
+    verifiedNonForkCodexThreads.delete(threadId);
+    return;
+  }
+  if (verifiedNonForkCodexThreads.has(threadId)) return;
+  const res = await syncForkIfNeeded(store, threadId);
+  if (res.verifiedNonFork) {
+    if (verifiedNonForkCodexThreads.size >= 256) {
+      const oldest = verifiedNonForkCodexThreads.values().next().value;
+      if (oldest) verifiedNonForkCodexThreads.delete(oldest);
+    }
+    verifiedNonForkCodexThreads.add(threadId);
+  }
+}
+
 async function handleTool(req: CallToolRequest) {
   const { name, arguments: rawArgs } = req.params;
   const topArgs = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
@@ -1923,13 +1943,22 @@ async function handleTool(req: CallToolRequest) {
         codexUi = { threadId: uiThreadId };
       } else if (name === 'rp_open_reader') {
         if (meta?.['x-codex-turn-metadata'] !== undefined) {
-          parseCodexSource(meta);
+          const parsed = parseCodexSource(meta);
+          await ensureCodexForkSynced(parsed.threadId);
         } else if (meta?.threadId !== undefined && meta?.threadId !== null) {
-          parseCodexThreadId(meta.threadId);
+          const parsedThreadId = parseCodexThreadId(meta.threadId);
+          await ensureCodexForkSynced(parsedThreadId);
         }
       } else {
         source = parseCodexSource(meta);
       }
+    }
+
+    if (
+      codexUi?.threadId &&
+      (effectiveName === 'rp_app_get_state' || effectiveName === 'rp_app_update_campaign')
+    ) {
+      await ensureCodexForkSynced(codexUi.threadId);
     }
 
     if (source) release = acquireCodexLock(store, source.threadId);
@@ -3022,6 +3051,7 @@ async function handleTool(req: CallToolRequest) {
 
       case 'rp_app_update_campaign': {
         const action = String(args.action || 'update');
+        let modeSwitchToast: string | undefined;
         if (action === 'sync_host_themes') {
           const op = String(args.op || 'install');
           if (op === 'uninstall') {
@@ -3568,10 +3598,15 @@ async function handleTool(req: CallToolRequest) {
               const session = readSession(store, codexUi.threadId);
               const targetBranchId =
                 (typeof args.branchId === 'string' && args.branchId.trim()) || activeBranch?.id;
-              if (!session || session.campaignId !== camp.id || session.branchId !== targetBranchId || session.active)
-                throw new Error('仅能在已绑定且空闲的线程切换模式。');
+              if (!session || session.campaignId !== camp.id || session.branchId !== targetBranchId)
+                throw new Error('仅能在已绑定的当前线程切换模式。');
               session.ooc = args.mode === 'chat';
               saveSession(store, session);
+              if (session.active) {
+                modeSwitchToast = session.ooc
+                  ? '已切至 OOC 模式（将在下一轮生效，本轮生成不受影响）'
+                  : '已切至剧场模式（将在下一轮生效，本轮生成不受影响）';
+              }
             } finally { unlock(); }
           }
           const scanDepth = toFiniteNumber(args.loreScanDepth);
@@ -3626,7 +3661,10 @@ async function handleTool(req: CallToolRequest) {
               }
             : { standby: action === 'delete_campaign' },
         );
-        return { content: [{ type: 'text', text: 'updated' }], structuredContent: state };
+        return {
+          content: [{ type: 'text', text: 'updated' }],
+          structuredContent: modeSwitchToast ? { ...state, toast: modeSwitchToast } : state,
+        };
       }
 
       case 'rp_app_import_st': {
