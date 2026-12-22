@@ -15,7 +15,7 @@ if (!fs.existsSync(hook) || !fs.existsSync(server)) throw new Error('Run npm run
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 const command =
-  (role === 'director' ? 'AGY_TAVERN_READER=1 ' : '') + 'AGY_TAVERN_WORKSPACE=' + quote(root) + ' ' + quote(process.execPath) + ' ' + quote(hook);
+  'AGY_TAVERN_WORKSPACE=' + quote(root) + ' ' + quote(process.execPath) + ' ' + quote(hook);
 const toml = JSON.stringify;
 const director = role === 'director';
 if (director) {

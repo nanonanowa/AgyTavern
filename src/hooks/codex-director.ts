@@ -130,8 +130,16 @@ export async function runCodexDirector(store: TavernStore, rawEvent: unknown) {
       }
       const message = session
         ? '已绑定剧目 ' + session.campaignId + ' 的 ' + session.branchId + ' 分支。'
-        : '当前线程尚未绑定剧目，请打开阅读器链接选卡开局，或发送 /rp <剧目名或ID>。';
-      return inject(message+'只简短确认就绪，等待玩家输入，不生成剧情或调用工具。');
+        : '当前线程尚未绑定剧目。';
+      if (process.env.AGY_TAVERN_READER === 'browser') {
+        return inject(
+          message + '请打开阅读器链接选卡开局，或发送 /rp <剧目名或ID>。只简短确认就绪，不要生成剧情或调用工具。',
+        );
+      }
+      return inject(
+        message +
+          '请立刻调用一次 rp_open_reader 打开 AgyTavern 阅读器界面；工具返回后只简短确认就绪，等待玩家在阅读器选卡或输入行动，不要生成剧情或调用 rp_commit_turn。',
+      );
     }
     if (/^\/(sessions|history)(?:\s+(all|全部|--all|-a))?$/i.test(command)) {
       return local(listCodexSessions(store,threadId,/\s+(?:all|全部|--all|-a)$/i.test(command)));
@@ -266,7 +274,7 @@ if (isCliEntrypoint(import.meta.url)) {
     const event = eventSchema.parse(JSON.parse(await readBoundedStdin()));
     const result = await runCodexDirector(store, event);
     const cmd = stripLeadingMentionsForCommand(event.prompt?.trim() || '');
-    if (event.hook_event_name === 'UserPromptSubmit' && /^\/rp(?:\s|$)/i.test(cmd) && process.env.AGY_TAVERN_READER === '1') {
+    if (event.hook_event_name === 'UserPromptSubmit' && /^\/rp(?:\s|$)/i.test(cmd) && process.env.AGY_TAVERN_READER === 'browser') {
       const link = await launchReader(store, event.session_id);
       process.stdout.write(JSON.stringify({...result,systemMessage:'AgyTavern 阅读器 '+link}));
     } else process.stdout.write(JSON.stringify(result));

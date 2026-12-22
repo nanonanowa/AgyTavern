@@ -25,7 +25,7 @@ addEventListener("message",async event=>{
   try{
     if(method==='ui/initialize'){
       answer.result={protocolVersion:'2026-01-26',hostInfo:{name:'Codex',version:'1'},
-        hostCapabilities:{message:{}},hostContext:{theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}};
+        hostCapabilities:{message:{},codexTarget:true},hostContext:{theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}};
     }else{
       const response=await fetch('/rpc',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({method,params})});
       if(!response.ok)throw Error(await response.text());
@@ -107,7 +107,8 @@ export async function startReader(store:TavernStore,threadId:string,html:string,
     res.setHeader('Referrer-Policy','no-referrer');
     res.setHeader('X-Content-Type-Options','nosniff');
     try {
-      if(req.headers.host!==new URL(origin).host) throw new Error('无效来源');
+      const reqHost = String(req.headers.host || '');
+      if (!/^(?:127\.0\.0\.1|localhost):\d{1,5}$/.test(reqHost)) throw new Error('无效来源');
       if(req.method==='GET' && req.url==='/health'){
         res.setHeader('Content-Type','text/plain; charset=utf-8');
         res.end('ok');return;
@@ -127,7 +128,7 @@ export async function startReader(store:TavernStore,threadId:string,html:string,
         }
         res.end(req.url==='/'?host:html);return;
       }
-      if(req.method!=='POST'||req.url!=='/rpc'||req.headers.origin!==origin||req.headers.authorization!=='Bearer '+token) {
+      if(req.method!=='POST'||req.url!=='/rpc'||req.headers.origin!=='http://'+reqHost||req.headers.authorization!=='Bearer '+token) {
         res.writeHead(403).end('Reader 未授权');return;
       }
       const body:Buffer[]=[];

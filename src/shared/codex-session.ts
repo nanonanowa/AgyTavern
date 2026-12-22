@@ -186,6 +186,12 @@ const toolMeta = z.object({
   'x-codex-turn-metadata': z.object({ thread_id: id, turn_id: id }),
 });
 
+export function parseCodexThreadId(raw: unknown): string {
+  const parsed = id.safeParse(raw);
+  if (!parsed.success) throw new Error('无效的 Codex 线程标识。');
+  return parsed.data;
+}
+
 export function parseCodexSource(meta: unknown) {
   const parsed = toolMeta.safeParse(meta);
   if (!parsed.success) throw new Error('缺少 Codex 线程、回合或调用标识。');

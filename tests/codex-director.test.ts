@@ -151,9 +151,11 @@ describe('Codex Director', () => {
   it('routes interleaved MCP commits independently, deduplicates retries and keeps revisions on the same floor', async () => {
     const mcp = await connect();
     expect((await mcp.listTools()).tools.map((t) => t.name).sort()).toEqual([
+      'rp_app_dispatch',
       'rp_commit_turn',
       'rp_ext_call',
       'rp_list_sessions',
+      'rp_open_reader',
       'rp_read_reference',
       'rp_recall_floors',
       'rp_search_lore',
@@ -510,8 +512,10 @@ describe('Codex long sessions',()=>{
       // launchReader reuses the already-running Reader instead of spawning a duplicate
       expect(await launchReader(store, 'reader_t1')).toBe(url);
 
-      // Health & CSP check
+      // Health, localhost Host forwarding compatibility, & CSP check
       expect((await fetch(origin + '/health')).status).toBe(200);
+      const localhostOrigin = `http://localhost:${parsedUrl.port}`;
+      expect((await fetch(localhostOrigin + '/health')).status).toBe(200);
       const readerPage = await fetch(origin + '/reader');
       expect(readerPage.headers.get('content-security-policy')).toContain('https://img.example.com');
       expect((await fetch(origin + '/rpc', { method: 'POST' })).status).toBe(403);
@@ -612,5 +616,126 @@ describe('Codex long sessions',()=>{
       child.kill('SIGTERM');
       await new Promise((r) => child.once('exit', r));
     }
+  }, 15000);
+
+  it('supports native Codex MCP App side panel via rp_open_reader and thread-scoped rp_app_dispatch', async () => {
+    const mcp = await connect();
+    const listed = (await mcp.listTools()).tools;
+    const openTool = listed.find((t) => t.name === 'rp_open_reader') as Record<string, unknown>;
+    const dispatchTool = listed.find((t) => t.name === 'rp_app_dispatch') as Record<string, unknown>;
+    expect((openTool._meta as Record<string, unknown>)?.ui).toEqual({
+      resourceUri: 'ui://agy-tavern/reader.html',
+    });
+    expect(((openTool._meta as Record<string, unknown>)?.['openai/ui'] as { entrypoints: unknown[] })?.entrypoints).toEqual(
+      expect.arrayContaining([{ type: 'thread' }]),
+    );
+    expect((dispatchTool._meta as Record<string, unknown>)?.ui).toEqual({ visibility: ['app'] });
+
+    const card = store.saveCard({
+      id: 'native_card',
+      name: '星港领航员',
+      description: '领航员',
+      personality: '',
+      scenario: '',
+      firstMessage: '欢迎登舰。',
+      alternateGreetings: [],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    const other = store.createCampaign({ name: '他局', cardId: card.id });
+    store.saveConfig({ activeCampaignId: other.id });
+
+    // 1. Model can call rp_open_reader on an UNBOUND thread via /rp without bloating model context
+    const openRes = await mcp.callTool({
+      name: 'rp_open_reader',
+      _meta: {
+        threadId: 'native_t1',
+        callId: 'c1',
+        'x-codex-turn-metadata': { thread_id: 'native_t1', turn_id: 't0' },
+      },
+      arguments: {},
+    });
+    expect(openRes.isError).toBeFalsy();
+    expect(openRes.structuredContent).toEqual({ opened: true, tab: 'reader' });
+
+    // 2. Model turn is strictly blocked from calling rp_app_dispatch directly
+    const modelDispatch = await mcp.callTool({
+      name: 'rp_app_dispatch',
+      _meta: {
+        threadId: 'native_t1',
+        callId: 'c2',
+        'x-codex-turn-metadata': { thread_id: 'native_t1', turn_id: 't0' },
+      },
+      arguments: { action: 'get_state', payload: {} },
+    });
+    expect(modelDispatch.isError).toBe(true);
+
+    // 3. Native MCP App UI calls rp_app_dispatch with _meta.threadId (no turn metadata)
+    const stateUnbound = await mcp.callTool({
+      name: 'rp_app_dispatch',
+      _meta: { threadId: 'native_t1' },
+      arguments: { action: 'get_state', payload: { standby: true } },
+    });
+    expect(stateUnbound.isError).toBeFalsy();
+    expect(stateUnbound.structuredContent).toMatchObject({
+      codexReader: true,
+      foregroundConversation: { conversationId: 'codex:native_t1', bindable: true, campaignId: '' },
+    });
+
+    // Silent bind new campaign directly from native Codex MCP App side panel
+    const created = await mcp.callTool({
+      name: 'rp_app_dispatch',
+      _meta: { threadId: 'native_t1' },
+      arguments: {
+        action: 'update_campaign',
+        payload: { action: 'create', cardId: card.id, name: '星港首航', initialMode: 'chat' },
+      },
+    });
+    expect(created.isError).toBeFalsy();
+    const sc = created.structuredContent as { activeCampaign: { id: string; mode: string }; codexReader: boolean };
+    expect(sc.codexReader).toBe(true);
+    expect(sc.activeCampaign.mode).toBe('chat');
+    expect(readSession(store, 'native_t1')?.campaignId).toBe(sc.activeCampaign.id);
+    expect(store.getConfig().activeCampaignId).toBe(other.id);
+
+    // Global sidebar view (no threadId) stays read-only and blocks create/sync_host_themes/check_update
+    const globalState = await mcp.callTool({
+      name: 'rp_app_dispatch',
+      _meta: {},
+      arguments: { action: 'get_state', payload: { standby: true } },
+    });
+    expect(globalState.isError).toBeFalsy();
+    expect(globalState.structuredContent).toMatchObject({ codexReader: true, foregroundConversation: null });
+    expect(
+      (
+        await mcp.callTool({
+          name: 'rp_app_dispatch',
+          _meta: {},
+          arguments: { action: 'update_campaign', payload: { action: 'create', cardId: card.id } },
+        })
+      ).isError,
+    ).toBe(true);
+    expect(
+      (
+        await mcp.callTool({
+          name: 'rp_app_dispatch',
+          _meta: { threadId: 'native_t1' },
+          arguments: { action: 'update_campaign', payload: { action: 'sync_host_themes' } },
+        })
+      ).isError,
+    ).toBe(true);
+    expect(
+      (
+        await mcp.callTool({
+          name: 'rp_app_dispatch',
+          _meta: { threadId: 'native_t1' },
+          arguments: { action: 'check_update', payload: {} },
+        })
+      ).isError,
+    ).toBe(true);
   }, 15000);
 });

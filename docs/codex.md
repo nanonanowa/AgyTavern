@@ -23,8 +23,8 @@ node scripts/codex-config.mjs editor /path/to/workspace
 
 - **游玩项目（如 `RP-Play`）** 的 `.codex/config.toml` 合并 `director` 输出：
   - `compact_prompt`：内置 6 维活态导演压缩提示。
-  - `[mcp_servers.tavern]`（`AGY_TAVERN_HOST = "codex"`）：仅开放 `rp_commit_turn`、`rp_recall_floors`、`rp_search_lore`、`rp_ext_call`、`rp_list_sessions`、`rp_read_reference`。
-  - Hooks：`SessionStart`、`PostCompact`、`UserPromptSubmit`、`Stop`、`Interrupt`（附带 `AGY_TAVERN_READER=1` 与 `additionalContextLimit = 0`）。
+  - `[mcp_servers.tavern]`（`AGY_TAVERN_HOST = "codex"`）：开放 `rp_open_reader`（声明 `ui://agy-tavern/reader.html` 与 `openai/ui` 对话右侧栏/全局侧栏入口）、`rp_commit_turn`、`rp_recall_floors`、`rp_search_lore`、`rp_ext_call`、`rp_list_sessions`、`rp_read_reference`，以及仅对 MCP App 界面可见的 `rp_app_dispatch`（对模型隐藏）。
+  - Hooks：`SessionStart`、`PostCompact`、`UserPromptSubmit`、`Stop`、`Interrupt`（附带 `additionalContextLimit = 0`）。如需退回独立本地浏览器阅读器，可在 Hook 环境变量中显式设置 `AGY_TAVERN_READER=browser`。
 - **工坊项目（如 `AgyTavern`）** 的 `.codex/config.toml` 合并 `editor` 输出：
   - `[mcp_servers.tavern]`（`AGY_TAVERN_HOST = "codex-editor"`）：仅开放 6 个只读工坊工具（`rp_inspect_campaign_index`、`rp_list_sessions`、`rp_recall_floors`、`rp_search_lore`、`rp_read_reference`、`rp_validate_data`），强制显式传入 `campaignId`（多分支时强制 `branchId`）。
   - Hooks：`SessionStart`、`UserPromptSubmit`（附带 `additionalContextLimit = 0`）。文件工具、终端与 Git 权限沿用项目设置。
@@ -34,7 +34,8 @@ node scripts/codex-config.mjs editor /path/to/workspace
 ## 游玩与命令
 
 1. **开局与阅读器**：
-   - 在空白 Codex 线程发送 `/rp`：若启用 `AGY_TAVERN_READER=1`，会自动拉起并复用该线程专属的本地阅读器链接（带随机 Bearer Token，仅监听 `127.0.0.1`），可直接在浏览器中选卡点击 **「▶ 新开并启动」**、**「💬 筹备」** 或 **「▶ 续接此档」**（发首句消息前可随时换卡、切开场白或切换剧场/OOC）。
+   - 在空白 Codex 线程发送 `/rp`：导演会立即调用 `rp_open_reader` 在 Codex 原生 MCP App 界面中打开 AgyTavern 阅读器（支持通过 `openai/ui` 挂入对话右侧边栏，无需本地端口转发）。也可直接在阅读器中选卡点击 **「▶ 新开并启动」**、**「💬 筹备」** 或 **「▶ 续接此档」**（发首句消息前可随时换卡、切开场白或切换剧场/OOC）。
+   - 若在纯 CLI 环境下需使用独立浏览器阅读器，给 Director Hook 加上 `AGY_TAVERN_READER=browser` 即可在 `/rp` 时启动并复用本机 `127.0.0.1` / `localhost` 阅读器。
    - 也可直接发送 `/rp <剧目名或ID> [分支ID]` 显式绑定尚未绑定其他会话的剧目。已绑定且已发言的线程不允许改绑其他剧目。
 2. **延迟注卡与世界书**：
    - 绑定后第一条实际输入（剧场或 OOC）才一次性注入角色卡、预设、常驻世界书、Taste 锚点与 `#0` 开场白，并执行 `SessionStart` 处理器。
@@ -70,5 +71,5 @@ node scripts/codex-config.mjs editor /path/to/workspace
 ## 当前边界与待实机验证项
 
 - **暂未实现 Swipe 干净重抽**：按当前目标先完成现有功能对齐；利用原生 `thread/fork` 隐藏候选线程的酒馆式 Swipe 留待后续设计。
-- **Reader 载体**：当前通过本机浏览器承载完整 React 阅读器（Desktop 内置侧栏 / 原生 MCP Apps 尚未验证）。
+- **Reader 载体**：默认走 Codex 原生 MCP App（`ui://agy-tavern/reader.html` + `openai/ui` 侧栏入口），同时保留 `AGY_TAVERN_READER=browser` 作为独立浏览器兜底。
 - **实机验证**：所有自动化与端到端校验基于本地 Codex 0.177.1 与模拟模型；真实 Astra 的长篇指令遵循与缓存命中率、以及 Codex Desktop 界面对自定义斜杠命令的透传表现仍需实机体验确认。

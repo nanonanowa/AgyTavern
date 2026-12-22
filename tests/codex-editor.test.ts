@@ -201,7 +201,7 @@ describe('Codex Editor', () => {
       });
       expect(dirToml).toContain('compact_prompt =');
       expect(dirToml).toContain('AGY_TAVERN_HOST = "codex"');
-      expect(dirToml).toContain('AGY_TAVERN_READER=1');
+      expect(dirToml).not.toContain('AGY_TAVERN_READER=1');
       expect(edToml).not.toContain('compact_prompt =');
       expect(edToml).toContain('AGY_TAVERN_HOST = "codex-editor"');
       expect(edToml).not.toContain('AGY_TAVERN_READER=1');

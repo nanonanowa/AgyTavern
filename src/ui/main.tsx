@@ -60,6 +60,8 @@ function AgyTavernApp() {
   const [connected, setConnected] = useState(false);
   const [loadPhase, setLoadPhase] = useState<'connecting' | 'syncing' | 'ready' | 'error'>('connecting');
   const [canSendMessage, setCanSendMessage] = useState(false);
+  const wantsCodexTargetRef = useRef(false);
+  const hasNativeMessageCapRef = useRef(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
   const [busy, setBusy] = useState(false);
@@ -759,7 +761,11 @@ function AgyTavernApp() {
 
     app.ontoolresult = (result) => {
       const sc = (result as McpToolResult)?.structuredContent;
-      if (isStudioState(sc)) applyIncomingState(sc);
+      if (isStudioState(sc)) {
+        applyIncomingState(sc);
+      } else if (sc && typeof sc === 'object' && (sc as { tab?: unknown }).tab === 'setup') {
+        setTab('setup');
+      }
     };
 
     app.onhostcontextchanged = (ctx) => {
@@ -774,7 +780,13 @@ function AgyTavernApp() {
         setConnected(true);
         syncHostThemeContext(document, app.getHostContext());
         const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-        setCanSendMessage(Boolean(caps?.message));
+        const hasNativeMsg = Boolean(caps?.message);
+        const hasOpenAiFollowUp =
+          typeof (window as unknown as { openai?: { sendFollowUpMessage?: unknown } }).openai
+            ?.sendFollowUpMessage === 'function';
+        hasNativeMessageCapRef.current = hasNativeMsg;
+        wantsCodexTargetRef.current = Boolean(caps?.codexTarget);
+        setCanSendMessage(hasNativeMsg || hasOpenAiFollowUp);
         if (!hasStateRef.current) {
           setLoadPhase('syncing');
           fallbackTimer = window.setTimeout(async () => {
@@ -1233,7 +1245,7 @@ function AgyTavernApp() {
   useEffect(() => {
     if (!connected || !state || didAutoUpdateCheckRef.current) return;
     didAutoUpdateCheckRef.current = true;
-    if (state.config.autoCheckUpdates === false) return;
+    if (state.config.autoCheckUpdates === false || state.codexReader) return;
     const t = window.setTimeout(() => {
       void runUpdateCheck(false);
     }, 1200);
@@ -1243,22 +1255,40 @@ function AgyTavernApp() {
   const sendToChat = useCallback(
     async (text: string) => {
       const app = appRef.current;
-      if (!app || !canSendMessage) {
+      const inCodexGlobalView = Boolean(state?.codexReader && !state.foregroundConversation);
+      if (!app || !canSendMessage || inCodexGlobalView) {
         await copyText(text, '当前全屏视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话');
         return;
       }
       if (sendingChat) return;
       setSendingChat(true);
       try {
-        await app.sendMessage({
-          role: 'user',
-          content: [{ type: 'text', text }],
-          ...(state?.codexReader ? {codexTarget:{
-            campaignId:state.activeCampaign?.id || '',
-            branchId:state.activeBranch?.id || '',
-            head:state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
-          }} : {}),
-        });
+        if (hasNativeMessageCapRef.current) {
+          await app.sendMessage({
+            role: 'user',
+            content: [{ type: 'text', text }],
+            ...(state?.codexReader && wantsCodexTargetRef.current
+              ? {
+                  codexTarget: {
+                    campaignId: state.activeCampaign?.id || '',
+                    branchId: state.activeBranch?.id || '',
+                    head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
+                  },
+                }
+              : {}),
+          });
+        } else {
+          const openAiBridge = (
+            window as unknown as {
+              openai?: { sendFollowUpMessage?: (opts: { prompt: string }) => Promise<unknown> };
+            }
+          ).openai;
+          if (typeof openAiBridge?.sendFollowUpMessage === 'function') {
+            await openAiBridge.sendFollowUpMessage({ prompt: text });
+          } else {
+            await copyText(text, '当前视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话');
+          }
+        }
       } catch (err) {
         showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       } finally {
@@ -1269,7 +1299,10 @@ function AgyTavernApp() {
   );
 
   const camp = state?.activeCampaign || null;
-  const canBindCurrentChat = Boolean(canSendMessage && state?.foregroundConversation?.bindable);
+  const hasCodexThread = Boolean(state?.codexReader && state?.foregroundConversation);
+  const canBindCurrentChat = Boolean(
+    (canSendMessage || hasCodexThread) && state?.foregroundConversation?.bindable,
+  );
   const fgCampId =
     state?.foregroundConversation?.campaignId || state?.foregroundPresence?.campaignId || '';
   const fgBranchId = state?.foregroundPresence?.branchId || '';
@@ -2068,7 +2101,8 @@ function AgyTavernApp() {
             >
               {!camp ? (
                 state.cards.length > 0 || state.campaigns.length > 0 ? (() => {
-                  const isGlobalView = !canSendMessage;
+                  const isCodex = Boolean(state.codexReader);
+                  const isGlobalView = isCodex ? !state.foregroundConversation : !canSendMessage;
                   const fgBoundCampId =
                     !canBindCurrentChat && state.foregroundConversation?.campaignId
                       ? state.foregroundConversation.campaignId
@@ -2077,12 +2111,12 @@ function AgyTavernApp() {
                     ? state.campaigns.find((c) => c.id === fgBoundCampId) || null
                     : null;
                   const isExistingNonRpChat = Boolean(
-                    canSendMessage &&
+                    (canSendMessage || isCodex) &&
                       state.foregroundConversation &&
                       !state.foregroundConversation.campaignId &&
                       !state.foregroundConversation.bindable,
                   );
-                  const needsRpMount = Boolean(canSendMessage && !state.foregroundConversation);
+                  const needsRpMount = Boolean(!isCodex && canSendMessage && !state.foregroundConversation);
                   const lobbyTitle = isGlobalView
                     ? '✦ AgyTavern 资产库 & 存档浏览'
                     : canBindCurrentChat
@@ -2092,7 +2126,6 @@ function AgyTavernApp() {
                         : isExistingNonRpChat
                           ? '✦ 当前对话已有其他聊天记录'
                           : '✦ 当前对话未启用 AgyTavern';
-                  const isCodex = Boolean(state.codexReader);
                   const lobbyTag = isGlobalView
                     ? '全局视图 · 仅浏览'
                     : canBindCurrentChat
@@ -3210,7 +3243,8 @@ function AgyTavernApp() {
 
                   {(allReaderTurns.length === 0 || !viewedCampaignHasBoundConv) && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
-                      {state.foregroundConversation?.campaignId === camp.id && canSendMessage ? (
+                      {state.foregroundConversation?.campaignId === camp.id &&
+                      (canSendMessage || state.codexReader) ? (
                         <>
                           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
                             <h3 style={{ margin: 0 }}>

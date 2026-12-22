@@ -13,7 +13,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
-  acquireCodexLock, bindDirector, boundBranch, captureCodexProse, codexDiscussions, codexStore, deleteSession, parseCodexSource, readSession, resolveCodexCall, saveSession,
+  acquireCodexLock, bindDirector, boundBranch, captureCodexProse, codexDiscussions, codexStore, deleteSession, parseCodexSource, parseCodexThreadId, readSession, resolveCodexCall, saveSession,
 } from '../shared/codex-session.js';
 import { sanitizeId, TavernStore } from '../shared/storage.js';
 import {
@@ -143,8 +143,18 @@ const readerThread = process.argv[2] === '--codex-reader' ? process.argv[3] : un
 const codexHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex';
 const editorHost = !readerThread && process.env.AGY_TAVERN_HOST === 'codex-editor';
 const editorTools = new Set(['rp_recall_floors','rp_search_lore','rp_read_reference','rp_list_sessions','rp_inspect_campaign_index','rp_validate_data']);
-const codexTools = new Set(['rp_commit_turn', 'rp_recall_floors', 'rp_search_lore', 'rp_ext_call', 'rp_list_sessions', 'rp_read_reference']);
+const codexTools = new Set([
+  'rp_open_reader',
+  'rp_commit_turn',
+  'rp_recall_floors',
+  'rp_search_lore',
+  'rp_ext_call',
+  'rp_list_sessions',
+  'rp_read_reference',
+  'rp_app_dispatch',
+]);
 const store = codexHost || editorHost || readerThread ? codexStore() : new TavernStore();
+type CodexUiContext = { threadId?: string };
 
 let cachedHtml: { fp: string; mtimeMs: number; html: string } | null = null;
 let cachedTurnBarHtml: { fp: string; mtimeMs: number; html: string } | null = null;
@@ -682,13 +692,17 @@ function buildAnchorLiveStatus(
   };
 }
 
-function getBindableForegroundConversation(nowMs = Date.now()): {
+function getBindableForegroundConversation(
+  nowMs = Date.now(),
+  codexUi?: CodexUiContext,
+): {
   conversationId: string;
   transcriptPath?: string;
 } | null {
-  if (readerThread) {
-    const session = readSession(store, readerThread);
-    return session?.turnCount || session?.active ? null : { conversationId: 'codex:' + readerThread };
+  if (codexUi) {
+    if (!codexUi.threadId) return null;
+    const session = readSession(store, codexUi.threadId);
+    return session?.turnCount || session?.active ? null : { conversationId: 'codex:' + codexUi.threadId };
   }
   const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
   const activeTurnCtx = store.getActiveTurnContext();
@@ -722,6 +736,7 @@ function getBindableForegroundConversation(nowMs = Date.now()): {
 function trySilentBindForegroundConversation(
   targetCampId: string,
   opts?: { initialMode?: RpMode; cleanupEphemeralPrev?: boolean },
+  codexUi?: CodexUiContext,
 ): {
   silentBound: boolean;
   reason?: string;
@@ -733,18 +748,20 @@ function trySilentBindForegroundConversation(
   let camp = store.getCampaign(targetCampId);
   if (!camp) return { silentBound: false, reason: 'campaign_not_found' };
   const nowMs = Date.now();
-  const fg = getBindableForegroundConversation(nowMs);
+  const fg = getBindableForegroundConversation(nowMs, codexUi);
   if (!fg) {
-    const leader = foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
+    const leader = codexUi ? null : foregroundLeaseTracker.getActiveLeader(nowMs, effectiveLeaseTtlMs());
     return { silentBound: false, reason: leader?.conversationId ? 'not_bindable' : 'no_anchor' };
   }
 
-  if (readerThread) {
-    const release = acquireCodexLock(store, readerThread);
+  if (codexUi) {
+    const uiThread = codexUi.threadId;
+    if (!uiThread) return { silentBound: false, reason: 'no_anchor' };
+    const release = acquireCodexLock(store, uiThread);
     try {
       const session = bindDirector(
         store,
-        readerThread,
+        uiThread,
         targetCampId,
         undefined,
         true,
@@ -840,6 +857,7 @@ function buildStatePayload(
      * unless a very fresh (< 3.5s) inline `turn-bar` beacon just fired from an existing RP chat.
      */
     standby?: boolean;
+    codexUi?: CodexUiContext;
   } = {},
 ) {
   const config = store.getConfig();
@@ -855,11 +873,13 @@ function buildStatePayload(
     latestFreshForkEvent = null;
   }
 
-  const session = readerThread ? readSession(store,readerThread) : null;
-  const activeTurnCtx = readerThread ? null : store.getActiveTurnContext();
+  const isCodexUi = Boolean(opts.codexUi);
+  const uiThread = opts.codexUi?.threadId;
+  const session = uiThread ? readSession(store, uiThread) : null;
+  const activeTurnCtx = isCodexUi ? null : store.getActiveTurnContext();
   const hookState = store.getHookState();
   const foreground = resolveStandbyForegroundCampaign(activeTurnCtx, nowMs);
-  if (readerThread) {
+  if (isCodexUi) {
     foreground.campaign = session ? store.getCampaign(session.campaignId) : null;
     foreground.branchId = session?.branchId;
     config.autoCheckUpdates = false;
@@ -903,7 +923,7 @@ function buildStatePayload(
     const shouldSyncBrain =
       Boolean(opts.forceCatalogRefresh) || nowMs - lastSyncAt >= BRAIN_SYNC_TTL_MS;
     const beforeIds = new Set(store.ensureBranches(activeCampaign.id).map((b) => b.id));
-    if (shouldSyncBrain && !readerThread) {
+    if (shouldSyncBrain && !isCodexUi) {
       lastBrainSyncByCamp.set(activeCampaign.id, nowMs);
       const afterBranches = syncDiscoveredBranchesFromBrain(store, activeCampaign, hookState);
       const newlyDiscoveredForks = afterBranches.filter(
@@ -1057,7 +1077,7 @@ function buildStatePayload(
     (activeCard?.scenario.length || 0) +
     archive.length +
     4000;
-  const viewedSession = readerThread && activeBranch?.conversationId?.startsWith('codex:')
+  const viewedSession = isCodexUi && activeBranch?.conversationId?.startsWith('codex:')
     ? readSession(store,activeBranch.conversationId.slice(6)) : null;
   const usage = viewedSession?.usage;
   const liveTelemetry = usage ? {
@@ -1091,7 +1111,7 @@ function buildStatePayload(
     ) {
       campaignSessions = cachedSess.value;
     } else {
-      campaignSessions = readerThread ? [] : discoverAllCampaignSessions(activeCampaign, store, hookState);
+      campaignSessions = isCodexUi ? [] : discoverAllCampaignSessions(activeCampaign, store, hookState);
       cachedSessionsByCamp.set(activeCampaign.id, { at: nowMs, value: campaignSessions });
     }
   }
@@ -1164,7 +1184,7 @@ function buildStatePayload(
 
   return {
     config,
-    ...(readerThread ? {codexReader:true} : {}),
+    ...(isCodexUi ? { codexReader: true } : {}),
     campaigns: enrichedCampaigns,
     activeCampaign,
     activeBranch: activeBranch
@@ -1223,12 +1243,15 @@ function buildStatePayload(
         }
       : null,
     foregroundConversation: (() => {
-      if (readerThread) return {
-        conversationId:'codex:' + readerThread,
-        campaignId:session?.campaignId || '',
-        bindable:!session?.turnCount,
-        sessionInjected:Boolean(session?.turnCount),
-      };
+      if (isCodexUi) {
+        if (!uiThread) return null;
+        return {
+          conversationId: 'codex:' + uiThread,
+          campaignId: session?.campaignId || '',
+          bindable: !session?.turnCount && !session?.active,
+          sessionInjected: Boolean(session?.turnCount),
+        };
+      }
       const fgLeader = foreground.leader;
       if (fgLeader?.conversationId) {
         const cMeta = hookState.conversations?.[fgLeader.conversationId];
@@ -1405,6 +1428,9 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
             prefersBorder: false,
             ...cspMeta,
           },
+          'openai/ui': {
+            availableDisplayModes: ['inline', 'fullscreen'],
+          },
         },
       },
       {
@@ -1440,6 +1466,10 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
               prefersBorder: false,
               ...cspMeta,
             },
+            'openai/ui': {
+              availableDisplayModes: ['inline', 'fullscreen'],
+            },
+            'openai/widgetDescription': 'AgyTavern 角色扮演阅读器、选卡开局与资产设置面板',
           },
         },
       ],
@@ -1495,6 +1525,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             { type: 'global', title: 'AgyTavern' },
           ],
         },
+        'openai/ui': {
+          entrypoints: [
+            { type: 'thread' },
+            { type: 'global' },
+          ],
+        },
+        'openai/outputTemplate': APP_URI,
+        'openai/toolInvocation/invoking': '正在打开 AgyTavern 阅读器…',
+        'openai/toolInvocation/invoked': 'AgyTavern 阅读器已就绪',
       },
     },
     {
@@ -1827,7 +1866,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
-      _meta: { ui: { visibility: ['app'] } },
+      _meta: {
+        ui: { visibility: ['app'] },
+        'openai/visibility': 'private',
+        'openai/widgetAccessible': true,
+      },
     },
   ].filter(tool => editorHost ? editorTools.has(tool.name) : !codexHost || codexTools.has(tool.name)),
 }));
@@ -1859,7 +1902,36 @@ async function handleTool(req: CallToolRequest) {
         (typeof args.campaignId !== 'string' || !args.campaignId.trim() || store.getCampaign(args.campaignId)?.id !== args.campaignId))
       throw new Error('请明确指定有效的目标剧目 ID。');
     if (codexHost && !codexTools.has(name)) throw new Error('Codex 导演无权执行该操作。');
-    const source = codexHost ? parseCodexSource(meta) : null;
+
+    let codexUi: CodexUiContext | undefined = readerThread ? { threadId: readerThread } : undefined;
+    let source: ReturnType<typeof parseCodexSource> | null = null;
+    if (codexHost) {
+      if (isDispatch) {
+        if (meta?.['x-codex-turn-metadata'] !== undefined) {
+          throw new Error('Codex 导演无权直接调用界面调度器。');
+        }
+        if (dispatchAction === 'check_update' || dispatchAction === 'apply_update') {
+          throw new Error('Codex 模式请在源码目录通过 Git 更新。');
+        }
+        if (dispatchAction === 'update_campaign' && String(args.action || '') === 'sync_host_themes') {
+          throw new Error('Codex 不安装 AGY 主题。');
+        }
+        const uiThreadId =
+          meta?.threadId !== undefined && meta?.threadId !== null
+            ? parseCodexThreadId(meta.threadId)
+            : undefined;
+        codexUi = { threadId: uiThreadId };
+      } else if (name === 'rp_open_reader') {
+        if (meta?.['x-codex-turn-metadata'] !== undefined) {
+          parseCodexSource(meta);
+        } else if (meta?.threadId !== undefined && meta?.threadId !== null) {
+          parseCodexThreadId(meta.threadId);
+        }
+      } else {
+        source = parseCodexSource(meta);
+      }
+    }
+
     if (source) release = acquireCodexLock(store, source.threadId);
     const codex = source ? resolveCodexCall(store, source) : null;
     if (codex) {
@@ -1868,10 +1940,19 @@ async function handleTool(req: CallToolRequest) {
         throw new Error('请求的剧目或分支与当前线程不一致。');
       }
     }
+    const buildState = (opts: Parameters<typeof buildStatePayload>[0] = {}) =>
+      buildStatePayload(codexUi ? { ...opts, codexUi } : opts);
     switch (effectiveName) {
       case 'rp_open_reader': {
-        const state = buildStatePayload({ standby: true });
         const tab = args.tab === 'setup' ? 'setup' : 'reader';
+        if (codexHost) {
+          // Keep model context clean: the mounted MCP App hydrates full state via `rp_app_dispatch`.
+          return {
+            content: [{ type: 'text', text: 'AgyTavern 阅读器已打开。' }],
+            structuredContent: { opened: true, tab },
+          };
+        }
+        const state = buildState({ standby: true });
         const openBranchLabel = state.activeCampaign
           ? formatBranchLabel(
               state.activeBranch?.label,
@@ -2743,7 +2824,7 @@ async function handleTool(req: CallToolRequest) {
         const standby = Boolean(args.standby) || explicitNone;
         const forceRefresh = Boolean(args.forceRefresh);
         const sinceVersion = typeof args.sinceVersion === 'string' ? args.sinceVersion.trim() : '';
-        if (!readerThread && !forceRefresh && sinceVersion) {
+        if (!codexUi && !forceRefresh && sinceVersion) {
           let effectiveVerCampId = explicitNone ? '' : reqCampId;
           let effectiveVerBranchId = explicitNone ? undefined : reqBranchId;
           if (!effectiveVerCampId && standby && !explicitNone) {
@@ -2763,7 +2844,7 @@ async function handleTool(req: CallToolRequest) {
             };
           }
         }
-        const state = buildStatePayload({
+        const state = buildState({
           forceCatalogRefresh: forceRefresh,
           campaignId: reqCampId || undefined,
           branchId: reqBranchId || undefined,
@@ -3022,18 +3103,22 @@ async function handleTool(req: CallToolRequest) {
             args.initialMode === 'chat' || args.initialMode === 'theater'
               ? args.initialMode
               : undefined;
-          if (!readerThread) {
+          if (!codexUi) {
             store.saveConfig({ activeCampaignId: target.id });
           }
           const bindRes =
             args.bindToForeground === true
-              ? trySilentBindForegroundConversation(target.id, {
-                  initialMode,
-                  cleanupEphemeralPrev: true,
-                })
+              ? trySilentBindForegroundConversation(
+                  target.id,
+                  {
+                    initialMode,
+                    cleanupEphemeralPrev: true,
+                  },
+                  codexUi,
+                )
               : { silentBound: false, reason: undefined };
           invalidateDataWarningsCache();
-          const state = buildStatePayload({
+          const state = buildState({
             campaignId: target.id,
             ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
           });
@@ -3047,8 +3132,8 @@ async function handleTool(req: CallToolRequest) {
             bindToast =
               bindRes.reason === 'campaign_already_bound'
                 ? `⚠️「${target.name}」已绑定到原有对话，不允许在新对话中重新启动；当前已切换为只读浏览，请切回原对话继续游玩。`
-                : readerThread
-                  ? '⚠️ 当前 Codex 线程不可重新绑定（已开始发言或正在生成）；当前已切换为只读浏览，要续接请新建空白线程发 /rp。'
+                : codexUi
+                  ? '⚠️ 当前 Codex 线程不可重新绑定（已开始发言、正在生成或处于全局侧栏）；当前已切换为只读浏览，要续接请新建空白线程发 /rp。'
                   : '⚠️ 当前对话不可绑定（请先在全新空白对话发送 /rp 挂载锚点）；当前已切换为只读浏览。';
           }
           return {
@@ -3061,11 +3146,11 @@ async function handleTool(req: CallToolRequest) {
             },
           };
         } else if (action === 'create') {
-          const fg = getBindableForegroundConversation();
+          const fg = getBindableForegroundConversation(Date.now(), codexUi);
           if (!fg) {
             throw new Error(
-              readerThread
-                ? '当前 Codex 线程已开始发言或正在生成，无法重新开局：请新建空白线程并发送 /rp 后再选卡开新局。'
+              codexUi
+                ? '当前 Codex 线程不可绑定（已开始发言、正在生成或处于全局侧栏）：请在空白线程中发送 /rp 后再选卡开新局。'
                 : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再选卡开新局。',
             );
           }
@@ -3098,7 +3183,7 @@ async function handleTool(req: CallToolRequest) {
             ...(Array.isArray(args.activeExtensionIds)
               ? { activeExtensionIds: args.activeExtensionIds.map(String) }
               : {}),
-            ...(readerThread ? { skipActivate: true } : {}),
+            ...(codexUi ? { skipActivate: true } : {}),
           });
           if (prevCamp || initialMode === 'chat') {
             created = store.saveCampaign({
@@ -3108,18 +3193,24 @@ async function handleTool(req: CallToolRequest) {
               ...(prevCamp?.personaId ? { personaId: prevCamp.personaId } : {}),
             });
           }
-          const bindRes = trySilentBindForegroundConversation(created.id, {
-            initialMode,
-            cleanupEphemeralPrev: true,
-          });
+          const bindRes = trySilentBindForegroundConversation(
+            created.id,
+            {
+              initialMode,
+              cleanupEphemeralPrev: true,
+            },
+            codexUi,
+          );
           if (!bindRes.silentBound) {
             store.deleteCampaign(created.id);
             throw new Error(
-              '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+              codexUi
+                ? '当前 Codex 线程已不可绑定（可能已开始发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
+                : '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
             );
           }
           invalidateDataWarningsCache();
-          const state = buildStatePayload({
+          const state = buildState({
             campaignId: created.id,
             ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
           });
@@ -3136,11 +3227,11 @@ async function handleTool(req: CallToolRequest) {
             },
           };
         } else if (action === 'new_run') {
-          const fg = getBindableForegroundConversation();
+          const fg = getBindableForegroundConversation(Date.now(), codexUi);
           if (!fg) {
             throw new Error(
-              readerThread
-                ? '当前 Codex 线程已开始发言或正在生成，无法重新开局：请新建空白线程并发送 /rp 后再开新局。'
+              codexUi
+                ? '当前 Codex 线程不可绑定（已开始发言、正在生成或处于全局侧栏）：请新建空白线程并发送 /rp 后再开新局。'
                 : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp 挂载 #0 锚点，再开新局。',
             );
           }
@@ -3157,7 +3248,7 @@ async function handleTool(req: CallToolRequest) {
             userPersona: prev.userPersona,
             activeWorldbookIds: [...prev.activeWorldbookIds],
             activeExtensionIds: [...(prev.activeExtensionIds || [])],
-            ...(readerThread ? { skipActivate: true } : {}),
+            ...(codexUi ? { skipActivate: true } : {}),
           });
           store.saveCampaign({
             ...created,
@@ -3175,18 +3266,24 @@ async function handleTool(req: CallToolRequest) {
               ? { injectTasteAnchors: prev.injectTasteAnchors }
               : {}),
           });
-          const bindRes = trySilentBindForegroundConversation(created.id, {
-            initialMode,
-            cleanupEphemeralPrev: true,
-          });
+          const bindRes = trySilentBindForegroundConversation(
+            created.id,
+            {
+              initialMode,
+              cleanupEphemeralPrev: true,
+            },
+            codexUi,
+          );
           if (!bindRes.silentBound) {
             store.deleteCampaign(created.id);
             throw new Error(
-              '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+              codexUi
+                ? '当前 Codex 线程已不可绑定（可能已开始发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
+                : '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
             );
           }
           invalidateDataWarningsCache();
-          const state = buildStatePayload({
+          const state = buildState({
             campaignId: created.id,
             ...(bindRes.branch?.id ? { branchId: bindRes.branch.id } : {}),
           });
@@ -3231,7 +3328,7 @@ async function handleTool(req: CallToolRequest) {
           if (!target) throw new Error(`未找到剧目：${targetId}`);
           store.saveCampaign({ ...target, name: nextName });
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: target.id });
+          const state = buildState({ campaignId: target.id });
           return {
             content: [{ type: 'text', text: `renamed_campaign:${target.id}` }],
             structuredContent: { ...state, toast: `已重命名剧目为「${nextName}」` },
@@ -3242,7 +3339,7 @@ async function handleTool(req: CallToolRequest) {
           const matchedBranch = timelineId
             ? store.findBranchByConversation(camp.id, timelineId)
             : null;
-          if (!readerThread) {
+          if (!codexUi) {
             store.saveCampaign({
               ...camp,
               ...(matchedBranch ? { activeBranchId: matchedBranch.id } : {}),
@@ -3256,7 +3353,7 @@ async function handleTool(req: CallToolRequest) {
           if (!target || target.id !== branchId) {
             throw new Error(`未找到分支：${branchId}`);
           }
-          if (!readerThread) {
+          if (!codexUi) {
             store.saveCampaign({
               ...camp,
               activeBranchId: target.id,
@@ -3264,7 +3361,7 @@ async function handleTool(req: CallToolRequest) {
             });
           }
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: camp.id, branchId: target.id });
+          const state = buildState({ campaignId: camp.id, branchId: target.id });
           return {
             content: [{ type: 'text', text: `switched_branch:${target.id}` }],
             structuredContent: {
@@ -3283,7 +3380,7 @@ async function handleTool(req: CallToolRequest) {
           if (!nextLabel) throw new Error('分支名称不能为空');
           store.saveBranch(camp.id, { ...target, label: nextLabel });
           invalidateDataWarningsCache();
-          const state = buildStatePayload({ campaignId: camp.id, branchId: target.id });
+          const state = buildState({ campaignId: camp.id, branchId: target.id });
           return {
             content: [{ type: 'text', text: `renamed_branch:${target.id}` }],
             structuredContent: {
@@ -3402,7 +3499,7 @@ async function handleTool(req: CallToolRequest) {
           invalidateDataWarningsCache();
           const extMeta = listAvailableExtensions(store).find((e) => e.id === extId);
           const extLabel = extMeta ? extMeta.name : extId;
-          const state = buildStatePayload({ campaignId: camp.id });
+          const state = buildState({ campaignId: camp.id });
           return {
             content: [{ type: 'text', text: `extension:${extId}:${attach ? 'on' : 'off'}` }],
             structuredContent: {
@@ -3425,7 +3522,7 @@ async function handleTool(req: CallToolRequest) {
           invalidateDataWarningsCache();
           const extMeta = listAvailableExtensions(store).find((e) => e.id === extId);
           const extLabel = extMeta ? extMeta.name : extId;
-          const state = buildStatePayload();
+          const state = buildState();
           return {
             content: [{ type: 'text', text: `default_extension:${extId}:${enabled ? 'on' : 'off'}` }],
             structuredContent: {
@@ -3451,7 +3548,7 @@ async function handleTool(req: CallToolRequest) {
             userPersona: persona.description,
           });
           invalidateDataWarningsCache();
-          const state = buildStatePayload({
+          const state = buildState({
             campaignId: camp.id,
             ...(activeBranch?.id ? { branchId: activeBranch.id } : {}),
           });
@@ -3464,10 +3561,11 @@ async function handleTool(req: CallToolRequest) {
           };
         } else {
           const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(args);
-          if (readerThread && (args.mode === 'chat' || args.mode === 'theater')) {
-            const unlock = acquireCodexLock(store, readerThread);
+          if (codexUi && (args.mode === 'chat' || args.mode === 'theater')) {
+            if (!codexUi.threadId) throw new Error('仅能在对话线程侧栏中切换模式。');
+            const unlock = acquireCodexLock(store, codexUi.threadId);
             try {
-              const session = readSession(store, readerThread);
+              const session = readSession(store, codexUi.threadId);
               const targetBranchId =
                 (typeof args.branchId === 'string' && args.branchId.trim()) || activeBranch?.id;
               if (!session || session.campaignId !== camp.id || session.branchId !== targetBranchId || session.active)
@@ -3480,7 +3578,7 @@ async function handleTool(req: CallToolRequest) {
           const maxRecursion = toFiniteNumber(args.loreMaxRecursion);
           store.saveCampaign({
             ...camp,
-            ...(!readerThread && typeof args.mode === 'string' && (args.mode === 'theater' || args.mode === 'chat')
+            ...(!codexUi && typeof args.mode === 'string' && (args.mode === 'theater' || args.mode === 'chat')
               ? { mode: args.mode }
               : {}),
             ...(typeof args.presetId === 'string' ? { presetId: args.presetId } : {}),
@@ -3517,7 +3615,7 @@ async function handleTool(req: CallToolRequest) {
           action !== 'new_run' &&
           action !== 'delete_campaign';
         const viewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
-        const state = buildStatePayload(
+        const state = buildState(
           preserveView
             ? {
                 campaignId: viewCampId,
@@ -3581,7 +3679,7 @@ async function handleTool(req: CallToolRequest) {
           throw new Error(`Unsupported import kind: ${kind}`);
         }
         invalidateDataWarningsCache();
-        const state = buildStatePayload({
+        const state = buildState({
           forceCatalogRefresh: true,
           ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
         });
@@ -3610,7 +3708,7 @@ async function handleTool(req: CallToolRequest) {
           turnId,
         );
         invalidateDataWarningsCache();
-        const state = buildStatePayload({ campaignId: camp.id, branchId: activeBranch?.id });
+        const state = buildState({ campaignId: camp.id, branchId: activeBranch?.id });
         return { content: [{ type: 'text', text: 'ok' }], structuredContent: state };
       }
 
@@ -3665,7 +3763,7 @@ async function handleTool(req: CallToolRequest) {
           store.saveCampaignTasteAnchors(camp.id, markdown);
         }
         invalidateDataWarningsCache();
-        const state = buildStatePayload({ campaignId: camp?.id, branchId: activeBranch?.id });
+        const state = buildState({ campaignId: camp?.id, branchId: activeBranch?.id });
         const toast = scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
         return {
           content: [{ type: 'text', text: `saved_taste:${scope}` }],
@@ -4244,7 +4342,7 @@ async function handleTool(req: CallToolRequest) {
           rawViewCampId && store.getCampaign(rawViewCampId) ? rawViewCampId : undefined;
         const viewCampDeleted = Boolean(rawViewCampId && !viewCampId);
         const viewBranchId = viewCampId && typeof args.branchId === 'string' ? args.branchId.trim() : undefined;
-        const state = buildStatePayload({
+        const state = buildState({
           ...(viewCampId ? { campaignId: viewCampId } : {}),
           ...(viewBranchId ? { branchId: viewBranchId } : {}),
           ...(!viewCampId && (args.standby || viewCampDeleted) ? { standby: true } : {}),
@@ -4287,8 +4385,7 @@ async function handleTool(req: CallToolRequest) {
         } else if (parsed.kind === 'worldbook') {
           const wb = store.saveWorldbook(parsed.worldbook);
           toast = `已上传导入世界书：${wb.name}（${wb.entries.length} 条）`;
-          const cfg = store.getConfig();
-          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          const { campaign: camp } = resolveCampaignAndBranchForApp(args);
           if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
             store.saveCampaign({
               ...camp,
@@ -4312,8 +4409,7 @@ async function handleTool(req: CallToolRequest) {
         } else {
           const preset = store.savePreset(parsed.preset);
           store.saveConfig({ activePresetId: preset.id });
-          const cfg = store.getConfig();
-          const camp = cfg.activeCampaignId ? store.getCampaign(cfg.activeCampaignId) : null;
+          const { campaign: camp } = resolveCampaignAndBranchForApp(args);
           if (camp) {
             store.saveCampaign({ ...camp, presetId: preset.id });
           }
@@ -4321,7 +4417,7 @@ async function handleTool(req: CallToolRequest) {
         }
 
         invalidateDataWarningsCache();
-        const state = buildStatePayload({
+        const state = buildState({
           forceCatalogRefresh: true,
           ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
         });
