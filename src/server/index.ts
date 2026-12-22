@@ -1545,12 +1545,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: 'object',
         properties: {},
       },
-      _meta: {
-        'antigravity/alwaysLoad': true,
-        ui: {
-          resourceUri: TURN_BAR_URI,
-        },
-      },
+      ...(!codexHost
+        ? {
+            _meta: {
+              'antigravity/alwaysLoad': true,
+              ui: {
+                resourceUri: TURN_BAR_URI,
+              },
+            },
+          }
+        : {}),
     },
     {
       name: 'rp_commit_turn',
@@ -1668,12 +1672,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
         },
       },
-      _meta: {
-        'antigravity/alwaysLoad': true,
-        ui: {
-          resourceUri: TURN_BAR_URI,
-        },
-      },
+      ...(!codexHost
+        ? {
+            _meta: {
+              'antigravity/alwaysLoad': true,
+              ui: {
+                resourceUri: TURN_BAR_URI,
+              },
+            },
+          }
+        : {}),
     },
     {
       name: 'rp_recall_floors',

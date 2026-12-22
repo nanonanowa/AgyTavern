@@ -266,7 +266,11 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
   const input = fs.createReadStream(active.transcript, { start: active.offset, end, encoding: 'utf8' });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const prose: string[] = [];
+  const execProse: string[] = [];
+  let lastCommitExecProse: string[] | null = null;
   let sawCommitCall = false;
+  let sawExec = false;
+  const openExecCalls = new Map<string, { isCommit: boolean; prose: string[] }>();
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
@@ -295,8 +299,27 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
         }
         continue;
       }
+      if (item.type === 'custom_tool_call' && item.name === 'exec') {
+        sawExec = true;
+        const execCallId = typeof item.call_id === 'string' ? item.call_id : '';
+        const src = typeof item.input === 'string' ? item.input : '';
+        const isCommit = /(?:^|[^a-zA-Z0-9])rp_commit_turn\b/.test(src);
+        const snap = [...execProse];
+        if (execCallId) openExecCalls.set(execCallId, { isCommit, prose: snap });
+        if (isCommit) {
+          sawCommitCall = true;
+          if (snap.length > 0) lastCommitExecProse = snap;
+        }
+        continue;
+      }
+      if (item.type === 'custom_tool_call_output') {
+        if (typeof item.call_id === 'string') openExecCalls.delete(item.call_id);
+        continue;
+      }
       if (item.role === 'user') {
         prose.length = 0;
+        execProse.length = 0;
+        lastCommitExecProse = null;
         sawCommitCall = false;
         continue;
       }
@@ -311,13 +334,32 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
           sawCommitCall = false;
         }
         prose.push(text);
+        if (!lastCommitExecProse || item.phase !== 'final_answer') {
+          execProse.push(text);
+        }
       }
     }
   } finally {
     lines.close();
     input.destroy();
   }
+  if (callId) {
+    const openList = [...openExecCalls.values()];
+    const matchedExec =
+      openList.find((e) => e.isCommit) ||
+      (callId.startsWith('exec-') && openList.length === 1 ? openList[0] : undefined);
+    if (matchedExec) {
+      if (!matchedExec.prose.length && !active.prefix) {
+        throw new Error('未找到唯一的本轮正文，未归档。');
+      }
+      return (active.prefix || '') + matchedExec.prose.join('\n\n');
+    }
+  }
   if (!callId && !active.canCommit && prose.length >= 1) return prose.join('\n\n');
+  if (!callId && sawExec) {
+    const segs = lastCommitExecProse && lastCommitExecProse.length > 0 ? lastCommitExecProse : execProse;
+    if (segs.length >= 1) return (active.prefix || '') + segs.join('\n\n');
+  }
   if (!callId && prose.length === 1) return (active.prefix || '') + prose[0];
   throw new Error('未找到对应的 Codex 工具调用，未归档。');
 }

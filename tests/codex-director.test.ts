@@ -807,4 +807,116 @@ describe('Codex long sessions',()=>{
     expect(syncedFork.session?.ooc).toBe(true);
     expect(readSession(store, 'fork_child')?.campaignId).toBe(camp.id);
   }, 15000);
+
+  it('captures multi-segment prose and retries from Codex code-mode exec tool calls', async () => {
+    const mcp = await connect();
+    const camp = store.createCampaign({ name: '安科代码模式', cardId: '' });
+    const a = thread('codemode');
+    await a.submit('bind', '/rp ' + camp.id);
+    await a.submit('turn1', '开始');
+
+    // Segment 1 (title + setup before dice rolls)
+    a.append('turn1', {
+      type: 'message',
+      role: 'assistant',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: '# 【安科】第一幕\n\n骰娘请。' }],
+    });
+    // Intermediate exec call (dice roll) + output
+    a.append('turn1', {
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'call_dice_1',
+      input: 'await tools.mcp__tavern__rp_ext_call({extension:"dice",action:"roll"})',
+    });
+    a.append('turn1', {
+      type: 'custom_tool_call_output',
+      call_id: 'call_dice_1',
+      output: '1d100 = 64',
+    });
+    // Segment 2 (main story body after dice rolls)
+    a.append('turn1', {
+      type: 'message',
+      role: 'assistant',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: '上海，四月。艾琳娜推开了公司大门。' }],
+    });
+    // Open code-mode exec call invoking rp_commit_turn (Codex passes exec-<uuid> as _meta.callId)
+    a.append('turn1', {
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'call_commit_exec',
+      input: 'await tools.mcp__tavern__rp_commit_turn({summary:"入职首日"})',
+    });
+
+    const committed = await mcp.callTool({
+      name: 'rp_commit_turn',
+      _meta: {
+        threadId: 'codemode',
+        callId: 'exec-1fa3f995-a48e-4cbe-bdf6-bbad8d0be116',
+        'x-codex-turn-metadata': { thread_id: 'codemode', turn_id: 'turn1' },
+      },
+      arguments: { summary: '入职首日', options: ['继续探索'] },
+    });
+    expect(committed.isError).toBeFalsy();
+    expect(store.readAllTurns(camp.id)).toMatchObject([
+      {
+        floor: 1,
+        userMessage: '开始',
+        game: '# 【安科】第一幕\n\n骰娘请。\n\n上海，四月。艾琳娜推开了公司大门。',
+        status: { summary: '入职首日' },
+        options: ['继续探索'],
+      },
+    ]);
+    await a.stop('turn1');
+
+    // Also verify Stop recovery (finishActive) recovers multi-segment code-mode prose on uncommitted turn
+    await a.submit('turn2', '继续');
+    a.append('turn2', {
+      type: 'message',
+      role: 'assistant',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: '第二幕前奏。' }],
+    });
+    a.append('turn2', {
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'call_dice_2',
+      input: 'await tools.mcp__tavern__rp_ext_call({extension:"dice",action:"roll"})',
+    });
+    a.append('turn2', {
+      type: 'custom_tool_call_output',
+      call_id: 'call_dice_2',
+      output: '1d10 = 4',
+    });
+    a.append('turn2', {
+      type: 'message',
+      role: 'assistant',
+      phase: 'commentary',
+      content: [{ type: 'output_text', text: '第二幕正文。' }],
+    });
+    a.append('turn2', {
+      type: 'custom_tool_call',
+      name: 'exec',
+      call_id: 'call_failed_commit',
+      input: 'await tools.mcp__tavern__rp_commit_turn({summary:"失败测试"})',
+    });
+    a.append('turn2', {
+      type: 'custom_tool_call_output',
+      call_id: 'call_failed_commit',
+      output: 'Error',
+    });
+    a.append('turn2', {
+      type: 'message',
+      role: 'assistant',
+      phase: 'final_answer',
+      content: [{ type: 'output_text', text: '⚠️ 归档失败提示，不应混入待恢复正文。' }],
+    });
+    await a.stop('turn2');
+    expect(readSession(store, 'codemode')?.pending).toEqual({
+      turnId: 'turn2',
+      prompt: '继续',
+      prose: '第二幕前奏。\n\n第二幕正文。',
+    });
+  }, 15000);
 });
