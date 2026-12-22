@@ -57,6 +57,7 @@ export async function runStop(
       : undefined,
   );
   if (!captured?.streamedProse) {
+    store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
 
@@ -79,12 +80,12 @@ export async function runStop(
   ) {
     return {
       decision: 'continue',
-      reason:
-        '[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 `mcp_agy-tavern_agy-tavern_rp_commit_turn` 提交本轮元数据（按当前预设契约填写 `options`、`comment`、`location`/`timeOfDay`/`mood`/`outfit`/`summary`、`tags` 及 `panels`/`panelPatches`——已有持久化面板无变化直接省略、局部变动仅传 `panelPatches`，无需传 `game`），工具返回后仅输出单个 `✦` 结束本轮。',
+      reason: `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`,
     };
   }
 
   if (!captured.latestCommittedTurnId) {
+    store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
 
@@ -133,8 +134,9 @@ export async function runStop(
   if (!needsProseBackfill && !needsUserBackfill && !needsAmendInstrBackfill) {
     if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
       delete convState.pendingUserStepIndex;
-      store.saveHookState(hookState);
+      store.saveConversationHookState(payload.conversationId, convState);
     }
+    store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
 
@@ -188,8 +190,9 @@ export async function runStop(
 
   if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
     delete convState.pendingUserStepIndex;
-    store.saveHookState(hookState);
+    store.saveConversationHookState(payload.conversationId, convState);
   }
+  store.markConversationTurnFinished(payload.conversationId);
 
   return {};
 }

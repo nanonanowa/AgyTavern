@@ -448,6 +448,16 @@ function AgyTavernApp() {
           const beaconWindowMs = inStandby ? (isFreshMount ? 15_000 : 2_500) : 15_000;
           const minAllowedMs = manualStandbyRef.current ? manualStandbyAtRef.current : 0;
 
+          // Keep current view pinned whenever THIS conversation's inline turn-bar iframe holds an
+          // active foreground lease, so a concurrent background RP conversation NEVER hijacks the sidebar!
+          const hasPinnedForegroundLease = Boolean(
+            !inStandby &&
+              next.foregroundPresence?.source === 'lease' &&
+              next.foregroundPresence.campaignId === curView.campaignId &&
+              (!next.foregroundPresence.branchId ||
+                next.foregroundPresence.branchId === curView.branchId),
+          );
+
           // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
           if (
             next.liveTurnEvent?.updatedAt &&
@@ -456,6 +466,7 @@ function AgyTavernApp() {
             lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
             const evMs = Date.parse(next.liveTurnEvent.updatedAt);
             if (
+              !hasPinnedForegroundLease &&
               Number.isFinite(evMs) &&
               evMs >= Math.max(becameVisAt - liveWindowMs, minAllowedMs) &&
               (next.liveTurnEvent.branchId !== curView.branchId ||
@@ -478,6 +489,7 @@ function AgyTavernApp() {
             const happenedWhileVisible =
               Number.isFinite(evMs) && evMs >= Math.max(becameVisAt - 1_000, minAllowedMs);
             if (
+              !(hasPinnedForegroundLease && next.freshForkEvent.campaignId !== curView.campaignId) &&
               (isFreshFrame || happenedWhileVisible) &&
               (next.freshForkEvent.branchId !== curView.branchId ||
                 next.freshForkEvent.campaignId !== curView.campaignId)
