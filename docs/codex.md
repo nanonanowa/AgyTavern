@@ -1,8 +1,8 @@
 # Codex 适配说明与配置
 
-本分支将 AgyTavern 的核心游玩、阅读与工坊能力适配到 Codex（复用现有剧情引擎、资产格式、世界书、扩展、持久化面板与 React 阅读器，保持 Antigravity 端兼容）。
+AgyTavern 已将核心游玩、阅读与工坊能力适配到 Codex（复用现有剧情引擎、资产格式、世界书、扩展、持久化面板与 React 阅读器，并完全保持 Antigravity 端兼容）。
 
-- **Director（游玩入口）**：线程绑定、延迟注卡、完整启用预设与世界书、同线程 OOC、正文自动归档、整楼/局部修订、持久面板与增量补丁、扩展与跑团骰子、`/continue` 断点续传、6 维压缩后无损重注、原生 Fork / Revert 楼层与变量同步，以及按线程隔离的本地浏览器 Reader。
+- **Director（游玩入口）**：线程绑定、延迟注卡、完整启用预设与世界书、同线程 OOC、正文自动归档（兼容直调工具与 Astra code-mode `exec` 多段正文）、整楼/局部修订、持久面板与增量补丁、扩展与跑团骰子、`/continue` 断点续传、6 维压缩后无损重注、原生 Fork / Revert 楼层与变量同步，以及原生 Codex MCP App 侧边栏阅读器（保留本地浏览器回退）。
 - **Editor（工坊入口）**：独立改卡项目，自动载入当前启用预设与 Taste，支持 `/rp-preset` 切换，保留 Codex 原生文件/终端/Git 能力，并开放 6 个只读酒馆 MCP 工具（可回查 Codex 历史 OOC 讨论、检索世界书、列分支直跳链接、做数据体检），禁止写入剧情楼。
 
 两个入口可指向同一个包含 `data/` 的工作区目录。首轮验证建议先用隔离测试目录，避免让 Antigravity 与 Codex 同时写入同一个剧目。
@@ -30,6 +30,7 @@ node scripts/codex-config.mjs editor /path/to/workspace
   - Hooks：`SessionStart`、`UserPromptSubmit`（附带 `additionalContextLimit = 0`）。文件工具、终端与 Git 权限沿用项目设置。
   - 可按需将 `plugin/skills/` 下的工坊技能（`port-preset`、`port-card`、`migrate-chat`、`export-novel`、`extract-taste`、`rp-preset`）软链到工坊项目的 `.agents/skills/` 中使用。
 - 两个入口必须分别合并到各自项目，避免全局加载、重复注册同名服务或在同一项目叠加两套 Hook。按 Codex 提示确认项目与 Hook 信任；源码或工作区路径变更后请重新生成 TOML。
+- **Docker / SSH 远程沙盒**：如果在容器内通过远程 SSH 运行 Codex Desktop，除挂载 `codex` 主二进制外，需一并挂载同目录下的 `codex-code-mode-host` 到 `/usr/local/bin/codex-code-mode-host`（`gpt-6.3-astra` 等 code-mode 模型调用所有 MCP 工具均依赖该宿主进程）。
 
 ## 游玩与命令
 
@@ -45,14 +46,14 @@ node scripts/codex-config.mjs editor /path/to/workspace
    - `/ooc on`（或 `开启`/`锁定`）：切入持久 OOC；`/ooc off`（或 `关闭`/`退出`）或 `/theater`：切回剧场；`/theater <行动>`：一步切回剧场并执行该行动；单独发 `/ooc` 查看当前模式与帮助。
    - OOC 回复的字节范围记录在运行态索引中，供工坊 `rp_recall_floors(mode: "chat")` / `/extract-taste` 回溯。
 4. **流式正文、修订与持久面板**：
-   - 剧场正文直接输出到主聊天，随后模型同轮调用 `rp_commit_turn` 仅提交元数据（选项、摘要、标签、面板与 `panelPatches`）。服务端从本轮 rollout 捕获正文，忽略模型传入的 `game` / `userMessage`，成功后只返回简短楼号回执，不回灌整份楼层数据。
+   - 剧场正文直接输出到主聊天，随后模型同轮调用 `rp_commit_turn` 仅提交元数据（选项、摘要、标签、面板与 `panelPatches`）。服务端从本轮 rollout 捕获正文（同时兼容直调 `function_call` 与 Astra code-mode `exec` 跨骰点多段正文），忽略模型传入的 `game` / `userMessage`，成功后只返回简短楼号回执，不回灌整份楼层数据。
    - 支持整楼重写（`amend: true`）与局部续改（`amend: true, amendAfterAnchor: "..."`），保留原楼号、原行动与历史版本；锚点未命中时同轮重试无需重输正文。
 5. **扩展、掷骰与断点续传**：
    - 启用 `dice` 扩展后支持 `/r`、`/roll` 本地掷骰或带行动掷骰，以及模型调用 `rp_ext_call`。
    - 生成中断（`Interrupt`）或漏调 `rp_commit_turn` 时，Reader 暂存的流式增量与 rollout 正文会被保留；发送 `/continue`（或 `/rp-continue`）即可沿用原玩家行动无缝续写或仅补交元数据。
 6. **上下文压缩与原生 Fork / Revert**：
    - 原生压缩后，通过 `SessionStart(compact)`（或 `PostCompact` 兜底）自动一次性重注完整设定、持久化面板、状态变量与最近 N 轮原文，不重放开局处理器。
-   - 原生 Fork 与 Revert 会将 Codex 保留的回合 ID 投影回原始楼层账本（在折叠修订前过滤），自动同步分支楼层、状态变量与持久面板，绝不删改旧楼层记录。
+   - 原生 Fork 在新线程打开 AgyTavern 侧栏时即通过 `thread/read` 自动发现 `forkedFromId` 并建分支绑定（无需先发首句）；同线程编辑/撤回（Revert）投影楼层与变量的同时保留当前手动切换的剧场/OOC 模式，且绝不删改旧楼层记录。
    - 发送 `/sessions`（或 `/sessions all` / `/sessions 全部`）可输出 `codex://threads/<threadId>` 直跳链接。
 
 ## 工坊使用
@@ -68,8 +69,7 @@ node scripts/codex-config.mjs editor /path/to/workspace
 - 阅读器按线程独立隔离：不改写全局 `activeCampaignId` / `activeBranchId`，选项直发前核对目标线程、分支、最新楼层 ID 与空闲状态，`/reader` 动态应用外链图床 CSP 白名单，且禁用 Antigravity 专属宿主主题包与插件自动更新。
 - 自动化验证：运行 `npm test`（包含交错提交、重试去重、修订/局部改写重试、OOC 回溯、工坊只读 MCP、断点续传、压缩重注、Fork/Revert 投影、本地 Reader HTTP 与 CSP 隔离等测试）。
 
-## 当前边界与待实机验证项
+## 当前边界
 
 - **暂未实现 Swipe 干净重抽**：按当前目标先完成现有功能对齐；利用原生 `thread/fork` 隐藏候选线程的酒馆式 Swipe 留待后续设计。
-- **Reader 载体**：默认走 Codex 原生 MCP App（`ui://agy-tavern/reader.html` + `openai/ui` 侧栏入口），同时保留 `AGY_TAVERN_READER=browser` 作为独立浏览器兜底。
-- **实机验证**：所有自动化与端到端校验基于本地 Codex 0.177.1 与模拟模型；真实 Astra 的长篇指令遵循与缓存命中率、以及 Codex Desktop 界面对自定义斜杠命令的透传表现仍需实机体验确认。
+- **Reader 与主题载体**：默认走 Codex 原生 MCP App（`ui://agy-tavern/reader.html` + `openai/ui` 侧栏入口），支持「跟随宿主」自动贴合 Codex Desktop 明暗配色，同时保留 `AGY_TAVERN_READER=browser` 作为独立浏览器兜底；Antigravity 专属宿主主题包与左侧行内 `turn-bar` 卡片在 Codex 模式下默认关闭。
