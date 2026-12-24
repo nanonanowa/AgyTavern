@@ -388,6 +388,125 @@ describe('ForegroundLeaseTracker (RP auto-detection vs + New Conversation standb
       const codingSys = String(codingRp.injectSteps?.[0]?.systemMessage.systemMessage || '');
       expect(codingSys).toContain('rp_open_reader');
       expect(codingSys).toContain('不要调用 rp_session_anchor');
+
+      // 7. Regression (Turn-1 rewind desync): if Turn 1 injects SessionStart and user interrupts/rewinds
+      // step_index back to Turn 1 (e.g. switching to OOC before resending), PreInvocation MUST re-inject
+      // the full SessionStart static bundle instead of running naked with sessionInjected=true!
+      const rewindCamp = store.createCampaign({
+        name: '星尘学院 #3',
+        cardId: cardB.id,
+        userName: '林晚',
+        userPersona: '冷静细致的新任剧目策划。',
+      });
+      const rewindConvId = 'conv-turn1-rewind';
+      const rewindTp = path.join(tmpRoot, 'rewind-turn1.jsonl');
+      const baseRpLines = [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '/rp' }),
+        JSON.stringify({ step_index: 1, type: 'SYSTEM_MESSAGE', content: '[AgyTavern · /rp 唤起指令]' }),
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '' }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', content: '已打开 AgyTavern' }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', content: '已挂载 AgyTavern 会话锚点' }),
+        JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', content: '✦' }),
+      ];
+      fs.writeFileSync(rewindTp, baseRpLines.join('\n') + '\n', 'utf8');
+      const preRewind = preBindConversationToCampaign({
+        store,
+        conversationId: rewindConvId,
+        transcriptPath: rewindTp,
+        campaignId: rewindCamp.id,
+      });
+      expect(preRewind.ok).toBe(true);
+
+      // Attempt 1 (Theater mode): Antigravity flushes step_index=6 USER_INPUT, then calls PreInvocation
+      fs.appendFileSync(
+        rewindTp,
+        JSON.stringify({ step_index: 6, type: 'USER_INPUT', content: '开始今天的新企划吧' }) + '\n',
+        'utf8',
+      );
+      const attempt1 = await runPreInvocation(
+        {
+          conversationId: rewindConvId,
+          invocationNum: 0,
+          lastUserInput: '开始今天的新企划吧',
+          transcriptPath: rewindTp,
+        },
+        tmpRoot,
+      );
+      const attempt1Sys = (attempt1.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .filter(Boolean);
+      expect(attempt1Sys.join('\n')).toContain('[AgyTavern · 当前剧目：星尘学院 #3');
+      expect(attempt1Sys.join('\n')).toContain('冷静细致的新任剧目策划');
+      expect(store.getHookState().conversations[rewindConvId]?.sessionInjected).toBe(true);
+
+      // Host writes injected SYSTEM_MESSAGE steps (7..) + partial response, then user cancels/rewinds back to step_index=6 in OOC mode!
+      attempt1Sys.forEach((msg, idx) => {
+        fs.appendFileSync(
+          rewindTp,
+          JSON.stringify({ step_index: 7 + idx, type: 'SYSTEM_MESSAGE', content: msg }) + '\n',
+          'utf8',
+        );
+      });
+      fs.appendFileSync(
+        rewindTp,
+        JSON.stringify({ step_index: 7 + attempt1Sys.length, type: 'PLANNER_RESPONSE', content: '半截被中断的草稿' }) + '\n',
+        'utf8',
+      );
+
+      // User toggles OOC mode in sidebar and retries step_index=6
+      store.saveCampaign({ ...store.getCampaign(rewindCamp.id)!, mode: 'chat' });
+      fs.appendFileSync(
+        rewindTp,
+        JSON.stringify({ step_index: 6, type: 'USER_INPUT', content: '开始今天的新企划吧' }) + '\n',
+        'utf8',
+      );
+      const attempt2AfterRewind = await runPreInvocation(
+        {
+          conversationId: rewindConvId,
+          invocationNum: 0,
+          lastUserInput: '开始今天的新企划吧',
+          transcriptPath: rewindTp,
+        },
+        tmpRoot,
+      );
+      const attempt2Sys = (attempt2AfterRewind.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .filter(Boolean);
+      expect(attempt2Sys.join('\n')).toContain('[AgyTavern · 当前剧目：星尘学院 #3');
+      expect(attempt2Sys.join('\n')).toContain('冷静细致的新任剧目策划');
+
+      // Once attempt2's SYSTEM_MESSAGE steps survive on active trajectory, Turn 2 does NOT duplicate SessionStart
+      attempt2Sys.forEach((msg, idx) => {
+        fs.appendFileSync(
+          rewindTp,
+          JSON.stringify({ step_index: 7 + idx, type: 'SYSTEM_MESSAGE', content: msg }) + '\n',
+          'utf8',
+        );
+      });
+      fs.appendFileSync(
+        rewindTp,
+        JSON.stringify({ step_index: 7 + attempt2Sys.length, type: 'PLANNER_RESPONSE', content: 'OOC 筹备讨论完毕' }) + '\n',
+        'utf8',
+      );
+      store.saveCampaign({ ...store.getCampaign(rewindCamp.id)!, mode: 'theater' });
+      fs.appendFileSync(
+        rewindTp,
+        JSON.stringify({ step_index: 8 + attempt2Sys.length, type: 'USER_INPUT', content: '开始' }) + '\n',
+        'utf8',
+      );
+      const turn2Start = await runPreInvocation(
+        {
+          conversationId: rewindConvId,
+          invocationNum: 0,
+          lastUserInput: '开始',
+          transcriptPath: rewindTp,
+        },
+        tmpRoot,
+      );
+      const turn2Joined = (turn2Start.injectSteps || [])
+        .map((s) => s.systemMessage.systemMessage)
+        .join('\n');
+      expect(turn2Joined).not.toContain('[AgyTavern · 当前剧目：星尘学院 #3');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

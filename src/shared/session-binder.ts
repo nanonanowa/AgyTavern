@@ -8,6 +8,7 @@ import {
 import { runSessionStartProcessor } from './processor.js';
 import { listAvailableExtensions } from './extensions.js';
 import { buildBranchTreeSummaries, formatBranchLabel } from './branch-engine.js';
+import { isSessionStartLostAfterRewind, readTranscriptTelemetry } from './telemetry.js';
 import type { CampaignBranch, CampaignMeta } from './types.js';
 
 export interface HookInjectStep {
@@ -230,8 +231,14 @@ export function preBindConversationToCampaign(params: {
   let reboundFromCampaignId: string | undefined;
 
   if (existing?.campaignId && existing.campaignId !== campaign.id) {
-    // Never mix two character cards into an already-injected LLM conversation!
-    if (existing.sessionInjected !== false) {
+    // Never mix two character cards into an already-injected LLM conversation
+    // (unless Turn 1 was cancelled/rewound so no SessionStart static bundle survives in active history)!
+    const existingTel = readTranscriptTelemetry(
+      transcriptPath || existing.transcriptPath,
+      convId,
+    );
+    const lostOnRewind = isSessionStartLostAfterRewind(existingTel, existing);
+    if (existing.sessionInjected !== false && !lostOnRewind) {
       return {
         ok: false,
         reason: 'already_injected',
@@ -436,6 +443,10 @@ export async function bindConversationAndBuildSessionStart(params: {
 
   if (conversationId) {
     const prevConv = store.getConversationHookState(conversationId);
+    const telAtBind = readTranscriptTelemetry(
+      transcriptPath || prevConv?.transcriptPath || targetBranch.transcriptPath,
+      conversationId,
+    );
     const injectedLoreUids: Record<string, number> = {};
     for (const k of built.constantKeys) injectedLoreUids[k] = 0;
     store.saveConversationHookState(conversationId, {
@@ -447,6 +458,7 @@ export async function bindConversationAndBuildSessionStart(params: {
       lastInjectedAt: new Date().toISOString(),
       ...(transcriptPath ? { transcriptPath } : {}),
       sessionInjected: true,
+      ...(telAtBind ? { sessionInjectedAtStepIndex: telAtBind.highestStepIndex } : {}),
       ...(prevConv?.sessionAnchored ? { sessionAnchored: true } : {}),
     });
     store.upsertCampaignSession(campaign.id, {

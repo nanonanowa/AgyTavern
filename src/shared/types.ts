@@ -487,6 +487,8 @@ export interface ConversationHookState {
    * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.
    */
   sessionInjected?: boolean;
+  /** Active transcript highestStepIndex recorded when SessionStart static bundle was injected */
+  sessionInjectedAtStepIndex?: number;
   /** True once an inline `#0` rp_session_anchor card has been mounted in this conversation */
   sessionAnchored?: boolean;
 }

@@ -9,6 +9,7 @@ import {
 import {
   inspectTranscriptForStartEligibility,
   inspectUncommittedTurnForContinue,
+  isSessionStartLostAfterRewind,
   readTranscriptTelemetry,
   sanitizeHostUserMessage,
   stripLeadingMentionsForCommand,
@@ -542,14 +543,24 @@ export async function runPreInvocation(
     ...(payload.transcriptPath ? { transcriptPath: payload.transcriptPath } : {}),
   };
 
+  let liveTelemetry = readTranscriptTelemetry(
+    payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+    payload.conversationId,
+  );
+
   // Lazy one-shot static bundle injection for conversations silently pre-bound from the right sidebar
-  // (after `/rp` mounted a `#0` anchor card): injects the latest card/preset/worldbooks/persona/greeting
-  // right before the player's first real message (whether OOC discussion or Theater Turn #1)!
-  if (convState.sessionInjected === false && startupInjectSteps.length === 0) {
+  // (after `/rp` mounted a `#0` anchor card) — AND automatic recovery if Turn 1 was interrupted/rewound
+  // in Antigravity UI so the previously injected SessionStart `<SYSTEM_MESSAGE>` chunks were truncated
+  // off the active conversation trajectory while `sessionInjected: true` remained on disk!
+  const lostSessionOnRewind = isSessionStartLostAfterRewind(liveTelemetry, convState);
+  if (
+    (convState.sessionInjected === false || lostSessionOnRewind) &&
+    startupInjectSteps.length === 0
+  ) {
     const lazyBound = await bindConversationAndBuildSessionStart({
       store,
       conversationId: payload.conversationId,
-      transcriptPath: payload.transcriptPath,
+      transcriptPath: payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
       campaignId: campaign.id,
       branchId: branch.id,
       preserveActiveConfig: true,
@@ -565,6 +576,10 @@ export async function runPreInvocation(
       }
       campaign = lazyBound.campaign;
       branch = lazyBound.branch;
+      liveTelemetry = readTranscriptTelemetry(
+        payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
+        payload.conversationId,
+      );
     }
   }
 
@@ -618,11 +633,6 @@ export async function runPreInvocation(
     (card?.scenario.length || 0) +
     archive.length +
     4000;
-
-  const liveTelemetry = readTranscriptTelemetry(
-    payload.transcriptPath || branch.transcriptPath || convState.transcriptPath,
-    payload.conversationId,
-  );
 
   // Automatic rollback on Revert / Fork (handles empty-vars floors AND uncommitted /r or rp_ext_call writes!):
   if (liveTelemetry) {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   CampaignMeta,
   CampaignSessionRecord,
+  ConversationHookState,
   HookRuntimeState,
   StoryTurn,
 } from './types.js';
@@ -16,6 +17,7 @@ export interface CommittedTurnRef {
   stepIndex: number;
 }
 
+export const SESSION_START_MARKER_PREFIX = '[AgyTavern · 当前剧目：';
 export const CHECKPOINT_REHYDRATION_MARKER = '[AgyTavern · 原生压缩后自动重注]';
 export const STANDBY_WAKEUP_MARKER = '✦ AgyTavern 待命中';
 
@@ -55,6 +57,37 @@ export interface LiveTranscriptTelemetry {
   latestCheckpointStepIndex: number;
   /** True when a completed CHECKPOINT exists with no subsequent AgyTavern rehydration step */
   needsCheckpointRehydration: boolean;
+  /** Highest step_index on the active trajectory (-1 if empty) */
+  highestStepIndex: number;
+  /** True when at least one step_index rewind/overwrite occurred in the append-only transcript */
+  hadStepRewind: boolean;
+  /** True if the raw transcript ever contained a SessionStart static bundle SYSTEM_MESSAGE */
+  everHadSessionStart: boolean;
+  /** True if the active trajectory currently retains a SessionStart static bundle SYSTEM_MESSAGE */
+  hasActiveSessionStart: boolean;
+}
+
+/**
+ * Detect whether a previously injected SessionStart static bundle was wiped out of the
+ * active conversation branch because the user cancelled, edited, or rewound Turn 1.
+ */
+export function isSessionStartLostAfterRewind(
+  tel: LiveTranscriptTelemetry | null,
+  convState?: Pick<ConversationHookState, 'sessionInjected' | 'sessionInjectedAtStepIndex'>,
+): boolean {
+  if (!tel || !convState || convState.sessionInjected === false) return false;
+  // Post-checkpoint trajectories recover via needsCheckpointRehydration instead
+  if (tel.latestCheckpointStepIndex >= 0) return false;
+  if (tel.hasActiveSessionStart) return false;
+  if (tel.everHadSessionStart) return true;
+  if (
+    tel.hadStepRewind &&
+    typeof convState.sessionInjectedAtStepIndex === 'number' &&
+    tel.highestStepIndex <= convState.sessionInjectedAtStepIndex
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface CampaignTimelineSummary {
@@ -127,11 +160,20 @@ export function readTranscriptTelemetry(
     // Reconstruct the active trajectory by rewinding overwritten step_index entries
     // (Antigravity's transcript.jsonl is append-only even when a user retries/rolls back an earlier step).
     const activeSteps: Array<Record<string, unknown>> = [];
+    let hadStepRewind = false;
+    let everHadSessionStart = false;
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
         const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (
+          obj.type === 'SYSTEM_MESSAGE' &&
+          typeof obj.content === 'string' &&
+          obj.content.includes(SESSION_START_MARKER_PREFIX)
+        ) {
+          everHadSessionStart = true;
+        }
         if (typeof obj.step_index === 'number') {
           while (
             activeSteps.length > 0 &&
@@ -139,6 +181,7 @@ export function readTranscriptTelemetry(
             (activeSteps[activeSteps.length - 1].step_index as number) >= obj.step_index
           ) {
             activeSteps.pop();
+            hadStepRewind = true;
           }
         }
         activeSteps.push(obj);
@@ -153,6 +196,8 @@ export function readTranscriptTelemetry(
     let lastCacheReadTokens = 0;
     let lastOutputTokens = 0;
     let lastPlannerStepIndex = -1;
+    let highestStepIndex = -1;
+    let hasActiveSessionStart = false;
     let model = '';
     let hasResponse = false;
     let checkpointCount = 0;
@@ -164,6 +209,7 @@ export function readTranscriptTelemetry(
     for (let i = 0; i < activeSteps.length; i++) {
       const obj = activeSteps[i];
       const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : i;
+      if (stepIdx > highestStepIndex) highestStepIndex = stepIdx;
       if (typeof obj.type === 'string') {
         lastRecordType = obj.type;
       }
@@ -177,12 +223,13 @@ export function readTranscriptTelemetry(
           const out = typeof obj.output_tokens === 'number' ? obj.output_tokens : 0;
           if (out > 0) lastCheckpointOutputTokens = out;
         }
-      } else if (
-        obj.type === 'SYSTEM_MESSAGE' &&
-        typeof obj.content === 'string' &&
-        obj.content.includes(CHECKPOINT_REHYDRATION_MARKER)
-      ) {
-        lastRehydrationStepIndex = stepIdx;
+      } else if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
+        if (obj.content.includes(SESSION_START_MARKER_PREFIX)) {
+          hasActiveSessionStart = true;
+        }
+        if (obj.content.includes(CHECKPOINT_REHYDRATION_MARKER)) {
+          lastRehydrationStepIndex = stepIdx;
+        }
       } else if (obj.type === 'PLANNER_RESPONSE') {
         const inp = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;
         const cache = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : 0;
@@ -244,6 +291,10 @@ export function readTranscriptTelemetry(
       checkpointCount,
       latestCheckpointStepIndex,
       needsCheckpointRehydration,
+      highestStepIndex,
+      hadStepRewind,
+      everHadSessionStart,
+      hasActiveSessionStart,
     };
   } catch {
     return null;
