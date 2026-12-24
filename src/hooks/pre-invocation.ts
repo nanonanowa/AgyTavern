@@ -666,7 +666,10 @@ export async function runPreInvocation(
     const tasteAnchors =
       campaign.injectTasteAnchors === false
         ? ''
-        : store.getEffectiveTasteAnchors(campaign.id);
+        : store.getEffectiveTasteAnchors(campaign.id, {
+            cardId: card?.id || campaign.cardId,
+            presetId: preset?.id || campaign.presetId || store.getConfig().activePresetId,
+          });
     const rehydration = buildPostCheckpointRehydrationSections({
       campaign,
       card,

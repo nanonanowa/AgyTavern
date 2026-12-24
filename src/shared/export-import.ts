@@ -731,6 +731,8 @@ export interface AgyCampaignBundle {
   turnsByArc: Record<string, StoryTurn[]>;
   varsByBranch: Record<string, Record<string, unknown>>;
   tasteAnchors?: string;
+  cardTasteAnchors?: string;
+  cardPresetTasteAnchors?: Record<string, string>;
   card?: CharacterCardData | null;
   worldbooks?: WorldbookData[];
   preset?: PresetProfile | null;
@@ -758,6 +760,13 @@ export function exportCampaignBundle(store: TavernStore, campaignId: string): Ag
   const preset = campaign.presetId ? store.getPreset(campaign.presetId) : null;
   const cleanPreset = preset ? (({ sourcePath: _s, ...rest }) => rest)(preset) : null;
 
+  const cardTasteAnchors = card ? store.getCardTasteAnchors(card.id) || undefined : undefined;
+  const cardPresetEntries = card ? store.listCardPresetTasteAnchors(card.id) : [];
+  const cardPresetTasteAnchors =
+    cardPresetEntries.length > 0
+      ? Object.fromEntries(cardPresetEntries.map((item) => [item.presetId, item.content]))
+      : undefined;
+
   return {
     format: 'agytavern_campaign_bundle_v1',
     exportedAt: new Date().toISOString(),
@@ -766,6 +775,8 @@ export function exportCampaignBundle(store: TavernStore, campaignId: string): Ag
     turnsByArc,
     varsByBranch,
     tasteAnchors: store.getCampaignTasteAnchors(campaign.id) || undefined,
+    ...(cardTasteAnchors ? { cardTasteAnchors } : {}),
+    ...(cardPresetTasteAnchors ? { cardPresetTasteAnchors } : {}),
     card: cleanCard,
     worldbooks,
     preset: cleanPreset,
@@ -779,6 +790,17 @@ export function importCampaignBundle(
   if (bundle.card && bundle.card.name) {
     if (!store.getCard(bundle.card.id)) {
       store.saveCard(bundle.card);
+    }
+    const targetCardId = sanitizeId(bundle.card.id || bundle.card.name, 'card');
+    if (bundle.cardTasteAnchors?.trim() && !store.getCardTasteAnchors(targetCardId)) {
+      store.saveCardTasteAnchors(targetCardId, bundle.cardTasteAnchors);
+    }
+    if (bundle.cardPresetTasteAnchors && typeof bundle.cardPresetTasteAnchors === 'object') {
+      for (const [pid, content] of Object.entries(bundle.cardPresetTasteAnchors)) {
+        if (typeof content === 'string' && content.trim() && !store.getCardPresetTasteAnchors(targetCardId, pid)) {
+          store.saveCardPresetTasteAnchors(targetCardId, pid, content);
+        }
+      }
     }
   }
   for (const wb of bundle.worldbooks || []) {

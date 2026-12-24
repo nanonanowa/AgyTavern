@@ -767,9 +767,13 @@ export interface CampaignRadarIndex {
   };
   tasteAnchors: {
     enabled: boolean;
-    campaignCharCount: number;
     globalCharCount: number;
+    cardCharCount: number;
+    cardPresetCharCount: number;
+    campaignCharCount: number;
     totalCharCount: number;
+    cardId?: string;
+    presetId?: string;
   };
   varsKeys: string[];
   integrityIssues: DataIntegrityIssue[];
@@ -795,16 +799,6 @@ function shortExcerpt(turn: StoryTurn, maxLen = 60): string {
     .trim();
   if (src.length <= maxLen) return src;
   return src.slice(0, Math.max(1, maxLen - 1)) + '…';
-}
-
-function readOptionalTextLength(store: TavernStore, targetPath: string): number {
-  try {
-    const safe = store.assertInDataDir(targetPath);
-    if (!fs.existsSync(safe)) return 0;
-    return fs.readFileSync(safe, 'utf8').trim().length;
-  } catch {
-    return 0;
-  }
 }
 
 /**
@@ -925,21 +919,25 @@ export function buildCampaignRadarIndex(
     draftCharCount: draftText.length,
   };
 
-  // Taste anchors (campaign + global)
-  const safeCampId = sanitizeId(meta.id, 'camp');
-  const campaignTasteLen = readOptionalTextLength(
-    store,
-    path.join(store.dataDir, 'campaigns', safeCampId, 'taste-anchors.md'),
-  );
-  const globalTasteLen = readOptionalTextLength(
-    store,
-    path.join(store.dataDir, 'taste-anchors.md'),
-  );
+  // Taste anchors (4 layers: global + card + card×preset + campaign)
+  const resolvedTaste = store.resolveEffectiveTasteAnchors({
+    campaignId: meta.id,
+    cardId: meta.cardId,
+    presetId: meta.presetId || store.getConfig().activePresetId,
+  });
+  const globalTasteLen = resolvedTaste.global.length;
+  const cardTasteLen = resolvedTaste.card.length;
+  const cardPresetTasteLen = resolvedTaste.cardPreset.length;
+  const campaignTasteLen = resolvedTaste.campaign.length;
   const tasteAnchors = {
     enabled: meta.injectTasteAnchors !== false,
-    campaignCharCount: campaignTasteLen,
     globalCharCount: globalTasteLen,
-    totalCharCount: campaignTasteLen + globalTasteLen,
+    cardCharCount: cardTasteLen,
+    cardPresetCharCount: cardPresetTasteLen,
+    campaignCharCount: campaignTasteLen,
+    totalCharCount: globalTasteLen + cardTasteLen + cardPresetTasteLen + campaignTasteLen,
+    ...(resolvedTaste.cardId ? { cardId: resolvedTaste.cardId } : {}),
+    ...(resolvedTaste.presetId ? { presetId: resolvedTaste.presetId } : {}),
   };
 
   // Vars keys
@@ -1003,7 +1001,7 @@ export function buildCampaignRadarIndex(
     md.push(`  - Headings: ${archive.headings.join(' | ')}`);
   }
   md.push(
-    `- **Taste Anchors**: ${tasteAnchors.totalCharCount} chars (campaign=${tasteAnchors.campaignCharCount}, global=${tasteAnchors.globalCharCount}, inject=${tasteAnchors.enabled ? 'on' : 'off'})`,
+    `- **Taste Anchors**: ${tasteAnchors.totalCharCount} chars (global=${tasteAnchors.globalCharCount}, card=${tasteAnchors.cardCharCount}, card×preset=${tasteAnchors.cardPresetCharCount}, campaign=${tasteAnchors.campaignCharCount}, inject=${tasteAnchors.enabled ? 'on' : 'off'})`,
   );
   md.push(
     `- **Campaign Vars**: ${varsKeys.length > 0 ? varsKeys.map((k) => `\`${k}\``).join(', ') : '_none_'}`,

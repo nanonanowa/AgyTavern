@@ -34,6 +34,18 @@ import type {
 
 export type AssetKind = 'card' | 'worldbook' | 'preset';
 
+export type TasteAnchorScope = 'global' | 'card' | 'card_preset' | 'campaign';
+
+export interface ResolvedTasteAnchors {
+  global: string;
+  card: string;
+  cardPreset: string;
+  campaign: string;
+  cardId: string;
+  presetId: string;
+  merged: string;
+}
+
 export interface SaveAssetOptions {
   /** Auto-commit changes to the asset's standalone .git repo (default: true). Pass false to leave dirty for diff review. */
   autoCommit?: boolean;
@@ -1546,7 +1558,33 @@ export class TavernStore {
     }
   }
 
-  // ---- Taste Anchors ----
+  // ---- Taste Anchors (4 layers: global -> card -> card×preset -> campaign) ----
+  private normalizeTasteAssetId(rawId: string | undefined, fallback: 'card' | 'preset'): string | null {
+    const trimmed = String(rawId || '').trim();
+    if (!trimmed || /[\\/]|\.\./.test(trimmed)) return null;
+    return sanitizeId(trimmed, fallback);
+  }
+
+  public cardTasteAnchorsPath(cardId: string): string {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    if (!safeCardId) throw new Error('Invalid cardId for taste anchors');
+    const dir = this.cardDir(safeCardId);
+    const fp = this.assertInDataDir(path.join(dir, 'taste-anchors.md'));
+    if (!isPathInside(dir, fp)) throw new Error('Card taste anchors path escapes card directory');
+    return fp;
+  }
+
+  public cardPresetTasteAnchorsPath(cardId: string, presetId: string): string {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    const safePresetId = this.normalizeTasteAssetId(presetId, 'preset');
+    if (!safeCardId) throw new Error('Invalid cardId for card×preset taste anchors');
+    if (!safePresetId) throw new Error('Invalid presetId for card×preset taste anchors');
+    const dir = this.cardDir(safeCardId);
+    const fp = this.assertInDataDir(path.join(dir, 'taste-by-preset', `${safePresetId}.md`));
+    if (!isPathInside(dir, fp)) throw new Error('Card×preset taste path escapes card directory');
+    return fp;
+  }
+
   getGlobalTasteAnchors(): string {
     const fp = this.assertInDataDir(path.join(this.dataDir, 'taste-anchors.md'));
     return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
@@ -1556,6 +1594,115 @@ export class TavernStore {
     const fp = this.assertInDataDir(path.join(this.dataDir, 'taste-anchors.md'));
     const clean = String(markdown || '').trim();
     this.writeFileAtomic(fp, clean ? `${clean}\n` : '');
+  }
+
+  getCardTasteAnchors(cardId: string): string {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    if (!safeCardId) return '';
+    const fp = this.cardTasteAnchorsPath(safeCardId);
+    return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveCardTasteAnchors(cardId: string, markdown: string, options?: SaveAssetOptions): void {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    if (!safeCardId) {
+      throw new Error('cardId is required');
+    }
+    const dir = this.cardDir(safeCardId);
+    if (!fs.existsSync(path.join(dir, 'meta.json'))) {
+      throw new Error(`未找到角色卡：${cardId}`);
+    }
+    const fp = this.cardTasteAnchorsPath(safeCardId);
+    const clean = String(markdown || '').trim();
+    if (clean) {
+      this.writeFileAtomic(fp, `${clean}\n`);
+    } else if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+    }
+    if (options?.autoCommit !== false) {
+      commitAssetRepo(
+        dir,
+        options?.commitMessage ||
+          (clean ? 'taste: update card taste anchors' : 'taste: clear card taste anchors'),
+      );
+    }
+  }
+
+  getCardPresetTasteAnchors(cardId: string, presetId: string): string {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    const safePresetId = this.normalizeTasteAssetId(presetId, 'preset');
+    if (!safeCardId || !safePresetId) return '';
+    const fp = this.cardPresetTasteAnchorsPath(safeCardId, safePresetId);
+    return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveCardPresetTasteAnchors(
+    cardId: string,
+    presetId: string,
+    markdown: string,
+    options?: SaveAssetOptions,
+  ): void {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    const safePresetId = this.normalizeTasteAssetId(presetId, 'preset');
+    if (!safeCardId) {
+      throw new Error('cardId is required');
+    }
+    if (!safePresetId) {
+      throw new Error('presetId is required');
+    }
+    const dir = this.cardDir(safeCardId);
+    if (!fs.existsSync(path.join(dir, 'meta.json'))) {
+      throw new Error(`未找到角色卡：${cardId}`);
+    }
+    const fp = this.cardPresetTasteAnchorsPath(safeCardId, safePresetId);
+    const subDir = path.dirname(fp);
+    const clean = String(markdown || '').trim();
+    if (clean) {
+      this.writeFileAtomic(fp, `${clean}\n`);
+    } else {
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      if (fs.existsSync(subDir)) {
+        try {
+          if (fs.readdirSync(subDir).length === 0) fs.rmdirSync(subDir);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (options?.autoCommit !== false) {
+      commitAssetRepo(
+        dir,
+        options?.commitMessage ||
+          (clean
+            ? `taste: update card×preset taste anchors (${safePresetId})`
+            : `taste: clear card×preset taste anchors (${safePresetId})`),
+      );
+    }
+  }
+
+  listCardPresetTasteAnchors(cardId: string): Array<{ presetId: string; content: string }> {
+    const safeCardId = this.normalizeTasteAssetId(cardId, 'card');
+    if (!safeCardId) return [];
+    const subDir = this.assertInDataDir(path.join(this.cardDir(safeCardId), 'taste-by-preset'));
+    if (!fs.existsSync(subDir)) return [];
+    const out: Array<{ presetId: string; content: string }> = [];
+    try {
+      const files = fs
+        .readdirSync(subDir)
+        .filter((f) => f.endsWith('.md'))
+        .sort((a, b) => a.localeCompare(b));
+      for (const f of files) {
+        const fp = this.assertInDataDir(path.join(subDir, f));
+        if (!isPathInside(subDir, fp)) continue;
+        const content = fs.readFileSync(fp, 'utf8').trim();
+        if (content) {
+          out.push({ presetId: f.slice(0, -3), content });
+        }
+      }
+    } catch {
+      // ignore transient read errors
+    }
+    return out;
   }
 
   getCampaignTasteAnchors(campaignId: string): string {
@@ -1573,13 +1720,72 @@ export class TavernStore {
     this.writeFileAtomic(fp, clean ? `${clean}\n` : '');
   }
 
-  getEffectiveTasteAnchors(campaignId: string): string {
+  resolveEffectiveTasteAnchors(params: {
+    campaignId?: string;
+    cardId?: string;
+    presetId?: string;
+  } = {}): ResolvedTasteAnchors {
+    const camp = params.campaignId ? this.getCampaign(params.campaignId) : null;
+    const cardId = String(params.cardId !== undefined ? params.cardId : camp?.cardId || '').trim();
+    const presetId = String(
+      params.presetId !== undefined
+        ? params.presetId
+        : camp?.presetId || this.getConfig().activePresetId || '',
+    ).trim();
+
     const globalText = this.getGlobalTasteAnchors().trim();
-    const campaignText = campaignId ? this.getCampaignTasteAnchors(campaignId).trim() : '';
-    if (globalText && campaignText) {
-      return `### 全局写作 Taste 锚点\n${globalText}\n\n### 本局专属 Taste 锚点\n${campaignText}`;
+    const cardText = cardId ? this.getCardTasteAnchors(cardId).trim() : '';
+    const cardPresetText =
+      cardId && presetId ? this.getCardPresetTasteAnchors(cardId, presetId).trim() : '';
+    const campaignText = params.campaignId
+      ? this.getCampaignTasteAnchors(params.campaignId).trim()
+      : '';
+
+    const layers: Array<{ raw: string; labeled: string }> = [];
+    if (globalText) {
+      layers.push({ raw: globalText, labeled: `### 全局写作 Taste 锚点\n${globalText}` });
     }
-    return globalText || campaignText;
+    if (cardText) {
+      layers.push({ raw: cardText, labeled: `### 角色卡专属 Taste 锚点\n${cardText}` });
+    }
+    if (cardPresetText) {
+      layers.push({
+        raw: cardPresetText,
+        labeled: `### 角色卡 × 预设特调 Taste 锚点\n${cardPresetText}`,
+      });
+    }
+    if (campaignText) {
+      layers.push({ raw: campaignText, labeled: `### 本局专属 Taste 锚点\n${campaignText}` });
+    }
+
+    const merged =
+      layers.length === 0
+        ? ''
+        : layers.length === 1
+          ? layers[0].raw
+          : '> 以下多层锚点按「全局 → 角色卡 → 角色卡 × 预设 → 本局专属」由泛到专排列；若上下层规则存在冲突，一律以后者（更具体层级）为准。\n\n' +
+            layers.map((l) => l.labeled).join('\n\n');
+
+    return {
+      global: globalText,
+      card: cardText,
+      cardPreset: cardPresetText,
+      campaign: campaignText,
+      cardId,
+      presetId,
+      merged,
+    };
+  }
+
+  getEffectiveTasteAnchors(
+    campaignId: string,
+    opts?: { cardId?: string; presetId?: string },
+  ): string {
+    return this.resolveEffectiveTasteAnchors({
+      campaignId,
+      cardId: opts?.cardId,
+      presetId: opts?.presetId,
+    }).merged;
   }
 
   // ---- Campaign Session Timeline Registry ----

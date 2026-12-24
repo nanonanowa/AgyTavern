@@ -454,7 +454,14 @@ export interface StudioState {
   archiveSnapshots?: ArchiveSnapshotInfo[];
   tasteAnchors?: {
     global: string;
+    card?: string;
+    cardPreset?: string;
     campaign: string;
+    cardId?: string;
+    cardName?: string;
+    presetId?: string;
+    presetName?: string;
+    cardPresetMap?: Record<string, string>;
   };
   dataWarnings?: DataWarningItem[];
   archivedTotalCount?: number;

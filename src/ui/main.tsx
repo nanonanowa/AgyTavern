@@ -646,6 +646,14 @@ function AgyTavernApp() {
         personas: (next.personas || []).map((p) => `${p.id}:${p.updatedAt}`).join(','),
         archiveSnapshots: next.archiveSnapshots?.length || 0,
         tasteGlobal: next.tasteAnchors?.global?.length || 0,
+        tasteCard: next.tasteAnchors?.card?.length || 0,
+        tasteCardPreset: next.tasteAnchors?.cardPreset?.length || 0,
+        tasteCardId: next.tasteAnchors?.cardId || '',
+        tastePresetId: next.tasteAnchors?.presetId || '',
+        tasteCardPresetMapSig: Object.entries(next.tasteAnchors?.cardPresetMap || {})
+          .map(([k, v]) => `${k}:${v.length}`)
+          .sort()
+          .join(','),
         tasteCamp: next.tasteAnchors?.campaign?.length || 0,
         dataWarnings: next.dataWarnings?.length || 0,
         themePreset: next.config?.themePreset || 'auto',

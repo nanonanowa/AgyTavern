@@ -1072,9 +1072,22 @@ function buildStatePayload(
     ? store.getHandoffTail(activeCampaign.id, activeBranch?.id)
     : [];
   const personas = store.listPersonas();
+  const tasteCardId = activeCard?.id || '';
+  const tastePresetId = activePreset?.id || '';
+  const cardPresetEntries = tasteCardId ? store.listCardPresetTasteAnchors(tasteCardId) : [];
+  const cardPresetMap: Record<string, string> = Object.fromEntries(
+    cardPresetEntries.map((item) => [item.presetId, item.content]),
+  );
   const tasteAnchors = {
     global: store.getGlobalTasteAnchors(),
+    card: tasteCardId ? store.getCardTasteAnchors(tasteCardId) : '',
+    cardPreset: tasteCardId && tastePresetId ? cardPresetMap[tastePresetId] || '' : '',
     campaign: activeCampaign ? store.getCampaignTasteAnchors(activeCampaign.id) : '',
+    ...(tasteCardId ? { cardId: tasteCardId, cardName: activeCard?.name || tasteCardId } : {}),
+    ...(tastePresetId
+      ? { presetId: tastePresetId, presetName: activePreset?.name || tastePresetId }
+      : {}),
+    cardPresetMap,
   };
 
   const staticChars =
@@ -4051,18 +4064,46 @@ async function handleTool(req: CallToolRequest) {
       }
 
       case 'rp_app_save_taste': {
-        const scope = args.scope === 'global' ? 'global' : 'campaign';
+        const rawScope = String(args.scope || 'campaign').trim();
+        const scope =
+          rawScope === 'global' ||
+          rawScope === 'card' ||
+          rawScope === 'card_preset' ||
+          rawScope === 'campaign'
+            ? rawScope
+            : 'campaign';
         const markdown = String(args.markdown ?? '');
         const { campaign: camp, branch: activeBranch } = resolveCampaignAndBranchForApp(args);
+        const cfg = store.getConfig();
         if (scope === 'global') {
           store.saveGlobalTasteAnchors(markdown);
+        } else if (scope === 'card') {
+          const targetCardId = String(args.cardId || camp?.cardId || '').trim();
+          if (!targetCardId) throw new Error('当前剧目未绑定角色卡');
+          store.saveCardTasteAnchors(targetCardId, markdown);
+        } else if (scope === 'card_preset') {
+          const targetCardId = String(args.cardId || camp?.cardId || '').trim();
+          const targetPresetId = String(
+            args.presetId || camp?.presetId || cfg.activePresetId || '',
+          ).trim();
+          if (!targetCardId) throw new Error('当前剧目未绑定角色卡');
+          if (!targetPresetId) throw new Error('未指定目标预设');
+          store.saveCardPresetTasteAnchors(targetCardId, targetPresetId, markdown);
         } else {
           if (!camp) throw new Error('尚无激活剧目');
           store.saveCampaignTasteAnchors(camp.id, markdown);
         }
+        bumpStateMutationNonce();
         invalidateDataWarningsCache();
         const state = buildState({ campaignId: camp?.id, branchId: activeBranch?.id });
-        const toast = scope === 'global' ? '已保存全局口味锚点' : '已保存本剧目口味锚点';
+        const toast =
+          scope === 'global'
+            ? '已保存全局口味锚点'
+            : scope === 'card'
+              ? '已保存角色卡口味锚点'
+              : scope === 'card_preset'
+                ? '已保存「角色卡 × 预设」口味锚点'
+                : '已保存本剧目口味锚点';
         return {
           content: [{ type: 'text', text: `saved_taste:${scope}` }],
           structuredContent: { ...state, toast },

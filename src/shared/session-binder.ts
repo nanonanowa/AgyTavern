@@ -396,7 +396,12 @@ export async function bindConversationAndBuildSessionStart(params: {
   const handoffTail = store.getHandoffTail(campaign.id, branchId);
   const campaignVars = store.getCampaignVars(campaign.id, branchId);
   const tasteAnchors =
-    campaign.injectTasteAnchors === false ? '' : store.getEffectiveTasteAnchors(campaign.id);
+    campaign.injectTasteAnchors === false
+      ? ''
+      : store.getEffectiveTasteAnchors(campaign.id, {
+          cardId: card?.id || campaign.cardId,
+          presetId: preset?.id || campaign.presetId || cfg.activePresetId,
+        });
 
   const built = buildSessionStartSections({
     campaign,

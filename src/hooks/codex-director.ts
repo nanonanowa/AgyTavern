@@ -46,7 +46,13 @@ function startup(store: TavernStore, session: CodexSession, common: ReturnType<t
     archiveMarkdown:store.getArchive(campaign.id,branch.id),
     handoffTail:store.getHandoffTail(campaign.id,branch.id),
     campaignVars:store.getCampaignVars(campaign.id,branch.id),
-    tasteAnchors:campaign.injectTasteAnchors === false ? '' : store.getEffectiveTasteAnchors(campaign.id),
+    tasteAnchors:
+      campaign.injectTasteAnchors === false
+        ? ''
+        : store.getEffectiveTasteAnchors(campaign.id, {
+            cardId: common.card?.id || campaign.cardId,
+            presetId: common.preset?.id || campaign.presetId || store.getConfig().activePresetId,
+          }),
   };
   return session.rehydrate
     ? buildPostCheckpointRehydrationSections({...input,checkpointStepIndex:session.turnCount})

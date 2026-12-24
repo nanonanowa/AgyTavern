@@ -1,21 +1,25 @@
 ---
 name: extract-taste
 description: >-
-  从真实剧目楼层（特别是 ⭐ 收藏高光楼层与 OOC 讨论记录）中提炼具体、可落地的审美与文风锚点（Taste Anchors：正范例、负反例、节奏与语气规则），持久化写入 data/campaigns/<id>/taste-anchors.md 或全局 data/taste-anchors.md，避免空泛套话。触发词：/extract-taste、提炼Taste、提取文风偏好、总结审美锚点。
+  从真实剧目楼层（特别是 ⭐ 收藏高光楼层与 OOC 讨论记录）中提炼具体、可落地的审美与文风锚点（Taste Anchors：正范例、负反例、节奏与语气规则），按「全局 → 角色卡 → 角色卡×预设 → 本剧目」4 层作用域持久化写入对应 taste-anchors.md，避免空泛套话。触发词：/extract-taste、提炼Taste、提取文风偏好、总结审美锚点。
 ---
 
 # 审美与文风锚点提炼 (`/extract-taste`)
 
 本技能供 `rp-studio-editor` 使用：通过分析剧目中**真实写得好的高光楼层**与**OOC 复盘/纠偏记录**，提炼出具体、可验证、可直接指导 `rp-director` 落笔的 **Taste 锚点（Taste Anchors）**，并写入静态配置文件，在后续新会话的 `SessionStart` 阶段自动注入（保前缀缓存）。
 
-## 目标产物位置
+## 目标产物位置（4 层合并，由泛到专，冲突时后者优先）
 
-- **剧目专属锚点（推荐优先）**：`<workspace>/data/campaigns/<campaign_id>/taste-anchors.md`
-  - 存放与当前剧目题材、角色口吻、叙事视角、关系张力强相关的具体锚点。
-- **全局通用锚点（跨剧目复用）**：`<workspace>/data/taste-anchors.md`
-  - 仅存放用户跨所有剧目始终坚持的通用文风偏好与绝对雷区。
+1. **全局通用锚点**：`<workspace>/data/taste-anchors.md`
+   - 仅存放用户跨所有角色卡与预设始终坚持的通用写作底线与绝对雷区（例如禁止二选一反问句收尾）。
+2. **角色卡级锚点（跨局复用，推荐优先用于卡题材偏好）**：`<workspace>/data/cards/<card_id>/taste-anchors.md`
+   - 存放与该角色卡题材、镜头纪律、核心人物口吻强相关的长期偏好，随角色卡独立 Git 仓库追踪，新开同张卡自动生效。
+3. **角色卡 × 预设特调锚点（模型/预设定向校准）**：`<workspace>/data/cards/<card_id>/taste-by-preset/<preset_id>.md`
+   - 存放“同一张角色卡搭配某套特定预设/模型”时的定向纠偏（例如同一张卡用 Gemini 要压煽情、用 Astra 6.3 要放开情绪与直白度），同样随角色卡独立 Git 仓库追踪。
+4. **单剧目专属锚点**：`<workspace>/data/campaigns/<campaign_id>/taste-anchors.md`
+   - 存放仅限当前这一局的临时剧情共识、阶段性节奏约定或特化偏好。
 
-> 当剧目的 `injectTasteAnchors` 开启（默认开启）时，`SessionStart` 会自动静态加载上述锚点。
+> 当剧目的 `injectTasteAnchors` 开启（默认开启）时，`SessionStart` 与压缩重注会自动按 `全局 → 角色卡 → 角色卡×预设 → 本剧目` 顺序静态合并加载。
 
 ## 提炼铁律（杜绝空话）
 
@@ -43,7 +47,7 @@ description: >-
    - **人物与信息差护栏（Character Voice & Boundaries）**：具体描述关键角色的说话节奏、防御反应与不可越界的信息差红线。
 
 4. **确认、落盘与校验**：
-   - 若用户未指定作用域，先展示精炼草案并确认写入剧目级（`data/campaigns/<id>/taste-anchors.md`）还是全局级（`data/taste-anchors.md`）；若已明确指定则直接落盘。
+   - 若用户未指定作用域，先展示精炼草案并建议最合适的层级（题材通用建议写入角色卡级 `data/cards/<card_id>/taste-anchors.md`，模型/预设特调建议写入 `data/cards/<card_id>/taste-by-preset/<preset_id>.md`，仅本局有效写入 `data/campaigns/<id>/taste-anchors.md`，跨题材绝对底线写入全局 `data/taste-anchors.md`），确认后再落盘；若写入角色卡目录下，提醒保留 `git -C data/cards/<card_id> diff` 供审阅。
    - 使用 `write_file` / `edit_file` 写入目标路径，完成后调用 `rp_validate_data` 检查工作区数据完整性。
    - 告知用户：新开一条对话后，`SessionStart` 将自动静态注入最新版 `taste-anchors.md`。
 

@@ -207,8 +207,15 @@ export async function runEditorPreInvocation(
     };
   }
 
-  const tasteAnchors = targetCampaign
-    ? store.getEffectiveTasteAnchors(targetCampaign.id).trim()
+  const resolvedTaste = targetCampaign
+    ? store.resolveEffectiveTasteAnchors({
+        campaignId: targetCampaign.id,
+        cardId: targetCampaign.cardId,
+        presetId: targetPreset.id,
+      })
+    : null;
+  const tasteAnchors = resolvedTaste
+    ? resolvedTaste.merged.trim()
     : store.getGlobalTasteAnchors().trim();
 
   const bundle = buildEditorPresetBundle({
@@ -220,8 +227,13 @@ export async function runEditorPreInvocation(
   });
 
   const summaryBits = [`**${targetPreset.name}**（${bundle.enabledModuleCount} 个启用模块`];
-  if (targetCampaign && tasteAnchors) {
-    summaryBits.push(` + 剧目「${targetCampaign.name}」与全局 Taste 锚点`);
+  if (targetCampaign && resolvedTaste && tasteAnchors) {
+    const layerNames: string[] = [];
+    if (resolvedTaste.global) layerNames.push('全局');
+    if (resolvedTaste.card) layerNames.push('角色卡');
+    if (resolvedTaste.cardPreset) layerNames.push('卡×预设');
+    if (resolvedTaste.campaign) layerNames.push(`剧目「${targetCampaign.name}」`);
+    summaryBits.push(` + ${layerNames.join('/')} Taste 锚点`);
   } else if (tasteAnchors) {
     summaryBits.push(' + 全局 Taste 锚点');
   }

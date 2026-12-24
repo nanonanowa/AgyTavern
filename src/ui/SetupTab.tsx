@@ -896,8 +896,17 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     name: string;
     description: string;
   } | null>(null);
-  const [tasteScope, setTasteScope] = useState<'campaign' | 'global'>('campaign');
+  const [tasteScope, setTasteScope] = useState<'campaign' | 'card_preset' | 'card' | 'global'>(
+    'campaign',
+  );
   const [campaignTasteDraft, setCampaignTasteDraft] = useState(state.tasteAnchors?.campaign || '');
+  const [cardTasteDraft, setCardTasteDraft] = useState(state.tasteAnchors?.card || '');
+  const [tastePresetTargetId, setTastePresetTargetId] = useState(
+    state.tasteAnchors?.presetId || state.activePreset?.id || '',
+  );
+  const [cardPresetTasteDraft, setCardPresetTasteDraft] = useState(
+    state.tasteAnchors?.cardPreset || '',
+  );
   const [globalTasteDraft, setGlobalTasteDraft] = useState(state.tasteAnchors?.global || '');
 
   // Compact list fold & expand states (branches + character cards + per-card runs)
@@ -922,6 +931,23 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   useEffect(() => {
     setCampaignTasteDraft(state.tasteAnchors?.campaign || '');
   }, [camp?.id, state.tasteAnchors?.campaign]);
+
+  useEffect(() => {
+    setCardTasteDraft(state.tasteAnchors?.card || '');
+  }, [state.tasteAnchors?.cardId, state.tasteAnchors?.card]);
+
+  useEffect(() => {
+    const nextPresetId = state.tasteAnchors?.presetId || state.activePreset?.id || '';
+    setTastePresetTargetId(nextPresetId);
+  }, [camp?.id, state.tasteAnchors?.cardId, state.tasteAnchors?.presetId, state.activePreset?.id]);
+
+  const cardPresetServerContent = tastePresetTargetId
+    ? state.tasteAnchors?.cardPresetMap?.[tastePresetTargetId] || ''
+    : state.tasteAnchors?.cardPreset || '';
+
+  useEffect(() => {
+    setCardPresetTasteDraft(cardPresetServerContent);
+  }, [state.tasteAnchors?.cardId, tastePresetTargetId, cardPresetServerContent]);
 
   useEffect(() => {
     setGlobalTasteDraft(state.tasteAnchors?.global || '');
@@ -969,11 +995,39 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     }
   };
 
-  const activeTasteDraft = tasteScope === 'campaign' ? campaignTasteDraft : globalTasteDraft;
+  const activeTasteDraft =
+    tasteScope === 'campaign'
+      ? campaignTasteDraft
+      : tasteScope === 'card'
+        ? cardTasteDraft
+        : tasteScope === 'card_preset'
+          ? cardPresetTasteDraft
+          : globalTasteDraft;
   const setActiveTasteDraft = (val: string) => {
     if (tasteScope === 'campaign') setCampaignTasteDraft(val);
+    else if (tasteScope === 'card') setCardTasteDraft(val);
+    else if (tasteScope === 'card_preset') setCardPresetTasteDraft(val);
     else setGlobalTasteDraft(val);
   };
+  const tasteCardId = state.tasteAnchors?.cardId || camp?.cardId || '';
+  const tasteCardName =
+    state.tasteAnchors?.cardName || state.activeCard?.name || tasteCardId || '未绑定角色卡';
+  const tastePresetTargetName =
+    state.presets.find((p) => p.id === tastePresetTargetId)?.name ||
+    state.tasteAnchors?.presetName ||
+    tastePresetTargetId ||
+    '未选择预设';
+  const cardPresetMap = state.tasteAnchors?.cardPresetMap || {};
+  const activeTasteLayersSummary = [
+    state.tasteAnchors?.global?.trim() ? `全局(${state.tasteAnchors.global.trim().length}字)` : '',
+    state.tasteAnchors?.card?.trim() ? `角色卡(${state.tasteAnchors.card.trim().length}字)` : '',
+    state.tasteAnchors?.cardPreset?.trim()
+      ? `卡×预设(${state.tasteAnchors.cardPreset.trim().length}字)`
+      : '',
+    state.tasteAnchors?.campaign?.trim()
+      ? `本剧目(${state.tasteAnchors.campaign.trim().length}字)`
+      : '',
+  ].filter(Boolean);
 
   // Upload & Export state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -3210,31 +3264,45 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             />
           </div>
 
-          {/* Player Taste Anchors (moved here from retired manual ArchiveTab) */}
+          {/* Player Taste Anchors (4 layers: global -> card -> card×preset -> campaign) */}
           <div className="panel-section">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>🎯 玩家口味锚点（taste-anchors.md）</h3>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8, gap: 6 }}>
+              <h3 style={{ margin: 0 }}>🎯 玩家口味锚点（4 层合并）</h3>
               <div className="mode-pill" role="tablist" aria-label="口味锚点作用域">
                 <button
                   type="button"
                   className={tasteScope === 'campaign' ? 'active' : ''}
                   onClick={() => setTasteScope('campaign')}
                 >
-                  本剧目专属
+                  本剧目{state.tasteAnchors?.campaign?.trim() ? ' ●' : ''}
+                </button>
+                <button
+                  type="button"
+                  className={tasteScope === 'card_preset' ? 'active' : ''}
+                  onClick={() => setTasteScope('card_preset')}
+                >
+                  卡×预设{Object.keys(cardPresetMap).length > 0 ? ' ●' : ''}
+                </button>
+                <button
+                  type="button"
+                  className={tasteScope === 'card' ? 'active' : ''}
+                  onClick={() => setTasteScope('card')}
+                >
+                  角色卡{state.tasteAnchors?.card?.trim() ? ' ●' : ''}
                 </button>
                 <button
                   type="button"
                   className={tasteScope === 'global' ? 'active' : ''}
                   onClick={() => setTasteScope('global')}
                 >
-                  全局共用
+                  全局{state.tasteAnchors?.global?.trim() ? ' ●' : ''}
                 </button>
               </div>
             </div>
 
             <label
               className="row"
-              style={{ fontSize: 12.5, marginBottom: 10, cursor: camp ? 'pointer' : 'default' }}
+              style={{ fontSize: 12.5, marginBottom: 6, cursor: camp ? 'pointer' : 'default' }}
             >
               <input
                 type="checkbox"
@@ -3247,23 +3315,105 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   })
                 }
               />
-              <span>开局及压缩重注时自动注入（静态前缀缓存）</span>
+              <span>开局及压缩重注时自动注入（静态前缀缓存，按「全局 → 角色卡 → 卡×预设 → 本剧目」合并）</span>
             </label>
+
+            <div
+              style={{
+                fontSize: 11.5,
+                color: 'var(--text-muted)',
+                marginBottom: 8,
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <span>
+                当前局生效层：
+                {activeTasteLayersSummary.length > 0
+                  ? activeTasteLayersSummary.join(' → ')
+                  : '暂无已填写层'}
+              </span>
+            </div>
+
+            {(tasteScope === 'card' || tasteScope === 'card_preset') && (
+              <div
+                className="row"
+                style={{
+                  fontSize: 12,
+                  marginBottom: 8,
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: 'var(--surface-2, rgba(127,127,127,0.08))',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span>
+                  {tasteCardId ? (
+                    <>
+                      角色卡：<strong>{tasteCardName}</strong>
+                      {tasteScope === 'card' && (
+                        <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
+                          （随卡独立 Git 追踪，新开同卡自动带上）
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      当前剧目尚未绑定角色卡，请先选卡后再编辑卡级锚点。
+                    </span>
+                  )}
+                </span>
+                {tasteScope === 'card_preset' && tasteCardId && (
+                  <label className="row" style={{ gap: 6 }}>
+                    <span style={{ color: 'var(--text-muted)' }}>× 预设</span>
+                    <select
+                      value={tastePresetTargetId}
+                      disabled={busy || state.presets.length === 0}
+                      onChange={(e) => setTastePresetTargetId(e.target.value)}
+                      style={{ maxWidth: 220 }}
+                    >
+                      {state.presets.map((p) => {
+                        const hasSaved = Boolean(cardPresetMap[p.id]?.trim());
+                        const isCurrent = p.id === (state.tasteAnchors?.presetId || state.activePreset?.id);
+                        return (
+                          <option key={p.id} value={p.id}>
+                            {hasSaved ? '● ' : ''}
+                            {p.name}
+                            {isCurrent ? '（当前）' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
 
             <textarea
               rows={6}
+              disabled={
+                (tasteScope === 'campaign' && !camp) ||
+                ((tasteScope === 'card' || tasteScope === 'card_preset') && !tasteCardId) ||
+                (tasteScope === 'card_preset' && !tastePresetTargetId)
+              }
               value={activeTasteDraft}
               onChange={(e) => setActiveTasteDraft(e.target.value)}
               placeholder={
                 tasteScope === 'campaign'
-                  ? '记录本剧目的专属文风偏好、节奏要求、人物性格锚点与避雷项…'
-                  : '记录跨所有剧目通用的写作风格偏好、视角要求与全局禁忌…'
+                  ? '仅作用于本剧目存档的临时文风/节奏共识与剧情雷点…'
+                  : tasteScope === 'card_preset'
+                    ? `针对「${tasteCardName} × ${tastePresetTargetName}」的定向模型/预设微调（例如同一张卡跑 Astra 与跑 Gemini 的差异纠偏，冲突时覆盖角色卡与全局层）…`
+                    : tasteScope === 'card'
+                      ? `针对角色卡「${tasteCardName}」跨局复用的文风基调、镜头纪律与人物边界（随卡保存，新开同张卡自动生效）…`
+                      : '仅保留跨所有角色卡与预设通用的写作底线与全局雷区…'
               }
             />
 
             <div className="row" style={{ marginTop: 8, justifyContent: 'space-between' }}>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                提示：也可切到 <code>rp-studio-editor</code> 基于标星楼层提炼偏好。
+                提示：清空并保存可移除该层；也可切到 <code>rp-studio-editor</code> 按层提炼。
               </span>
               <div className="row">
                 {canSendMessage && camp && (
@@ -3271,22 +3421,39 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     className="btn sm"
                     disabled={busy}
                     title="让当前或编辑助手根据标星楼层提炼口味锚点"
-                    onClick={() =>
+                    onClick={() => {
+                      const scopeHint =
+                        tasteScope === 'card_preset'
+                          ? `角色卡「${tasteCardName}」× 预设「${tastePresetTargetName}」组合层（data/cards/${tasteCardId}/taste-by-preset/${tastePresetTargetId}.md）`
+                          : tasteScope === 'card'
+                            ? `角色卡「${tasteCardName}」卡级层（data/cards/${tasteCardId}/taste-anchors.md）`
+                            : tasteScope === 'global'
+                              ? '全局通用层（data/taste-anchors.md）'
+                              : `本剧目专属层（data/campaigns/${camp.id}/taste-anchors.md）`;
                       sendToChat(
-                        `/extract-taste 请结合剧目「${camp.name}」(ID: ${camp.id}) 里已标星（★）的楼层与我的近期反馈，提炼玩家口味锚点草案（文风偏好、互动节奏、人物红线），方便我审阅后保存到 taste-anchors.md。`,
-                      )
-                    }
+                        `/extract-taste 请结合剧目「${camp.name}」(ID: ${camp.id}) 里已标星（★）的楼层与我的近期 OOC 反馈，提炼玩家口味锚点草案（文风偏好、互动节奏、人物红线），目标写入：${scopeHint}，方便我审阅后保存。`,
+                      );
+                    }}
                   >
                     ✦ 提炼口味锚点
                   </button>
                 )}
                 <button
                   className="btn primary sm"
-                  disabled={busy || (tasteScope === 'campaign' && !camp)}
+                  disabled={
+                    busy ||
+                    (tasteScope === 'campaign' && !camp) ||
+                    ((tasteScope === 'card' || tasteScope === 'card_preset') && !tasteCardId) ||
+                    (tasteScope === 'card_preset' && !tastePresetTargetId)
+                  }
                   onClick={() =>
                     callTool('rp_app_save_taste', {
                       scope: tasteScope,
                       markdown: activeTasteDraft,
+                      ...(tasteScope === 'card' || tasteScope === 'card_preset'
+                        ? { cardId: tasteCardId }
+                        : {}),
+                      ...(tasteScope === 'card_preset' ? { presetId: tastePresetTargetId } : {}),
                     })
                   }
                 >
