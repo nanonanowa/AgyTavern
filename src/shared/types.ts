@@ -482,6 +482,10 @@ export interface ConversationHookState {
   lastTurnWasOoc?: boolean;
   /** Anchor step_index of an uncommitted theater turn being resumed via /continue */
   pendingUserStepIndex?: number;
+  /** Latest USER_INPUT step_index already handled by PreInvocation (guards queued-message dequeues when invocationNum > 0) */
+  lastHandledUserStepIndex?: number;
+  /** Latest USER_INPUT step_index for which Stop hook already issued an auto-commit retry */
+  lastAutoCommitRetryStepIndex?: number;
   /**
    * False when silently pre-bound from the right sidebar before the first user turn;
    * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.

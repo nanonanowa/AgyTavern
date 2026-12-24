@@ -309,4 +309,105 @@ describe('/continue quota & network interruption recovery', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('handles a queued next USER_INPUT dequeued right after a Stop auto-commit continuation (invocationNum > 0 & stale continuationActive)', async () => {
+    const { root, convId, transcriptPath, fullPath } = makeTempEnv();
+    try {
+      // Turn 1 (step 10): model wrote prose without committing -> Stop triggered `[系统自动补录]` -> model committed (step 14)
+      const turn1BeforeStop = [
+        { step_index: 10, type: 'USER_INPUT', content: '<USER_REQUEST>\n推开铁门走进去\n</USER_REQUEST>' },
+        {
+          step_index: 11,
+          type: 'PLANNER_RESPONSE',
+          content: '湿冷的海风从门缝倒灌进来，走廊尽头的油灯在阴影里摇晃着，照亮了满墙发黄的航海图与潮湿的木质楼梯。'.repeat(2),
+        },
+      ];
+      writeJsonl(transcriptPath, turn1BeforeStop);
+      writeJsonl(fullPath, turn1BeforeStop);
+
+      const pre1 = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '推开铁门走进去', transcriptPath },
+        root,
+      );
+      expect((pre1.injectSteps || []).length).toBeGreaterThan(0);
+
+      // Follow-up invocation on the SAME turn (step 10) must still be skipped!
+      const pre1Followup = await runPreInvocation(
+        { conversationId: convId, invocationNum: 1, lastUserInput: '推开铁门走进去', transcriptPath },
+        root,
+      );
+      expect(pre1Followup.injectSteps).toBeUndefined();
+
+      // Stop on Turn 1 triggers auto-commit retry and records lastAutoCommitRetryStepIndex = 10
+      const stop1 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        root,
+      );
+      expect(stop1.decision).toBe('continue');
+      expect(stop1.reason).toContain('[系统自动补录]');
+
+      // Model obeys Turn 1 retry, commits Turn 1, then user immediately queues Turn 2 (step 20) inside the SAME loop!
+      const turn2Queued = [
+        ...turn1BeforeStop,
+        { step_index: 12, type: 'SYSTEM_MESSAGE', content: stop1.reason! },
+        { step_index: 13, type: 'GENERIC', content: '✦ 第 #1 楼已归档（第 1 段） [id:turn_prev_1]' },
+        { step_index: 14, type: 'PLANNER_RESPONSE', content: '✦' },
+        { step_index: 20, type: 'USER_INPUT', content: '<USER_REQUEST>\n继续往楼上走去\n</USER_REQUEST>' },
+      ];
+      writeJsonl(transcriptPath, turn2Queued);
+      writeJsonl(fullPath, turn2Queued);
+
+      // Even though Antigravity passes invocationNum = 3 for the dequeued message, PreInvocation MUST run!
+      const pre2 = await runPreInvocation(
+        { conversationId: convId, invocationNum: 3, lastUserInput: '继续往楼上走去', transcriptPath },
+        root,
+      );
+      const pre2Text = (pre2.injectSteps || []).map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(pre2Text).toContain('[本轮锚点 · 正文流式模式（必守）]');
+
+      // Subsequent tool follow-up on Turn 2 (step 20) is once again skipped!
+      const pre2Followup = await runPreInvocation(
+        { conversationId: convId, invocationNum: 4, lastUserInput: '继续往楼上走去', transcriptPath },
+        root,
+      );
+      expect(pre2Followup.injectSteps).toBeUndefined();
+
+      // Model writes Turn 2 prose (step 21) and forgets rp_commit_turn again;
+      // host calls Stop with STALE continuationActive: true from Turn 1!
+      const turn2Uncommitted = [
+        ...turn2Queued,
+        {
+          step_index: 21,
+          type: 'PLANNER_RESPONSE',
+          content: '踏上二楼的木梯发出细碎的吱呀声，阁楼窗外的暴雨拍打着玻璃，桌面上摊开着一本没有署名的旧值班日志。'.repeat(2),
+        },
+      ];
+      writeJsonl(transcriptPath, turn2Uncommitted);
+      writeJsonl(fullPath, turn2Uncommitted);
+
+      const stop2 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stop2.decision).toBe('continue');
+      expect(stop2.reason).toContain('[系统自动补录]');
+
+      // If Turn 2 STILL fails after its own retry, Stop MUST stop (no infinite loop!)
+      const turn2StillUncommitted = [
+        ...turn2Uncommitted,
+        { step_index: 22, type: 'SYSTEM_MESSAGE', content: stop2.reason! },
+        { step_index: 23, type: 'PLANNER_RESPONSE', content: '她合上日志。' },
+      ];
+      writeJsonl(transcriptPath, turn2StillUncommitted);
+      writeJsonl(fullPath, turn2StillUncommitted);
+
+      const stop2Second = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stop2Second.decision).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

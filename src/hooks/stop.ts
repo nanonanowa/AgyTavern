@@ -71,13 +71,35 @@ export async function runStop(
     /^\/(ooc|compact|sessions|history|rp|rp-open|rp-start|port-preset|port-card|extract-taste|migrate-chat|export-novel)\b/i.test(
       cmdUserInput,
     );
+  const curUserStep = captured.latestUserStepIndex;
+  const alreadyRetriedThisTurn =
+    captured.hasAutoCommitRetry === true ||
+    (curUserStep !== undefined &&
+      convState?.lastAutoCommitRetryStepIndex !== undefined &&
+      convState.lastAutoCommitRetryStepIndex === curUserStep);
+  const continuationIsStaleFromEarlierTurn = Boolean(
+    payload.continuationActive &&
+      !alreadyRetriedThisTurn &&
+      curUserStep !== undefined &&
+      ((convState?.lastAutoCommitRetryStepIndex !== undefined &&
+        convState.lastAutoCommitRetryStepIndex < curUserStep) ||
+        captured.hasEarlierAutoCommitRetry === true),
+  );
+  const allowAutoCommitRetry =
+    !alreadyRetriedThisTurn &&
+    (!payload.continuationActive || continuationIsStaleFromEarlierTurn);
+
   if (
     !captured.latestCommittedTurnId &&
-    !payload.continuationActive &&
+    allowAutoCommitRetry &&
     expectCommit &&
     !isSlashUtility &&
     captured.streamedProse.trim().length >= 80
   ) {
+    if (payload.conversationId && convState && curUserStep !== undefined) {
+      convState.lastAutoCommitRetryStepIndex = curUserStep;
+      store.saveConversationHookState(payload.conversationId, convState);
+    }
     return {
       decision: 'continue',
       reason: `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`,

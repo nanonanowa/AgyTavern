@@ -628,6 +628,36 @@ export interface LatestTurnTranscriptCapture {
   streamedProse: string;
   latestCommittedTurnId?: string;
   hadTransitionNote?: boolean;
+  /** Exact step_index of the latest USER_INPUT in the active transcript */
+  latestUserStepIndex?: number;
+  /** True if a Stop-hook `[系统自动补录]` system message already ran AFTER the latest USER_INPUT */
+  hasAutoCommitRetry?: boolean;
+  /** True if an earlier turn (BEFORE the latest USER_INPUT) triggered `[系统自动补录]` */
+  hasEarlierAutoCommitRetry?: boolean;
+}
+
+/**
+ * Inspect the active (Revert-aware) transcript tail to find the latest USER_INPUT's
+ * `step_index` and whether any assistant/system step has already run after it.
+ */
+export function readLatestUserStepInfo(
+  transcriptPath?: string,
+  conversationId?: string,
+): { stepIndex: number; hasStepsAfter: boolean } | null {
+  const active = readActiveTranscriptRecords(transcriptPath, conversationId, false);
+  if (!active || active.activeSteps.length === 0) return null;
+  const records = active.activeSteps;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i].type === 'USER_INPUT') {
+      const stepIndex =
+        typeof records[i].step_index === 'number' ? (records[i].step_index as number) : i;
+      const hasStepsAfter = records
+        .slice(i + 1)
+        .some((r) => r.type === 'PLANNER_RESPONSE' || r.type === 'SYSTEM_MESSAGE' || r.type === 'GENERIC');
+      return { stepIndex, hasStepsAfter };
+    }
+  }
+  return null;
 }
 
 export interface UncommittedTurnInspection {
@@ -776,6 +806,31 @@ export function extractLatestTurnFromTranscript(
   }
   if (anchorUserIdx === -1) return null;
 
+  let latestUserIdx = anchorUserIdx;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i].type === 'USER_INPUT') {
+      latestUserIdx = i;
+      break;
+    }
+  }
+  const latestUserStepIndex =
+    typeof records[latestUserIdx].step_index === 'number'
+      ? (records[latestUserIdx].step_index as number)
+      : latestUserIdx;
+
+  let hasEarlierAutoCommitRetry = false;
+  for (let i = 0; i < latestUserIdx; i++) {
+    const rec = records[i];
+    if (
+      rec.type === 'SYSTEM_MESSAGE' &&
+      typeof rec.content === 'string' &&
+      rec.content.includes('[系统自动补录]')
+    ) {
+      hasEarlierAutoCommitRetry = true;
+      break;
+    }
+  }
+
   const userMessage =
     typeof records[anchorUserIdx].content === 'string'
       ? stripUserRequestTag(records[anchorUserIdx].content as string)
@@ -784,11 +839,19 @@ export function extractLatestTurnFromTranscript(
   const proseParts: string[] = [];
   let latestCommittedTurnId: string | undefined;
   let hadTransitionNote = false;
+  let hasAutoCommitRetry = false;
 
   for (let i = anchorUserIdx + 1; i < records.length; i++) {
     const rec = records[i];
     const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
-    if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+    if (
+      i > latestUserIdx &&
+      rec.type === 'SYSTEM_MESSAGE' &&
+      typeof rec.content === 'string' &&
+      rec.content.includes('[系统自动补录]')
+    ) {
+      hasAutoCommitRetry = true;
+    } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) hadTransitionNote = true;
       if (stripped.cleaned && !isBareTurnStub(stripped.cleaned)) {
@@ -805,8 +868,11 @@ export function extractLatestTurnFromTranscript(
   return {
     userMessage,
     streamedProse: stripLegacyStoryWrappers(proseParts.join('\n\n').trim()),
+    latestUserStepIndex,
     ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
     ...(hadTransitionNote ? { hadTransitionNote: true } : {}),
+    ...(hasAutoCommitRetry ? { hasAutoCommitRetry: true } : {}),
+    ...(hasEarlierAutoCommitRetry ? { hasEarlierAutoCommitRetry: true } : {}),
   };
 }
 

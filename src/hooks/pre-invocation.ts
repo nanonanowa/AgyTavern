@@ -10,6 +10,7 @@ import {
   inspectTranscriptForStartEligibility,
   inspectUncommittedTurnForContinue,
   isSessionStartLostAfterRewind,
+  readLatestUserStepInfo,
   readTranscriptTelemetry,
   sanitizeHostUserMessage,
   stripLeadingMentionsForCommand,
@@ -68,12 +69,29 @@ export async function runPreInvocation(
   injectSteps?: HookInjectStep[];
   terminationBehavior?: string;
 }> {
-  // Strictly gate on invocationNum === 0 so follow-up calls after tool results are never duplicated
+  const store = new TavernStore(workspaceRoot);
+  const latestUserInfo = readLatestUserStepInfo(payload.transcriptPath, payload.conversationId);
+  const latestUserStepIndex = latestUserInfo?.stepIndex;
+
+  // Normally gate on invocationNum === 0 so follow-up calls after tool results are never duplicated.
+  // However, if a queued next USER_INPUT was dequeued into a still-winding-down executor loop
+  // (e.g. right after a Stop-hook auto-commit continuation), Antigravity passes invocationNum > 0
+  // for the brand-new user turn — detect that via the latest USER_INPUT step_index so we still
+  // inject lore & the per-turn anchor!
   if (typeof payload.invocationNum === 'number' && payload.invocationNum > 0) {
-    return {};
+    const existingConv = payload.conversationId
+      ? store.getConversationHookState(payload.conversationId)
+      : undefined;
+    const isNewQueuedUserTurn =
+      latestUserInfo !== null &&
+      (existingConv?.lastHandledUserStepIndex !== undefined
+        ? latestUserInfo.stepIndex > existingConv.lastHandledUserStepIndex
+        : !latestUserInfo.hasStepsAfter);
+    if (!isNewQueuedUserTurn) {
+      return {};
+    }
   }
 
-  const store = new TavernStore(workspaceRoot);
   const cfg = store.getConfig();
   const state = store.getHookState();
 
@@ -117,6 +135,9 @@ export async function runPreInvocation(
         prevConv.lastTurnExpectCommit = false;
         prevConv.lastTurnWasOoc = true;
         prevConv.lastInjectedAt = nowIso;
+        if (latestUserStepIndex !== undefined) {
+          prevConv.lastHandledUserStepIndex = latestUserStepIndex;
+        }
         store.saveConversationHookState(convId, prevConv);
       }
       const { currentArcTurns, priorArcTurns } = getBranchAncestryTurns({
@@ -598,6 +619,9 @@ export async function runPreInvocation(
     convState.arcNumber = branch.arcNumber;
     convState.lastInjectedAt = new Date().toISOString();
     convState.lastTurnExpectCommit = false;
+    if (latestUserStepIndex !== undefined) {
+      convState.lastHandledUserStepIndex = latestUserStepIndex;
+    }
     if (payload.transcriptPath) {
       convState.transcriptPath = payload.transcriptPath;
     }
@@ -773,6 +797,9 @@ export async function runPreInvocation(
     convState.lastTurnExpectCommit = true;
     convState.lastTurnWasOoc = false;
     convState.pendingUserStepIndex = pending.anchorUserStepIndex;
+    if (latestUserStepIndex !== undefined) {
+      convState.lastHandledUserStepIndex = latestUserStepIndex;
+    }
     if (payload.transcriptPath) {
       convState.transcriptPath = payload.transcriptPath;
     }
@@ -977,6 +1004,15 @@ export async function runPreInvocation(
   convState.lastTurnExpectCommit = effectiveMode === 'theater' && !isSingleTurnOoc;
   convState.lastTurnWasOoc = effectiveMode === 'chat' || isSingleTurnOoc;
   delete convState.pendingUserStepIndex;
+  if (latestUserStepIndex !== undefined) {
+    convState.lastHandledUserStepIndex = latestUserStepIndex;
+    if (
+      convState.lastAutoCommitRetryStepIndex !== undefined &&
+      convState.lastAutoCommitRetryStepIndex >= latestUserStepIndex
+    ) {
+      delete convState.lastAutoCommitRetryStepIndex;
+    }
+  }
   if (payload.transcriptPath) {
     convState.transcriptPath = payload.transcriptPath;
   }
