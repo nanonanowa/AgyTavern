@@ -51,8 +51,10 @@ const {
   exportWorldbookToStJson,
   importCampaignBundle,
   importParsedStChatIntoStore,
+  normalizeNativePreset,
   parseStChatJsonl,
   parseUploadedBase64Asset,
+  saveImportedPreset,
   toStV2CardPayload,
 } = await importDist('export-import.js');
 const {
@@ -335,6 +337,9 @@ switch (cmd) {
 
     const warnings = [];
     if (parsed.kind === 'preset') {
+      if (Array.isArray(parsed.warnings) && parsed.warnings.length > 0) {
+        warnings.push({ type: 'preset_import_warnings', messages: parsed.warnings });
+      }
       const ejsMods = parsed.preset.modules.filter((m) => /<%[\s\S]*?%>/.test(m.content)).map((m) => m.name);
       const macroMods = parsed.preset.modules
         .filter((m) => /\{\{(?!user\}\}|char\}\})[^}]+\}\}/i.test(m.content))
@@ -354,7 +359,10 @@ switch (cmd) {
         : parsed.kind === 'worldbook'
           ? parsed.worldbook
           : parsed.kind === 'preset'
-            ? parsed.preset
+            ? {
+                ...parsed.preset,
+                ...(parsed.processorCode ? { processorCode: parsed.processorCode } : {}),
+              }
             : parsed.kind === 'chat'
               ? parsed.chat
               : parsed.bundle;
@@ -401,7 +409,13 @@ switch (cmd) {
         dir: path.relative(store.rootDir, store.worldbookDir(saved.id)).split(path.sep).join('/'),
       });
     } else if (kind === 'preset') {
-      const saved = store.savePreset(raw, saveOpts);
+      const fallbackName = path.basename(jsonFile, path.extname(jsonFile));
+      const normalized = normalizeNativePreset(raw, fallbackName);
+      const savedRes = saveImportedPreset(store, normalized.preset, {
+        processorCode: normalized.processorCode,
+        saveOpts,
+      });
+      const saved = savedRes.preset;
       if (flags.activate) {
         store.saveConfig({ activePresetId: saved.id });
         const activeCampId = store.getConfig().activeCampaignId;
@@ -414,11 +428,24 @@ switch (cmd) {
         id: saved.id,
         name: saved.name,
         activated: Boolean(flags.activate),
+        ...(savedRes.restoredProcessorFile
+          ? { restoredProcessorFile: savedRes.restoredProcessorFile }
+          : {}),
+        ...(savedRes.droppedProcessorFile
+          ? { droppedProcessorFile: savedRes.droppedProcessorFile }
+          : {}),
+        warnings: [...normalized.warnings, ...savedRes.warnings],
         dir: path.relative(store.rootDir, store.presetDir(saved.id)).split(path.sep).join('/'),
       });
     } else if (kind === 'bundle') {
       const res = importCampaignBundle(store, raw);
-      printJson({ ok: true, kind, campaignId: res.campaign.id, turnCount: res.turnCount });
+      printJson({
+        ok: true,
+        kind,
+        campaignId: res.campaign.id,
+        turnCount: res.turnCount,
+        warnings: res.warnings,
+      });
     } else if (kind === 'chat') {
       const res = importParsedStChatIntoStore(store, raw, {
         ...(typeof flags.card === 'string' ? { cardId: flags.card } : {}),
@@ -577,7 +604,10 @@ switch (cmd) {
     } else if (kind === 'preset-native' || kind === 'preset-st') {
       const preset = store.getPreset(id);
       if (!preset) throw new Error(`Preset not found: ${id}`);
-      const obj = kind === 'preset-st' ? exportPresetToStJson(preset) : exportPresetToNativeJson(preset);
+      const obj =
+        kind === 'preset-st'
+          ? exportPresetToStJson(preset)
+          : exportPresetToNativeJson(preset, { store });
       writeExport(`${preset.id}.${kind}.json`, JSON.stringify(obj, null, 2) + '\n');
     } else if (kind === 'bundle') {
       const bundle = exportCampaignBundle(store, id);
@@ -594,7 +624,13 @@ switch (cmd) {
         const jsonl = exportCampaignToStChatJsonl({ campaign: camp, card, turns });
         writeExport(`${camp.id}.jsonl`, jsonl);
       } else if (kind === 'campaign-md') {
-        const res = exportCampaignToMarkdown({ campaign: camp, card, turns, branchLabel: branch?.label });
+        const res = exportCampaignToMarkdown({
+          campaign: camp,
+          card,
+          turns,
+          archive: store.getArchive(camp.id, branch?.id),
+          branchLabel: branch?.label,
+        });
         writeExport(res.filename, res.markdown);
       } else if (kind === 'novel-txt' || kind === 'novel-md' || kind === 'novel-html') {
         const fmt = kind.replace('novel-', '');

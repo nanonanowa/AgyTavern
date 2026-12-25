@@ -190,6 +190,7 @@ export function resolveWorkspaceRoot(): string {
 export function resolveStDataRoot(): string | null {
   const candidates = [
     process.env.AGY_TAVERN_ST_DATA,
+    process.env.AGY_ST_DATA_DIR,
     '/mnt/st-data',
     path.resolve(resolveWorkspaceRoot(), '../SillyTavern/data/default-user'),
   ].filter((p): p is string => Boolean(p && p.trim()));
@@ -353,11 +354,24 @@ export class TavernStore {
     return readPresetDirectory(this.presetDir(id));
   }
 
-  savePreset(preset: PresetProfile, options?: SaveAssetOptions): PresetProfile {
+  savePreset(
+    preset: PresetProfile,
+    options?: SaveAssetOptions & { processorCode?: string },
+  ): PresetProfile {
     const safeId = sanitizeId(preset.id || preset.name, 'preset');
     const normalized: PresetProfile = { ...preset, id: safeId };
     const dir = this.presetDir(safeId);
     const isNew = !fs.existsSync(path.join(dir, 'meta.json'));
+    if (
+      normalized.processorFile &&
+      typeof options?.processorCode === 'string' &&
+      options.processorCode.trim().length > 0
+    ) {
+      const procPath = this.resolvePresetProcessorPath(normalized.processorFile, safeId);
+      if (procPath) {
+        this.writeFileAtomic(procPath, options.processorCode);
+      }
+    }
     writePresetDirectory(dir, normalized, (p, c) => this.writeFileAtomic(p, c));
     if (options?.autoCommit !== false) {
       const msg =
@@ -372,6 +386,18 @@ export class TavernStore {
       this.saveConfig({ activePresetId: safeId });
     }
     return normalized;
+  }
+
+  readPresetProcessorCode(preset: PresetProfile | null | undefined): string | null {
+    if (!preset?.processorFile || !preset.id) return null;
+    const procPath = this.resolvePresetProcessorPath(preset.processorFile, preset.id);
+    if (!procPath) return null;
+    try {
+      if (!fs.existsSync(procPath) || !fs.statSync(procPath).isFile()) return null;
+      return fs.readFileSync(procPath, 'utf8');
+    } catch {
+      return null;
+    }
   }
 
   deletePreset(id: string): boolean {
@@ -875,7 +901,12 @@ export class TavernStore {
         if (typeof parsed.userMessage === 'string' && /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b/i.test(parsed.userMessage)) {
           parsed.userMessage = sanitizeHostUserMessage(parsed.userMessage);
         }
-        if (typeof parsed.game === 'string' && /<\/?game\b/i.test(parsed.game)) {
+        if (
+          typeof parsed.game === 'string' &&
+          /(?:<\/?(?:game|thought|thinking|scratchpad|antThinking)\b|^\s*>\s*\[!(?:note|tip|important|warning|caution)\])/i.test(
+            parsed.game,
+          )
+        ) {
           parsed.game = stripLegacyStoryWrappers(parsed.game);
         }
         out.push(parsed);
@@ -899,6 +930,14 @@ export class TavernStore {
     const fp = this.arcFilePath(campaignId, arc);
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
     this.writeFileAtomic(fp, body);
+  }
+
+  /** Replace all stored turns for an arc atomically (used by lossless bundle restore). */
+  replaceArcTurns(campaignId: string, arc: number, turns: StoryTurn[]): void {
+    const meta = this.getCampaign(campaignId);
+    if (!meta) throw new Error(`Campaign not found: ${campaignId}`);
+    const safeArc = Math.max(1, Math.floor(Number(arc) || 1));
+    this.writeArcTurnsAtomic(campaignId, safeArc, turns);
   }
 
   appendTurn(
@@ -1216,6 +1255,37 @@ export class TavernStore {
     return normalized;
   }
 
+  /** Replace branches.json atomically (used by lossless bundle import without fabricating phantom branches). */
+  replaceBranches(campaignId: string, branches: CampaignBranch[]): CampaignBranch[] {
+    const seen = new Set<string>();
+    const normalized: CampaignBranch[] = [];
+    const now = new Date().toISOString();
+    for (const b of branches) {
+      if (!b || typeof b !== 'object') continue;
+      const safeId = sanitizeId(b.id, 'br');
+      if (seen.has(safeId)) continue;
+      seen.add(safeId);
+      const item: CampaignBranch = {
+        ...b,
+        id: safeId,
+        label: typeof b.label === 'string' && b.label.trim() ? b.label.trim() : safeId,
+        arcNumber: Math.max(1, Math.floor(Number(b.arcNumber) || 1)),
+        kind: b.kind === 'compaction' || b.kind === 'fork' ? b.kind : 'root',
+        compactionCount: Math.max(0, Math.floor(Number(b.compactionCount) || 0)),
+        createdAt: typeof b.createdAt === 'string' && b.createdAt ? b.createdAt : now,
+        updatedAt: typeof b.updatedAt === 'string' && b.updatedAt ? b.updatedAt : now,
+      };
+      normalized.push(item);
+      fs.mkdirSync(path.join(this.branchDir(campaignId, safeId), 'archive-snapshots'), {
+        recursive: true,
+      });
+    }
+    if (normalized.length > 0) {
+      this.writeJsonAtomic(this.branchesFilePath(campaignId), normalized);
+    }
+    return normalized;
+  }
+
   /** Copy starting archive & handoffTail (and optional initial vars) from parent branch into a newly created fork branch */
   seedForkBranchState(
     campaignId: string,
@@ -1257,6 +1327,17 @@ export class TavernStore {
     if (!campaignId) return '';
     const fp = this.assertInDataDir(path.join(this.resolveStateDir(campaignId, branchId), 'archive.md'));
     return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveArchive(campaignId: string, markdown: string, branchId?: string): void {
+    if (!campaignId) throw new Error('campaignId is required');
+    const fp = this.assertInDataDir(path.join(this.resolveStateDir(campaignId, branchId), 'archive.md'));
+    const clean = String(markdown || '').trim();
+    if (clean) {
+      this.writeFileAtomic(fp, `${clean}\n`);
+    } else if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+    }
   }
 
   getArchiveDraft(campaignId: string, branchId?: string): string {

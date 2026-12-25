@@ -8,6 +8,7 @@ import { runStop } from '../src/hooks/stop.js';
 import {
   extractLatestTurnFromTranscript,
   inspectUncommittedTurnForContinue,
+  stripLeakedCotBlocks,
   stripTrailingCommitTransitionNote,
 } from '../src/shared/telemetry.js';
 
@@ -406,6 +407,75 @@ describe('/continue quota & network interruption recovery', () => {
         root,
       );
       expect(stop2Second.decision).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('filters leaked pre-tool CoT scratchpad blocks without hurting legitimate split prose or dice blockquotes', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-cot-filter-'));
+    try {
+      const transcriptPath = path.join(root, 'transcript.jsonl');
+      const fullPath = path.join(root, 'transcript_full.jsonl');
+
+      const records = [
+        { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n开门迎客！\n</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          content:
+            '>[!NOTE]\n> WHOA!! `第四个雨夜新客人` rolled **10** (大成功/大失败)!!\nLet\'s IMMEDIATELY roll `1d2` right now!\n\nLet\'s call `dice.roll`!',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: {} }],
+        },
+        {
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          content:
+            '>[!note] Wait: `1d2` = 2 大失败!\n1-2. 芙宁娜\n3-4. 优香\n\nLet\'s roll this spicy `1d10` right now!',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: {} }],
+        },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          content:
+            '第四天傍晚，正式开门营业前的半个小时。\n\n> **🎲 艾琳娜的体力 15 检定** `1d100<=15` → **45 · ❌ 失败**\n\n椅子纹丝不动。',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_commit_turn', args: {} }],
+        },
+      ];
+      writeJsonl(transcriptPath, records);
+      writeJsonl(fullPath, records);
+
+      const captured = extractLatestTurnFromTranscript(transcriptPath, 'conv-cot-1');
+      expect(captured?.streamedProse).toBe(
+        '第四天傍晚，正式开门营业前的半个小时。\n\n> **🎲 艾琳娜的体力 15 检定** `1d100<=15` → **45 · ❌ 失败**\n\n椅子纹丝不动。',
+      );
+
+      // Legitimate split narrative prose written BEFORE a mid-turn dice roll MUST be preserved
+      const splitRecords = [
+        { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n推门\n</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          content: '我深吸了一口气，伸出微微发抖的右手按在了湿冷的橡木门把上。',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: {} }],
+        },
+        {
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          content: '> **🎲 推门检定** `1d100<=50` → **22 · ✅ 成功**\n\n厚重的木门应声而开。',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_commit_turn', args: {} }],
+        },
+      ];
+      writeJsonl(transcriptPath, splitRecords);
+      writeJsonl(fullPath, splitRecords);
+      const splitCaptured = extractLatestTurnFromTranscript(transcriptPath, 'conv-cot-2');
+      expect(splitCaptured?.streamedProse).toContain('我深吸了一口气');
+      expect(splitCaptured?.streamedProse).toContain('厚重的木门应声而开');
+
+      // Direct stripper also cleans already-saved polluted floors & explicit <thought> tags
+      const pollutedSaved =
+        '<thought>secret</thought>\n>[!note] HOLY COW!! Look at `dice.roll`!\n\nLet\'s do the 4-step pre-writing check:\n1. Pure Web Japanese LN\n\n……噗。\n\n正文开始。';
+      expect(stripLeakedCotBlocks(pollutedSaved)).toBe('……噗。\n\n正文开始。');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

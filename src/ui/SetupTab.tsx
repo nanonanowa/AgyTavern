@@ -1062,29 +1062,37 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     state.activePreset?.id || state.presets[0]?.id || '',
   );
   const [exporting, setExporting] = useState(false);
-  const [lastExportedText, setLastExportedText] = useState<{ filename: string; content: string } | null>(null);
+  const [lastExported, setLastExported] = useState<{
+    filename: string;
+    content?: string;
+    savedPath?: string;
+    savedFileUri?: string;
+  } | null>(null);
 
-  // Sync campaign-scoped drafts
+  // Sync campaign-scoped drafts when switching campaigns (never clobber manual export dropdown choice!)
   useEffect(() => {
     setLoreScanDepthDraft(camp?.loreScanDepth ?? 3);
     setLoreMaxRecDraft(camp?.loreMaxRecursion ?? 2);
     if (camp?.cardId) {
       setExportCardId(camp.cardId);
-    } else if ((!exportCardId || !state.cards.some((c) => c.id === exportCardId)) && state.cards[0]?.id) {
-      setExportCardId(state.cards[0].id);
+    }
+  }, [camp?.id, camp?.cardId, camp?.loreScanDepth, camp?.loreMaxRecursion]);
+
+  // Fallback-fill export selectors only when empty or pointing to a deleted asset
+  useEffect(() => {
+    if ((!exportCardId || !state.cards.some((c) => c.id === exportCardId)) && state.cards[0]?.id) {
+      setExportCardId(camp?.cardId || state.cards[0].id);
     }
     if ((!exportWbId || !state.worldbooks.some((w) => w.id === exportWbId)) && state.worldbooks[0]?.id) {
       setExportWbId(state.worldbooks[0].id);
     }
-    if (state.activePreset?.id && !exportPresetId) {
-      setExportPresetId(state.activePreset.id);
-    } else if ((!exportPresetId || !state.presets.some((p) => p.id === exportPresetId)) && state.presets[0]?.id) {
-      setExportPresetId(state.presets[0].id);
+    if (
+      (!exportPresetId || !state.presets.some((p) => p.id === exportPresetId)) &&
+      (state.activePreset?.id || state.presets[0]?.id)
+    ) {
+      setExportPresetId(state.activePreset?.id || state.presets[0].id);
     }
   }, [
-    camp?.id,
-    camp?.loreScanDepth,
-    camp?.loreMaxRecursion,
     camp?.cardId,
     state.cards,
     state.worldbooks,
@@ -1409,7 +1417,12 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         return;
       }
       const filename = sc.filename || `export_${kind}.txt`;
-      setLastExportedText({ filename, content });
+      setLastExported({
+        filename,
+        content,
+        savedPath: sc.savedPath,
+        savedFileUri: sc.savedFileUri,
+      });
       if (copyOnly) {
         await copyText(content, `已导出并复制：${filename}（${content.length} 字）`);
       } else if (sc.savedPath) {
@@ -1462,6 +1475,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         return;
       }
       if (sc.savedPath) {
+        setLastExported({
+          filename: sc.filename || `${targetId}.png`,
+          savedPath: sc.savedPath,
+          savedFileUri: sc.savedFileUri,
+        });
         showToast(`已导出 SillyTavern 角色卡至本地：${sc.savedPath}`, 'ok');
         return;
       }
@@ -4493,21 +4511,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   整局全量备份 (.json)
                 </button>
               </div>
-              {lastExportedText && (
-                <div className="row" style={{ marginTop: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  <span>
-                    已就绪：<code>{lastExportedText.filename}</code>（{lastExportedText.content.length} 字）
-                  </span>
-                  <button
-                    className="btn sm"
-                    onClick={() =>
-                      copyText(lastExportedText.content, `已复制 ${lastExportedText.filename}`)
-                    }
-                  >
-                    一键复制备份
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* 3. Single Asset Exporters (Card / Worldbook / Preset) */}
@@ -4589,7 +4592,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       onClick={() =>
                         handleExportTextAsset('preset_native_json', { presetId: exportPresetId })
                       }
-                      title="完整保留 AgyTavern 模块、快捷指令与自定义样式"
+                      title="完整保留 AgyTavern 模块、伴生脚本、快捷指令与自定义样式"
                     >
                       导出原生 JSON
                     </button>
@@ -4607,6 +4610,54 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 )}
               </div>
             </div>
+
+            {lastExported && (
+              <div
+                className="row"
+                style={{
+                  marginTop: 10,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--border-subtle)',
+                  fontSize: 11.5,
+                  color: 'var(--text-muted)',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  最近导出：<code>{lastExported.savedPath || lastExported.filename}</code>
+                  {lastExported.content ? `（${lastExported.content.length} 字）` : ''}
+                </span>
+                {lastExported.savedPath && (
+                  <button
+                    className="btn sm"
+                    onClick={() =>
+                      copyText(lastExported.savedPath!, `已复制导出文件路径`)
+                    }
+                  >
+                    复制路径
+                  </button>
+                )}
+                {lastExported.savedFileUri && canOpenFile && (
+                  <button
+                    className="btn sm"
+                    onClick={() => openFile(lastExported.savedFileUri!)}
+                  >
+                    打开文件
+                  </button>
+                )}
+                {lastExported.content && (
+                  <button
+                    className="btn sm"
+                    onClick={() =>
+                      copyText(lastExported.content!, `已复制 ${lastExported.filename}`)
+                    }
+                  >
+                    一键复制内容
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Read-only SillyTavern Catalog */}
@@ -4762,7 +4813,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               </>
             ) : (
               <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                未配置本地 SillyTavern 目录（可直接用上方拖拽上传区导入文件，或通过环境变量 <code>AGY_ST_DATA_DIR</code> 指向你的酒馆 <code>data/default-user</code> 目录）。
+                未配置本地 SillyTavern 目录（可直接用上方拖拽上传区导入文件，或通过环境变量 <code>AGY_TAVERN_ST_DATA</code> 指向你的酒馆 <code>data/default-user</code> 目录）。
               </p>
             )}
           </div>

@@ -697,11 +697,99 @@ export function stripLeadingMentionsForCommand(cleanInput: string): string {
   return String(cleanInput || '').replace(LEADING_HOST_MENTIONS_RE, '').trim();
 }
 
+const EXPLICIT_THINKING_TAG_RE =
+  /<(?:thought|thinking|scratchpad|antThinking)\b[^>]*>[\s\S]*?<\/(?:thought|thinking|scratchpad|antThinking)>/gi;
+
+const LEAKED_COT_MARKERS_RE =
+  /(?:\b(?:rp_ext_call|rp_recall_floors|rp_search_lore|rp_commit_turn|rp_cg_studio|dice\.roll|CSPRNG|Taste Anchor)\b|4-step pre-writing check|不用写进正文|Rule\s+\d+\s*[:：]|Let['’]s\s+(?:roll|call|check|design|make sure|also|do\b|immediately|see what|write|go)|^\s*(?:>\s*)*(?:WHOA+|OH MY GOD|OH!!|HOLD EVERYTHING|STOP EVERYTHING|BWAHA+|HOLY COW|WHAT\?!|Wait\s*[:—-]|WAIT A SECOND|DOUBLE CRITICAL))/im;
+
+const COT_CONTINUATION_PARA_RE =
+  /^\s*(?:>\s*\[!(?:note|tip|important|warning|caution)\]|(?:>\s*)*(?:Let['’]s\b|Let me\b|Wait\b|WAIT\b|Hold\b|HOLD\b|WHOA|OH\b|WHAT\b|STOP\b|BWAHA|HAHA|HOLY\b|DOUBLE CRITICAL|Rule\s+\d|Look at\b|Combined with\b|Because\b|Initial baseline|Okay,|Alright,|Now\s+let|-\s+Roll\s+\d|\d+(?:-\d+)?[\.\)]\s))/i;
+
+function isLeakedCotParagraph(para: string, alreadyInsideLeak: boolean): boolean {
+  const t = para.trim();
+  if (!t) return true;
+  if (/^>\s*\[!(?:note|tip|important|warning|caution)\]/i.test(t)) {
+    return alreadyInsideLeak || LEAKED_COT_MARKERS_RE.test(t);
+  }
+  if (LEAKED_COT_MARKERS_RE.test(t)) {
+    const cjk = (t.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latin = (t.match(/[A-Za-z]/g) || []).length;
+    if (alreadyInsideLeak || latin >= 20 || /^>\s*\[!/i.test(t) || t.includes('不用写进正文')) {
+      return true;
+    }
+    if (cjk < 400 && /\b(?:rp_ext_call|dice\.roll|CSPRNG|4-step pre-writing check)\b/i.test(t)) {
+      return true;
+    }
+  }
+  if (alreadyInsideLeak && COT_CONTINUATION_PARA_RE.test(t)) {
+    const cjk = (t.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latin = (t.match(/[A-Za-z]/g) || []).length;
+    if (latin >= 12 || /^\s*(?:>\s*\[!|\d+(?:-\d+)?[\.\)]\s)/.test(t) || cjk < 260) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strip explicit `<thought>`/`<thinking>`/`<scratchpad>` XML tags and leading leaked
+ * chain-of-thought callout blocks (e.g. `>[!NOTE] Wait: ... Let's roll 1d2...` emitted by
+ * low-thinking models before chained dice/recall tool calls) while leaving all genuine
+ * narrative prose and story dice blockquotes (`> **🎲 ...`) untouched.
+ */
+export function stripLeakedCotBlocks(raw: string): string {
+  const withoutXml = String(raw || '').replace(EXPLICIT_THINKING_TAG_RE, '').trim();
+  if (!withoutXml) return '';
+  const parts = withoutXml.split(/\r?\n\s*\r?\n/);
+  let idx = 0;
+  while (idx < parts.length && isLeakedCotParagraph(parts[idx], idx > 0)) {
+    idx += 1;
+  }
+  if (idx === 0) return withoutXml;
+  if (idx >= parts.length) return '';
+  return parts.slice(idx).join('\n\n').trim();
+}
+
+/**
+ * Returns true when a `PLANNER_RESPONSE` step called only pre-prose utility tools
+ * (e.g. `rp_ext_call(dice.roll)`, `rp_recall_floors`, `rp_search_lore`) without
+ * `rp_commit_turn` AND its visible text is purely a meta-planning scratchpad.
+ * Legitimate split-prose segments written before a mid-turn roll are preserved.
+ */
+export function isPreToolScratchpadStep(
+  rec: Record<string, unknown>,
+  text: string,
+): boolean {
+  const toolCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+  if (toolCalls.length === 0) return false;
+  const toolNames = toolCalls
+    .map((tc) => (tc && typeof tc === 'object' ? String((tc as Record<string, unknown>).name || '') : ''))
+    .filter(Boolean);
+  if (toolNames.length === 0) return false;
+  const callsCommit = toolNames.some((n) => /(?:^|_)rp_commit_turn$/i.test(n));
+  if (callsCommit) return false;
+
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (stripLeakedCotBlocks(trimmed) === '') return true;
+  if (/^>\s*\[!(?:note|tip|important|warning|caution)\]/i.test(trimmed)) return true;
+  if (LEAKED_COT_MARKERS_RE.test(trimmed)) {
+    const cjk = (trimmed.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latin = (trimmed.match(/[A-Za-z]/g) || []).length;
+    if (latin >= 16 || cjk < 400) return true;
+  }
+  return false;
+}
+
 export function stripLegacyStoryWrappers(raw: string): string {
-  return String(raw || '')
+  const unwrapped = String(raw || '')
     .replace(/^\s*<game\b[^>]*>\s*/i, '')
     .replace(/\s*<\/game>\s*$/i, '')
     .replace(/<\/?game\b[^>]*>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return stripLeakedCotBlocks(unwrapped)
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -854,7 +942,11 @@ export function extractLatestTurnFromTranscript(
     } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) hadTransitionNote = true;
-      if (stripped.cleaned && !isBareTurnStub(stripped.cleaned)) {
+      if (
+        stripped.cleaned &&
+        !isBareTurnStub(stripped.cleaned) &&
+        !isPreToolScratchpadStep(rec, stripped.cleaned)
+      ) {
         proseParts.push(stripped.cleaned);
       }
     } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
@@ -932,7 +1024,11 @@ export function inspectUncommittedTurnForContinue(params: {
     } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) cur.hadTransitionNote = true;
-      if (stripped.cleaned && !isBareTurnStub(stripped.cleaned)) {
+      if (
+        stripped.cleaned &&
+        !isBareTurnStub(stripped.cleaned) &&
+        !isPreToolScratchpadStep(rec, stripped.cleaned)
+      ) {
         cur.proseParts.push(stripped.cleaned);
       }
     } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {

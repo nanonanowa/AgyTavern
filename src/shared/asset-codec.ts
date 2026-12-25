@@ -451,7 +451,11 @@ export function writeWorldbookDirectory(
     name: wb.name,
     importedAt: wb.importedAt || new Date().toISOString(),
   };
+  if (typeof wb.description === 'string' && wb.description.trim()) {
+    meta.description = wb.description.trim();
+  }
   if (wb.sourcePath) meta.sourcePath = wb.sourcePath;
+  if (wb.stMeta && Object.keys(wb.stMeta).length > 0) meta.stMeta = wb.stMeta;
 
   writeTextIfChanged(
     path.join(wbDir, 'meta.json'),
@@ -479,8 +483,14 @@ export function readWorldbookDirectory(wbDir: string): WorldbookData | null {
     entries,
     importedAt: typeof meta.importedAt === 'string' ? meta.importedAt : '',
   };
+  if (typeof meta.description === 'string' && meta.description.trim()) {
+    wb.description = meta.description.trim();
+  }
   if (typeof meta.sourcePath === 'string' && meta.sourcePath.trim()) {
     wb.sourcePath = meta.sourcePath.trim();
+  }
+  if (meta.stMeta && typeof meta.stMeta === 'object' && !Array.isArray(meta.stMeta)) {
+    wb.stMeta = meta.stMeta as Record<string, unknown>;
   }
   return wb;
 }

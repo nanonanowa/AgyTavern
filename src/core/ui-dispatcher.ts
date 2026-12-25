@@ -31,6 +31,7 @@ import {
   importParsedStChatIntoStore,
   parseStChatJsonl,
   parseUploadedBase64Asset,
+  saveImportedPreset,
   toStV2CardPayload,
   type UploadedAssetHintKind,
 } from '../shared/export-import.js';
@@ -124,7 +125,13 @@ function writeExportFileToDisk(
 ): { savedPath: string; savedFileUri: string } {
   const exportsDir = path.join(dataDir, 'exports');
   fs.mkdirSync(exportsDir, { recursive: true });
-  const safeBase = path.basename(rawFilename).replace(/[\\/:*?"<>|\0]/g, '_').trim() || 'export.dat';
+  let safeBase =
+    path.basename(rawFilename).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim() || 'export.dat';
+  const ext = path.extname(safeBase);
+  const stem = ext ? safeBase.slice(0, -ext.length) : safeBase;
+  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(stem)) {
+    safeBase = `${stem}_export${ext}`;
+  }
   const targetPath = path.join(exportsDir, safeBase);
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
   if (typeof data === 'string') {
@@ -884,6 +891,14 @@ export async function handleUiDispatch(
       const kind = String(args.kind);
       const relPath = String(args.relPath || '');
       const fullPath = resolveSafeStFile(relPath);
+      const rawViewCampId =
+        typeof args.campaignId === 'string' && args.campaignId.trim() !== '__none__'
+          ? args.campaignId.trim()
+          : '';
+      const viewCampId = rawViewCampId && store.getCampaign(rawViewCampId) ? rawViewCampId : '';
+      const viewBranchId =
+        viewCampId && typeof args.branchId === 'string' ? args.branchId.trim() : '';
+      const isStandbyCall = args.standby === true && !viewCampId;
       let importedMessage = '';
       let focusTab: 'reader' | undefined;
       let createdCampId: string | undefined;
@@ -897,6 +912,12 @@ export async function handleUiDispatch(
           existingSameId.name !== parsedCard.name
         ) {
           parsedCard.id = store.ensureUniqueCardId(parsedCard.name);
+        } else if (
+          existingSameId &&
+          !fullPath.toLowerCase().endsWith('.png') &&
+          existingSameId.avatarFile
+        ) {
+          parsedCard.avatarFile = existingSameId.avatarFile;
         }
         const card = store.saveCard(parsedCard);
         if (fullPath.toLowerCase().endsWith('.png')) {
@@ -907,19 +928,23 @@ export async function handleUiDispatch(
       } else if (kind === 'worldbook') {
         const wb = store.saveWorldbook(parseWorldbookFile(fullPath));
         importedMessage = `已导入世界书：${wb.name}（${wb.entries.length} 条）`;
-        const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
-        if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
-          store.saveCampaign({
-            ...camp,
-            activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
-          });
+        if (!isStandbyCall) {
+          const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
+          if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
+            store.saveCampaign({
+              ...camp,
+              activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
+            });
+          }
         }
       } else if (kind === 'preset') {
         const preset = store.savePreset(parseStPresetFile(fullPath));
         store.saveConfig({ activePresetId: preset.id });
-        const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
-        if (camp) {
-          store.saveCampaign({ ...camp, presetId: preset.id });
+        if (!isStandbyCall) {
+          const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
+          if (camp) {
+            store.saveCampaign({ ...camp, presetId: preset.id });
+          }
         }
         importedMessage = `已导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块）`;
       } else if (kind === 'chat') {
@@ -935,7 +960,11 @@ export async function handleUiDispatch(
       invalidateDataWarningsCache(rt);
       const state = buildState({
         forceCatalogRefresh: true,
-        ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
+        ...(createdCampId
+          ? { campaignId: createdCampId }
+          : viewCampId
+            ? { campaignId: viewCampId, ...(viewBranchId ? { branchId: viewBranchId } : {}) }
+            : { standby: true }),
       });
       return {
         content: [{ type: 'text', text: importedMessage }],
@@ -1636,6 +1665,15 @@ export async function handleUiDispatch(
           ? rawHint
           : 'auto';
 
+      const rawViewCampId =
+        typeof args.campaignId === 'string' && args.campaignId.trim() !== '__none__'
+          ? args.campaignId.trim()
+          : '';
+      const viewCampId = rawViewCampId && store.getCampaign(rawViewCampId) ? rawViewCampId : '';
+      const viewBranchId =
+        viewCampId && typeof args.branchId === 'string' ? args.branchId.trim() : '';
+      const isStandbyCall = args.standby === true && !viewCampId;
+
       const parsed = parseUploadedBase64Asset({ filename, base64Content, hintKind });
       let toast = '';
       let focusTab: 'reader' | undefined;
@@ -1645,6 +1683,8 @@ export async function handleUiDispatch(
         const existingSameId = store.getCard(parsed.card.id);
         if (existingSameId && existingSameId.name !== parsed.card.name) {
           parsed.card.id = store.ensureUniqueCardId(parsed.card.name);
+        } else if (existingSameId && !parsed.pngBuffer && existingSameId.avatarFile) {
+          parsed.card.avatarFile = existingSameId.avatarFile;
         }
         const card = store.saveCard(parsed.card);
         if (parsed.pngBuffer) {
@@ -1655,12 +1695,14 @@ export async function handleUiDispatch(
       } else if (parsed.kind === 'worldbook') {
         const wb = store.saveWorldbook(parsed.worldbook);
         toast = `已上传导入世界书：${wb.name}（${wb.entries.length} 条）`;
-        const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
-        if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
-          store.saveCampaign({
-            ...camp,
-            activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
-          });
+        if (!isStandbyCall) {
+          const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
+          if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
+            store.saveCampaign({
+              ...camp,
+              activeWorldbookIds: [...camp.activeWorldbookIds, wb.id],
+            });
+          }
         }
       } else if (parsed.kind === 'chat') {
         const res = importParsedStChatIntoStore(store, parsed.chat, {
@@ -1676,20 +1718,39 @@ export async function handleUiDispatch(
         createdCampId = res.campaign.id;
         focusTab = 'reader';
         toast = `已导入剧目备份包「${res.campaign.name}」（共 ${res.turnCount} 楼）`;
-      } else {
-        const preset = store.savePreset(parsed.preset);
-        store.saveConfig({ activePresetId: preset.id });
-        const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
-        if (camp) {
-          store.saveCampaign({ ...camp, presetId: preset.id });
+        if (res.warnings.length > 0) {
+          toast += `；提示：${res.warnings.join('；')}`;
         }
-        toast = `已上传导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块）`;
+      } else {
+        const savedRes = saveImportedPreset(store, parsed.preset, {
+          processorCode: parsed.processorCode,
+        });
+        const preset = savedRes.preset;
+        store.saveConfig({ activePresetId: preset.id });
+        if (!isStandbyCall) {
+          const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
+          if (camp) {
+            store.saveCampaign({ ...camp, presetId: preset.id });
+          }
+        }
+        const allWarnings = [...(parsed.warnings || []), ...savedRes.warnings];
+        const procSuffix = savedRes.restoredProcessorFile
+          ? `，含伴生脚本 ${savedRes.restoredProcessorFile}`
+          : '';
+        toast = `已上传导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块${procSuffix}）`;
+        if (allWarnings.length > 0) {
+          toast += `；提示：${allWarnings.join('；')}`;
+        }
       }
 
       invalidateDataWarningsCache(rt);
       const state = buildState({
         forceCatalogRefresh: true,
-        ...(createdCampId ? { campaignId: createdCampId } : { standby: true }),
+        ...(createdCampId
+          ? { campaignId: createdCampId }
+          : viewCampId
+            ? { campaignId: viewCampId, ...(viewBranchId ? { branchId: viewBranchId } : {}) }
+            : { standby: true }),
       });
       return {
         content: [{ type: 'text', text: toast }],
@@ -1894,7 +1955,7 @@ export async function handleUiDispatch(
         const obj =
           kind === 'preset_st_json'
             ? exportPresetToStJson(preset)
-            : exportPresetToNativeJson(preset);
+            : exportPresetToNativeJson(preset, { store });
         const suffix = kind === 'preset_st_json' ? 'st-preset' : 'agytavern-preset';
         const filename = `${sanitizeId(preset.name, 'preset')}.${suffix}.json`;
         const content = JSON.stringify(obj, null, 2) + '\n';

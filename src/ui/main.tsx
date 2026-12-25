@@ -535,6 +535,8 @@ function AgyTavernApp() {
         'rp_app_archive_ops',
         'rp_app_search_floors',
         'rp_app_export_asset',
+        'rp_app_upload_asset',
+        'rp_app_import_st',
         'rp_app_manage_asset',
         'rp_app_cg_action',
       ]);

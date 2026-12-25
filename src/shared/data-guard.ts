@@ -393,9 +393,16 @@ function validatePostRegexArray(
         }
 
         if (isNonEmptyString(parsed.value.processorFile)) {
-          const baseName = path.basename(parsed.value.processorFile);
+          const trimmedProc = parsed.value.processorFile.trim();
+          const baseName = path.basename(trimmedProc);
           const inDirPath = path.join(pDir, baseName);
-          if (!fs.existsSync(inDirPath)) {
+          if (baseName !== trimmedProc || !/\.(mjs|js)$/i.test(baseName)) {
+            issues.push({
+              file: rel,
+              severity: 'error',
+              message: `Invalid processorFile "${parsed.value.processorFile}" (must be a plain .mjs or .js filename inside ${relPosix(dataDir, pDir)}/)`,
+            });
+          } else if (!fs.existsSync(inDirPath)) {
             issues.push({
               file: rel,
               severity: 'error',

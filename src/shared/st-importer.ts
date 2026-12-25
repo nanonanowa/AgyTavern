@@ -413,7 +413,9 @@ export function buildCharacterCardFromRaw(
 
   const importedPostRegex = Array.isArray(data.postRegex)
     ? (data.postRegex as PostRegexRule[])
-    : extractSafeDisplayRegexScripts(extensions);
+    : Array.isArray(agyExt?.postRegex)
+      ? (agyExt.postRegex as PostRegexRule[])
+      : extractSafeDisplayRegexScripts(extensions);
 
   // Preserve lossless ST V2/V3 metadata for round-trip export & Studio Agent inspection
   const stMeta: Record<string, unknown> =
@@ -785,7 +787,7 @@ export interface StCatalog {
   cards: Array<{ name: string; relPath: string; fullPath: string }>;
   worldbooks: Array<{ name: string; relPath: string; fullPath: string }>;
   presets: Array<{ name: string; relPath: string; fullPath: string }>;
-  chats: Array<{ name: string; relPath: string; fullPath: string }>;
+  chats: Array<{ name: string; characterDir: string; relPath: string; fullPath: string }>;
 }
 
 /** Safely scan mounted SillyTavern user directory (read-only), including chats subdirectories (.jsonl) */
@@ -809,7 +811,7 @@ export function scanStCatalog(customRoot?: string | null): StCatalog {
       }));
   };
 
-  const chats: Array<{ name: string; relPath: string; fullPath: string }> = [];
+  const chats: Array<{ name: string; characterDir: string; relPath: string; fullPath: string }> = [];
   const chatsDir = path.join(root, 'chats');
   if (fs.existsSync(chatsDir)) {
     try {
@@ -819,13 +821,16 @@ export function scanStCatalog(customRoot?: string | null): StCatalog {
         for (const f of fs.readdirSync(charChatDir)) {
           if (path.extname(f).toLowerCase() !== '.jsonl') continue;
           chats.push({
-            name: `${entry.name} / ${f}`,
+            name: f,
+            characterDir: entry.name,
             relPath: path.join('chats', entry.name, f),
             fullPath: path.join(charChatDir, f),
           });
         }
       }
-      chats.sort((a, b) => a.name.localeCompare(b.name));
+      chats.sort((a, b) =>
+        `${a.characterDir}/${a.name}`.localeCompare(`${b.characterDir}/${b.name}`),
+      );
     } catch {
       // ignore unreadable chats dir
     }

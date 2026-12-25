@@ -18,10 +18,15 @@ import {
   importParsedStChatIntoStore,
   parseStChatJsonl,
   parseUploadedBase64Asset,
+  saveImportedPreset,
   toStV2CardPayload,
 } from '../src/shared/export-import.js';
+import { attachCgToFloor, readCgMediaFile } from '../src/shared/cg-engine.js';
+import { validateDataDirectory } from '../src/shared/data-guard.js';
 import { extractCardJsonFromPng, stripPngMetadataChunks } from '../src/shared/st-importer.js';
-import { runPostCommitProcessor } from '../src/shared/processor.js';
+import { runPostCommitProcessor, runPreTurnProcessor } from '../src/shared/processor.js';
+import { createAppEngineRuntime } from '../src/core/state-builder.js';
+import { handleUiDispatch } from '../src/core/ui-dispatcher.js';
 import { TavernStore } from '../src/shared/storage.js';
 import type {
   CampaignMeta,
@@ -778,6 +783,473 @@ describe('AgyTavern Export & Import', () => {
       expect(JSON.parse(valOut).ok).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('bundles companion processorFile source on native preset export, restores & runs it on import, and handles legacy exports cleanly', async () => {
+    const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-proc-a-'));
+    const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-proc-b-'));
+    const tmpC = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-proc-c-'));
+    try {
+      const storeA = new TavernStore(tmpA);
+      const procCode = [
+        'export function beforeTurn({ mode }) {',
+        "  if (mode !== 'theater') return;",
+        "  return { extraTail: 'ROUNDTRIP_PROCESSOR_ANCHOR' };",
+        '}',
+        '',
+      ].join('\n');
+
+      const presetA = storeA.savePreset(
+        {
+          id: 'agy_gemini_web_ln',
+          name: 'Gemini Web LN',
+          importedAt: '2026-01-01T00:00:00.000Z',
+          personaRolePrompt: '保持轻小说叙事质感。',
+          modules: [
+            {
+              id: 'm_sys',
+              name: '系统规则',
+              category: '文风',
+              content: '注重第一人称内省。',
+              enabled: true,
+              placement: 'system',
+            },
+            {
+              id: 'm_tail',
+              name: '尾部提醒',
+              category: '文风',
+              content: '禁止反问结尾。',
+              enabled: true,
+              placement: 'tail',
+            },
+          ],
+          outputContractTheater: '输出纯净正文。',
+          outputContractChat: '自由 OOC。',
+          processorFile: 'gemini_web_ln.processor.mjs',
+          stMeta: { temperature: 0.85, top_p: 0.92 },
+        },
+        { processorCode: procCode },
+      );
+
+      expect(validateDataDirectory(storeA.dataDir)).toEqual([]);
+
+      // 1. Export native JSON with store -> embeds processorCode & strips sourcePath
+      const exportedNative = exportPresetToNativeJson(presetA, { store: storeA });
+      expect(exportedNative.processorFile).toBe('gemini_web_ln.processor.mjs');
+      expect(exportedNative.processorCode).toBe(procCode);
+      expect(exportedNative.stMeta).toEqual({ temperature: 0.85, top_p: 0.92 });
+      expect('sourcePath' in exportedNative).toBe(false);
+
+      // 2. ST JSON export places tail modules after chatHistory and keeps sampling params
+      const exportedSt = exportPresetToStJson(presetA);
+      expect(exportedSt.temperature).toBe(0.85);
+      expect(exportedSt.top_p).toBe(0.92);
+      const stOrder = (
+        exportedSt.prompt_order as Array<{ order: Array<{ identifier: string }> }>
+      )[0].order.map((o) => o.identifier);
+      expect(stOrder.indexOf('agy_m_sys')).toBeLessThan(stOrder.indexOf('chatHistory'));
+      expect(stOrder.indexOf('agy_m_tail')).toBeGreaterThan(stOrder.indexOf('chatHistory'));
+
+      // 3. Upload exported native preset into a brand-new recipient store via ui-dispatcher
+      const storeB = new TavernStore(tmpB);
+      const rtB = createAppEngineRuntime(storeB);
+      const uploadRes = await handleUiDispatch(rtB, {
+        action: 'upload_asset',
+        payload: {
+          filename: 'Gemini_Web_LN.agytavern-preset.json',
+          base64Content: Buffer.from(JSON.stringify(exportedNative), 'utf8').toString('base64'),
+          hintKind: 'auto',
+        },
+        sessionCtx: { host: 'agy-sidecar', conversationId: '' },
+      });
+      expect(uploadRes.isError).toBeUndefined();
+      expect(String(uploadRes.structuredContent?.toast || '')).toContain(
+        'gemini_web_ln.processor.mjs',
+      );
+      expect(validateDataDirectory(storeB.dataDir)).toEqual([]);
+
+      const restoredB = storeB.getPreset('agy_gemini_web_ln')!;
+      expect(restoredB.processorFile).toBe('gemini_web_ln.processor.mjs');
+      expect(restoredB.stMeta).toEqual({ temperature: 0.85, top_p: 0.92 });
+      expect(storeB.readPresetProcessorCode(restoredB)).toBe(procCode);
+
+      // Verify restored companion processor actually executes!
+      const preRun = await runPreTurnProcessor({
+        store: storeB,
+        campaign: makeSyntheticCampaign({ presetId: restoredB.id }),
+        card: null,
+        preset: restoredB,
+        lastUserInput: '推开门',
+        turnCount: 1,
+      });
+      expect(preRun.extraBlocks).toContain('ROUNDTRIP_PROCESSOR_ANCHOR');
+
+      // 4. Legacy exported preset JSON (has processorFile WITHOUT processorCode) imports cleanly with 0 validation errors
+      const { processorCode: _drop, ...legacyExport } = exportedNative;
+      const storeC = new TavernStore(tmpC);
+      const parsedLegacy = parseUploadedBase64Asset({
+        filename: 'legacy_preset.json',
+        base64Content: Buffer.from(JSON.stringify(legacyExport), 'utf8').toString('base64'),
+      });
+      expect(parsedLegacy.kind).toBe('preset');
+      if (parsedLegacy.kind === 'preset') {
+        const savedLegacy = saveImportedPreset(storeC, parsedLegacy.preset, {
+          processorCode: parsedLegacy.processorCode,
+        });
+        expect(savedLegacy.droppedProcessorFile).toBe('gemini_web_ln.processor.mjs');
+        expect(savedLegacy.warnings.length).toBeGreaterThan(0);
+        expect(savedLegacy.preset.processorFile).toBeUndefined();
+      }
+      expect(validateDataDirectory(storeC.dataDir)).toEqual([]);
+
+      // 5. Path traversal processorFile is rejected cleanly
+      const malicious = {
+        ...exportedNative,
+        id: 'evil_preset',
+        processorFile: '../escape.mjs',
+        processorCode: 'export function beforeTurn() {}',
+      };
+      const parsedMal = parseUploadedBase64Asset({
+        filename: 'evil.json',
+        base64Content: Buffer.from(JSON.stringify(malicious), 'utf8').toString('base64'),
+      });
+      expect(parsedMal.kind).toBe('preset');
+      if (parsedMal.kind === 'preset') {
+        expect(parsedMal.preset.processorFile).toBeUndefined();
+        expect(parsedMal.processorCode).toBeUndefined();
+        saveImportedPreset(storeC, parsedMal.preset, { processorCode: parsedMal.processorCode });
+      }
+      expect(fs.existsSync(path.join(storeC.dataDir, 'presets', 'escape.mjs'))).toBe(false);
+      expect(validateDataDirectory(storeC.dataDir)).toEqual([]);
+
+      // 6. Export without existing processor file on disk omits dangling processorFile
+      const danglingPreset: PresetProfile = { ...presetA, processorFile: 'ghost.processor.mjs' };
+      const cleanDanglingExport = exportPresetToNativeJson(danglingPreset, { store: storeA });
+      expect('processorFile' in cleanDanglingExport).toBe(false);
+
+      // 7. Studio CLI export preset-native -> save preset preserves processorFile & passes validate
+      const cliPath = path.resolve(process.cwd(), 'scripts/studio-cli.mjs');
+      const cliOutFile = path.join(tmpC, 'cli-preset.json');
+      execFileSync(
+        process.execPath,
+        [cliPath, 'export', 'preset-native', 'agy_gemini_web_ln', '--workspace', tmpA, '--out', cliOutFile],
+        { encoding: 'utf8' },
+      );
+      const cliSaveRaw = execFileSync(
+        process.execPath,
+        [cliPath, 'save', 'preset', cliOutFile, '--workspace', tmpC],
+        { encoding: 'utf8' },
+      );
+      const cliSaveJson = JSON.parse(cliSaveRaw) as { ok: boolean; restoredProcessorFile?: string };
+      expect(cliSaveJson.ok).toBe(true);
+      expect(cliSaveJson.restoredProcessorFile).toBe('gemini_web_ln.processor.mjs');
+      expect(validateDataDirectory(storeC.dataDir)).toEqual([]);
+    } finally {
+      fs.rmSync(tmpA, { recursive: true, force: true });
+      fs.rmSync(tmpB, { recursive: true, force: true });
+      fs.rmSync(tmpC, { recursive: true, force: true });
+    }
+  });
+
+  it('persists worldbook description/stMeta through TavernStore and round-trips card postRegex via JSON and PNG', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-wb-card-rt-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+
+      // Worldbook description + stMeta round-trip through disk codec
+      const wbJson = {
+        name: '港湾编年史',
+        description: '旧港区的潮汐、灯塔与禁航法典',
+        scan_depth: 7,
+        token_budget: 4096,
+        recursive_scanning: false,
+        entries: {
+          '0': {
+            uid: 0,
+            comment: '雾笛信号',
+            key: ['雾笛'],
+            content: '三短一长代表港外暗礁封锁。',
+            order: 15,
+            position: 1,
+          },
+        },
+      };
+      const parsedWb = parseUploadedBase64Asset({
+        filename: 'harbor-chronicle.json',
+        base64Content: Buffer.from(JSON.stringify(wbJson), 'utf8').toString('base64'),
+      });
+      expect(parsedWb.kind).toBe('worldbook');
+      if (parsedWb.kind !== 'worldbook') return;
+      const savedWb = store.saveWorldbook(parsedWb.worldbook);
+      const reloadedWb = store.getWorldbook(savedWb.id)!;
+      expect(reloadedWb.description).toBe('旧港区的潮汐、灯塔与禁航法典');
+      expect(reloadedWb.stMeta?.scan_depth).toBe(7);
+      expect(reloadedWb.stMeta?.token_budget).toBe(4096);
+      expect(reloadedWb.stMeta?.recursive_scanning).toBe(false);
+
+      const exportedWb = exportWorldbookToStJson(reloadedWb);
+      expect(exportedWb.description).toBe('旧港区的潮汐、灯塔与禁航法典');
+      expect(exportedWb.scan_depth).toBe(7);
+      expect(exportedWb.token_budget).toBe(4096);
+      expect(exportedWb.recursive_scanning).toBe(false);
+
+      // Card postRegex + customCss lossless round-trip through V2 JSON and PNG
+      const card = makeSyntheticCard({
+        postRegex: [
+          {
+            name: 'strip-hud-tag',
+            pattern: '\\[HUD:[^\\]]+\\]',
+            flags: 'g',
+            replacement: '',
+            target: 'game',
+          },
+        ],
+        customCss: { shared: ':root { --test-accent: #c98a3a; }' },
+      });
+      const savedCard = store.saveCard(card);
+      const reloadedCard = store.getCard(savedCard.id)!;
+
+      const v2Json = JSON.stringify(toStV2CardPayload(reloadedCard));
+      const fromJson = parseUploadedBase64Asset({
+        filename: 'card.json',
+        base64Content: Buffer.from(v2Json, 'utf8').toString('base64'),
+      });
+      expect(fromJson.kind).toBe('card');
+      if (fromJson.kind === 'card') {
+        expect(fromJson.card.postRegex).toEqual(card.postRegex);
+        expect(fromJson.card.customCss).toEqual(card.customCss);
+      }
+
+      const pngBuf = embedCardJsonIntoPng(null, reloadedCard);
+      const fromPng = parseUploadedBase64Asset({
+        filename: 'card.png',
+        base64Content: pngBuf.toString('base64'),
+      });
+      expect(fromPng.kind).toBe('card');
+      if (fromPng.kind === 'card') {
+        expect(fromPng.card.postRegex).toEqual(card.postRegex);
+        expect(fromPng.card.customCss).toEqual(card.customCss);
+      }
+      expect(validateDataDirectory(store.dataDir)).toEqual([]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('losslessly round-trips full campaign bundles (avatar, processorFile, branches, amends, archives, handoffTail, visualNotes, CG) and strips host-local IDs', () => {
+    const tmpA = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-bundle-a-'));
+    const tmpB = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-bundle-b-'));
+    try {
+      const storeA = new TavernStore(tmpA);
+      const cardA = storeA.saveCard(makeSyntheticCard());
+      const avatarPng = createPlaceholderPngBuffer();
+      storeA.saveCardAvatar(cardA.id, avatarPng);
+
+      const wbA = storeA.saveWorldbook({
+        id: 'wb_harbor',
+        name: '港湾志',
+        description: '港口地理志',
+        stMeta: { scan_depth: 5 },
+        importedAt: '2026-01-01T00:00:00.000Z',
+        entries: [
+          {
+            uid: 'w1',
+            comment: '旧码头',
+            content: '旧码头停泊着三桅帆船。',
+            keys: ['码头'],
+            secondaryKeys: [],
+            constant: false,
+            enabled: true,
+            selective: false,
+            order: 10,
+            position: 'after_char',
+            depth: 4,
+            useRegex: false,
+          },
+        ],
+      });
+
+      const procCode = "export function beforeTurn() { return { extraTail: 'BUNDLE_PROC' }; }\n";
+      const presetA = storeA.savePreset(
+        {
+          id: 'bundle_preset',
+          name: '备份测试预设',
+          importedAt: '2026-01-01T00:00:00.000Z',
+          personaRolePrompt: '叙事总纲。',
+          modules: [],
+          outputContractTheater: '输出正文。',
+          outputContractChat: 'OOC。',
+          processorFile: 'bundle_hook.processor.mjs',
+        },
+        { processorCode: procCode },
+      );
+
+      let campA = storeA.createCampaign({
+        name: '雾港长篇',
+        cardId: cardA.id,
+        presetId: presetA.id,
+        activeWorldbookIds: [wbA.id],
+        userName: '测绘员',
+      });
+      const rootBranch = storeA.ensureBranches(campA.id)[0];
+      storeA.saveBranch(campA.id, {
+        ...rootBranch,
+        conversationId: 'local-host-conv-1',
+        transcriptPath: '/local/secret/transcript.jsonl',
+        codexTimeline: ['turn_a'],
+      });
+
+      const t1 = storeA.appendTurn(
+        campA.id,
+        {
+          mode: 'theater',
+          userMessage: '走近钟楼',
+          game: '钟楼门扉半掩，铜钟低鸣。',
+          options: ['推门'],
+          comment: '开局氛围',
+          branchId: rootBranch.id,
+          conversationId: 'local-host-conv-1',
+          codex: { threadId: 't-local', turnId: 'u-local', callId: 'c-local' },
+          cgCue: { brief: '雨夜旧港口钟楼门前', aspectRatio: '16:9' },
+        },
+        1,
+        1,
+      );
+      const t1Amend = storeA.appendTurn(
+        campA.id,
+        {
+          mode: 'theater',
+          userMessage: '走近钟楼',
+          game: '钟楼门扉半掩，铜钟在雨幕中发出低沉回响。',
+          options: ['推门'],
+          comment: '精修版',
+          branchId: rootBranch.id,
+          parentTurnId: t1.id,
+          amendsTurnId: t1.id,
+          amendMode: 'splice',
+          amendAnchor: '钟楼门扉半掩，',
+          amendPrefix: '钟楼门扉半掩，',
+          amendJoiner: '',
+          amendInstruction: '加强雨幕氛围',
+          revisionNumber: 2,
+          folded: true,
+        },
+        1,
+        1,
+      );
+
+      // Attach a real CG image to floor 1 and pin it as reference
+      const cgRes = attachCgToFloor(storeA, {
+        campaignId: campA.id,
+        branchId: rootBranch.id,
+        floor: 1,
+        imageBuffer: createPlaceholderPngBuffer(),
+        caption: '雨夜钟楼',
+        prompt: 'rainy clocktower harbor',
+        provider: 'host-native',
+      });
+
+      const forkBranch = storeA.saveBranch(campA.id, {
+        id: 'fork_alt',
+        label: '暗巷支线',
+        arcNumber: 1,
+        kind: 'fork',
+        parentBranchId: rootBranch.id,
+        forkedFromTurnId: t1Amend.id,
+        forkedFromFloor: 1,
+        conversationId: 'local-host-conv-fork',
+        compactionCount: 0,
+        createdAt: '2026-01-01T01:00:00.000Z',
+        updatedAt: '2026-01-01T01:00:00.000Z',
+      });
+      storeA.saveArchive(campA.id, '# 主线归档\n已抵达旧钟楼。', rootBranch.id);
+      storeA.saveArchive(campA.id, '# 暗巷支线归档\n转入旧港区暗巷。', forkBranch.id);
+      storeA.saveHandoffTail(
+        campA.id,
+        [{ floor: 1, arc: 1, mode: 'theater', userMessage: '走近钟楼', game: t1Amend.game }],
+        forkBranch.id,
+      );
+      storeA.saveCampaignVars(campA.id, { trust: 55 }, rootBranch.id);
+      storeA.saveCampaignVars(campA.id, { trust: 20, alert: true }, forkBranch.id);
+      storeA.saveCampaignVisualNotes(campA.id, '女主戴深蓝贝雷帽，暖黄煤气灯基调。');
+      storeA.saveCampaignTasteAnchors(campA.id, '克制白描，重环境声音细节。');
+
+      campA = storeA.saveCampaign({
+        ...campA,
+        artConversationId: 'local-art-studio-999',
+        pinnedTimelineId: 'local-host-conv-1',
+        lastSyncedHeadTurnId: t1Amend.id,
+        cgPinnedRefAsset: { file: cgRes.asset.file, caption: '雨夜钟楼', floor: 1 },
+      });
+
+      const bundle = exportCampaignBundle(storeA, campA.id);
+      expect(bundle.campaign.artConversationId).toBeUndefined();
+      expect(bundle.campaign.pinnedTimelineId).toBeUndefined();
+      expect(bundle.cardAvatarBase64).toBeTruthy();
+      expect(bundle.presetProcessorCode).toBe(procCode);
+      expect(bundle.archivesByBranch?.[rootBranch.id]).toContain('主线归档');
+      expect(bundle.archivesByBranch?.[forkBranch.id]).toContain('暗巷支线归档');
+      expect(bundle.handoffTailByBranch?.[forkBranch.id]).toHaveLength(1);
+      expect(bundle.visualNotes).toContain('深蓝贝雷帽');
+      expect(bundle.cgMediaByFile?.[cgRes.asset.file]).toBeTruthy();
+
+      // Import into completely clean recipient store
+      const storeB = new TavernStore(tmpB);
+      const imported = importCampaignBundle(storeB, bundle);
+      expect(imported.warnings).toEqual([]);
+      expect(imported.turnCount).toBe(2);
+      expect(validateDataDirectory(storeB.dataDir)).toEqual([]);
+
+      // Verify restored card avatar, preset processor, worldbook description/stMeta
+      const cardB = storeB.getCard(cardA.id)!;
+      expect(storeB.getCardAvatarBuffer(cardB)).not.toBeNull();
+      const presetB = storeB.getPreset(presetA.id)!;
+      expect(presetB.processorFile).toBe('bundle_hook.processor.mjs');
+      expect(storeB.readPresetProcessorCode(presetB)).toBe(procCode);
+      const wbB = storeB.getWorldbook(wbA.id)!;
+      expect(wbB.description).toBe('港口地理志');
+      expect(wbB.stMeta?.scan_depth).toBe(5);
+
+      // Verify restored campaign metadata, stripped host IDs, exact branches & turn DAG
+      const campB = storeB.getCampaign(imported.campaign.id)!;
+      expect(campB.artConversationId).toBeUndefined();
+      expect(campB.pinnedTimelineId).toBeUndefined();
+      expect(campB.cgPinnedRefAsset?.file).toBe(cgRes.asset.file);
+
+      const branchesB = storeB.listBranches(campB.id);
+      expect(branchesB.map((b) => b.id)).toEqual([rootBranch.id, forkBranch.id]);
+      for (const b of branchesB) {
+        expect(b.conversationId).toBeUndefined();
+        expect(b.transcriptPath).toBeUndefined();
+        expect(b.codexTimeline).toBeUndefined();
+      }
+      const forkB = branchesB.find((b) => b.id === forkBranch.id)!;
+      expect(forkB.forkedFromTurnId).toBe(t1Amend.id);
+
+      const turnsB = storeB.readArcTurns(campB.id, 1);
+      expect(turnsB.map((t) => t.id)).toEqual([t1.id, t1Amend.id]);
+      expect(turnsB[0].conversationId).toBeUndefined();
+      expect(turnsB[0].codex).toBeUndefined();
+      expect(turnsB[0].cgCue?.brief).toBe('雨夜旧港口钟楼门前');
+      expect(turnsB[1].amendsTurnId).toBe(t1.id);
+      expect(turnsB[1].parentTurnId).toBe(t1.id);
+      expect(turnsB[1].amendMode).toBe('splice');
+      expect(turnsB[1].amendAnchor).toBe('钟楼门扉半掩，');
+      expect(turnsB[1].revisionNumber).toBe(2);
+      expect(turnsB[1].folded).toBe(true);
+
+      // Verify restored per-branch archives, handoff tails, vars, visual notes & CG file
+      expect(storeB.getArchive(campB.id, rootBranch.id)).toContain('主线归档');
+      expect(storeB.getArchive(campB.id, forkBranch.id)).toContain('暗巷支线归档');
+      expect(storeB.getHandoffTail(campB.id, forkBranch.id)).toHaveLength(1);
+      expect(storeB.getCampaignVars(campB.id, rootBranch.id)).toEqual({ trust: 55 });
+      expect(storeB.getCampaignVars(campB.id, forkBranch.id)).toEqual({ trust: 20, alert: true });
+      expect(storeB.getCampaignVisualNotes(campB.id)).toContain('深蓝贝雷帽');
+      expect(readCgMediaFile(storeB, campB.id, cgRes.asset.file)).not.toBeNull();
+    } finally {
+      fs.rmSync(tmpA, { recursive: true, force: true });
+      fs.rmSync(tmpB, { recursive: true, force: true });
     }
   });
 });

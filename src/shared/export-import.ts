@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type {
@@ -6,6 +7,7 @@ import type {
   CampaignMeta,
   CharacterCardData,
   CustomCssBundle,
+  HandoffTailTurn,
   LorebookEntry,
   PostExtractTagRule,
   PostRegexRule,
@@ -15,6 +17,7 @@ import type {
   PresetQuickAction,
   SelectiveLogic,
   StoryTurn,
+  TurnCgAsset,
   WorldbookData,
 } from './types.js';
 import {
@@ -23,10 +26,60 @@ import {
   parseStPresetJson,
   parseWorldbookJson,
 } from './st-importer.js';
-import { sanitizeId, type TavernStore } from './storage.js';
+import { sanitizeId, type SaveAssetOptions, type TavernStore } from './storage.js';
+import { detectImageFormat, readCgMediaFile, resolveCgFilePath } from './cg-engine.js';
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB (handles large ST JSONL chats & HD cards)
+const MAX_BUNDLE_CG_BYTES = 6 * 1024 * 1024; // 6 MiB raw CG budget inside JSON bundle (~8 MiB base64)
+const MAX_PROCESSOR_CODE_BYTES = 512 * 1024; // 512 KiB safety cap for companion processor scripts
+
+export function sanitizeProcessorFilename(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const baseName = path.basename(trimmed);
+  if (baseName !== trimmed) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:mjs|js)$/i.test(baseName)) return null;
+  return baseName;
+}
+
+function sanitizePostRegexList(raw: unknown): { rules: PostRegexRule[]; droppedCount: number } {
+  if (!Array.isArray(raw)) return { rules: [], droppedCount: 0 };
+  const rules: PostRegexRule[] = [];
+  let droppedCount = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedCount += 1;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const pattern = typeof rec.pattern === 'string' ? rec.pattern : '';
+    if (!pattern) {
+      droppedCount += 1;
+      continue;
+    }
+    const flags = typeof rec.flags === 'string' ? rec.flags : 'g';
+    try {
+      new RegExp(pattern, flags);
+    } catch {
+      droppedCount += 1;
+      continue;
+    }
+    const target =
+      rec.target === 'game' || rec.target === 'comment' || rec.target === 'all'
+        ? rec.target
+        : 'game';
+    rules.push({
+      ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim() } : {}),
+      pattern,
+      flags,
+      replacement: typeof rec.replacement === 'string' ? rec.replacement : '',
+      target,
+    });
+  }
+  return { rules, droppedCount };
+}
 
 // IEEE 802.3 CRC-32 lookup table (polynomial 0xEDB88320)
 const CRC32_TABLE = (() => {
@@ -227,6 +280,9 @@ function buildStCardDataObject(card: CharacterCardData): Record<string, unknown>
       : {}),
     id: card.id,
     ...(card.customCss ? { customCss: card.customCss } : {}),
+    ...(Array.isArray(card.postRegex) && card.postRegex.length > 0
+      ? { postRegex: card.postRegex }
+      : {}),
   };
 
   const data: Record<string, unknown> = {
@@ -386,10 +442,115 @@ export function exportWorldbookToStJson(wb: WorldbookData): Record<string, unkno
   };
 }
 
-/** Export AgyTavern native preset JSON cleanly (strips machine-local sourcePath). */
-export function exportPresetToNativeJson(preset: PresetProfile): Record<string, unknown> {
-  const { sourcePath: _localPath, ...clean } = preset;
+/**
+ * Export AgyTavern native preset JSON cleanly:
+ * - Strips machine-local `sourcePath`.
+ * - When `preset.processorFile` exists on disk (via `opts.store`) or `opts.processorCode`
+ *   is provided, embeds `processorCode` alongside `processorFile` so recipients get a
+ *   self-contained, directly importable preset.
+ * - Never emits a dangling `processorFile` reference without its companion code.
+ */
+export function exportPresetToNativeJson(
+  preset: PresetProfile,
+  opts?: { store?: TavernStore; processorCode?: string },
+): Omit<PresetProfile, 'sourcePath'> & { processorCode?: string } {
+  const { sourcePath: _localPath, processorFile: rawProcFile, ...clean } = preset;
+  const safeProcFile = sanitizeProcessorFilename(rawProcFile);
+  let processorCode: string | null = null;
+  if (safeProcFile) {
+    if (typeof opts?.processorCode === 'string' && opts.processorCode.trim().length > 0) {
+      processorCode = opts.processorCode;
+    } else if (opts?.store) {
+      processorCode = opts.store.readPresetProcessorCode(preset);
+    }
+  }
+  if (safeProcFile && processorCode && processorCode.trim().length > 0) {
+    return {
+      ...clean,
+      processorFile: safeProcFile,
+      processorCode,
+    };
+  }
   return clean;
+}
+
+export interface SaveImportedPresetResult {
+  preset: PresetProfile;
+  warnings: string[];
+  restoredProcessorFile?: string;
+  droppedProcessorFile?: string;
+}
+
+/**
+ * Safely persist an imported native/ST preset into `TavernStore`:
+ * - Restores bundled `processorCode` into `data/presets/<id>/<processorFile>` atomically.
+ * - Backward-compatibly strips dangling `processorFile` references from legacy exports
+ *   that omitted `processorCode` (unless that exact file already exists locally in the
+ *   target preset directory), preventing `validateDataDirectory` errors on import.
+ */
+export function saveImportedPreset(
+  store: TavernStore,
+  presetInput: PresetProfile & { processorCode?: unknown },
+  opts?: { processorCode?: string; saveOpts?: SaveAssetOptions },
+): SaveImportedPresetResult {
+  const warnings: string[] = [];
+  const rawRecord = presetInput as PresetProfile & { processorCode?: unknown };
+  const rawProcCode =
+    typeof opts?.processorCode === 'string'
+      ? opts.processorCode
+      : typeof rawRecord.processorCode === 'string'
+        ? rawRecord.processorCode
+        : '';
+  const { processorCode: _omitCode, sourcePath: _omitSource, ...rest } = rawRecord;
+  const safeId = sanitizeId(rest.id || rest.name, 'preset');
+
+  const rawProcFile = typeof rest.processorFile === 'string' ? rest.processorFile.trim() : '';
+  const safeProcFile = sanitizeProcessorFilename(rawProcFile);
+  const nextPreset: PresetProfile = { ...rest, id: safeId };
+  delete nextPreset.processorFile;
+
+  let restoredProcessorFile: string | undefined;
+  let droppedProcessorFile: string | undefined;
+  let codeToWrite: string | undefined;
+
+  if (rawProcFile) {
+    if (!safeProcFile) {
+      droppedProcessorFile = rawProcFile;
+      warnings.push(`已忽略非法伴生脚本路径 "${rawProcFile}"（仅允许单层 .mjs/.js 文件名）`);
+    } else if (rawProcCode.trim().length > 0) {
+      if (Buffer.byteLength(rawProcCode, 'utf8') > MAX_PROCESSOR_CODE_BYTES) {
+        droppedProcessorFile = safeProcFile;
+        warnings.push(`伴生脚本 "${safeProcFile}" 超过 512KB 上限，已跳过导入`);
+      } else {
+        nextPreset.processorFile = safeProcFile;
+        codeToWrite = rawProcCode;
+        restoredProcessorFile = safeProcFile;
+      }
+    } else {
+      // Legacy preset export without embedded processorCode: keep only if file already exists locally
+      const existingPath = store.resolvePresetProcessorPath(safeProcFile, safeId);
+      if (existingPath && fs.existsSync(existingPath) && fs.statSync(existingPath).isFile()) {
+        nextPreset.processorFile = safeProcFile;
+      } else {
+        droppedProcessorFile = safeProcFile;
+        warnings.push(
+          `已自动忽略缺失的伴生脚本 "${safeProcFile}"（该导出文件未内嵌脚本源码，请用最新版重新导出以包含脚本）`,
+        );
+      }
+    }
+  }
+
+  const saved = store.savePreset(nextPreset, {
+    ...opts?.saveOpts,
+    ...(codeToWrite !== undefined ? { processorCode: codeToWrite } : {}),
+  });
+
+  return {
+    preset: saved,
+    warnings,
+    ...(restoredProcessorFile ? { restoredProcessorFile } : {}),
+    ...(droppedProcessorFile ? { droppedProcessorFile } : {}),
+  };
 }
 
 /** Export an AgyTavern preset back to a SillyTavern OpenAI preset JSON. */
@@ -408,7 +569,10 @@ export function exportPresetToStJson(preset: PresetProfile): Record<string, unkn
     order.push({ identifier: 'main', enabled: true });
   }
 
-  for (const mod of preset.modules) {
+  const systemMods = preset.modules.filter((m) => m.placement !== 'tail');
+  const tailMods = preset.modules.filter((m) => m.placement === 'tail');
+
+  for (const mod of systemMods) {
     const id = `agy_${mod.id}`;
     prompts.push({
       identifier: id,
@@ -422,8 +586,30 @@ export function exportPresetToStJson(preset: PresetProfile): Record<string, unkn
   prompts.push({ identifier: 'chatHistory', name: 'Chat History', marker: true });
   order.push({ identifier: 'chatHistory', enabled: true });
 
+  for (const mod of tailMods) {
+    const id = `agy_${mod.id}`;
+    prompts.push({
+      identifier: id,
+      name: mod.name,
+      role: 'system',
+      content: mod.content,
+    });
+    order.push({ identifier: id, enabled: Boolean(mod.enabled) });
+  }
+
+  const samplingParams: Record<string, number> = {};
+  if (preset.stMeta && typeof preset.stMeta === 'object') {
+    for (const k of ['temperature', 'top_p', 'top_k', 'openai_max_tokens', 'openai_max_context']) {
+      const val = preset.stMeta[k];
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        samplingParams[k] = val;
+      }
+    }
+  }
+
   return {
     name: preset.name,
+    ...samplingParams,
     prompts,
     prompt_order: [{ character_id: 100001, order }],
   };
@@ -604,7 +790,9 @@ export function exportCampaignToStChatJsonl(params: {
     );
   }
 
-  const ordered = [...turns].sort((a, b) => a.floor - b.floor || a.timestamp.localeCompare(b.timestamp));
+  const ordered = [...turns].sort(
+    (a, b) => a.arc - b.arc || a.floor - b.floor || a.timestamp.localeCompare(b.timestamp),
+  );
   for (const turn of ordered) {
     if (turn.mode === 'chat' && !includeOoc) continue;
     const sendDate = turn.timestamp || nowIso;
@@ -730,36 +918,137 @@ export interface AgyCampaignBundle {
   branches: CampaignBranch[];
   turnsByArc: Record<string, StoryTurn[]>;
   varsByBranch: Record<string, Record<string, unknown>>;
+  archivesByBranch?: Record<string, string>;
+  handoffTailByBranch?: Record<string, HandoffTailTurn[]>;
+  visualNotes?: string;
   tasteAnchors?: string;
   cardTasteAnchors?: string;
   cardPresetTasteAnchors?: Record<string, string>;
   card?: CharacterCardData | null;
+  cardAvatarBase64?: string;
   worldbooks?: WorldbookData[];
-  preset?: PresetProfile | null;
+  preset?: (PresetProfile & { processorCode?: string }) | null;
+  presetProcessorCode?: string;
+  cgMediaByFile?: Record<string, string>;
+}
+
+function stripHostBranchFields(branch: CampaignBranch): CampaignBranch {
+  const copy: CampaignBranch = { ...branch };
+  delete copy.conversationId;
+  delete copy.transcriptPath;
+  delete copy.codexTimeline;
+  delete copy.lastSyncedHeadTurnId;
+  delete copy.lastVarsWriteUserTurns;
+  delete copy.lastVarsWriteAt;
+  return copy;
+}
+
+function stripHostCampaignFields(
+  campaign: CampaignMeta,
+  validBranchIds: Set<string>,
+): CampaignMeta {
+  const copy: CampaignMeta = { ...campaign };
+  delete copy.artConversationId;
+  delete copy.pinnedTimelineId;
+  delete copy.lastSyncedHeadTurnId;
+  if (copy.pendingNextBranchId && !validBranchIds.has(copy.pendingNextBranchId)) {
+    delete copy.pendingNextBranchId;
+  }
+  if (copy.activeBranchId && validBranchIds.size > 0 && !validBranchIds.has(copy.activeBranchId)) {
+    delete copy.activeBranchId;
+  }
+  return copy;
 }
 
 export function exportCampaignBundle(store: TavernStore, campaignId: string): AgyCampaignBundle {
   const campaign = store.getCampaign(campaignId);
   if (!campaign) throw new Error(`未找到剧目：${campaignId}`);
   const branches = store.ensureBranches(campaign.id);
+  const cleanBranches = branches.map(stripHostBranchFields);
+  const validBranchIds = new Set(cleanBranches.map((b) => b.id));
+
+  // Collect ready CG media up to MAX_BUNDLE_CG_BYTES so exported bundle stays importable
+  const cgMediaByFile: Record<string, string> = {};
+  let bundledCgBytes = 0;
+  const tryBundleCgFile = (file: string | undefined): boolean => {
+    const cleanFile = typeof file === 'string' ? file.trim() : '';
+    if (!cleanFile) return false;
+    if (cleanFile in cgMediaByFile) return true;
+    const media = readCgMediaFile(store, campaign.id, cleanFile);
+    if (!media || media.buffer.length === 0) return false;
+    if (bundledCgBytes + media.buffer.length > MAX_BUNDLE_CG_BYTES) return false;
+    cgMediaByFile[cleanFile] = media.buffer.toString('base64');
+    bundledCgBytes += media.buffer.length;
+    return true;
+  };
+
+  if (campaign.cgPinnedRefAsset?.file) {
+    tryBundleCgFile(campaign.cgPinnedRefAsset.file);
+  }
+
   const turnsByArc: Record<string, StoryTurn[]> = {};
   for (const arc of store.listArcNumbers(campaign.id)) {
-    turnsByArc[String(arc)] = store.readArcTurns(campaign.id, arc);
+    const turns = store.readArcTurns(campaign.id, arc).map((t) => {
+      const copy: StoryTurn = { ...t };
+      delete copy.conversationId;
+      delete copy.codex;
+      if (Array.isArray(copy.cgAssets) && copy.cgAssets.length > 0) {
+        const bundledAssets = copy.cgAssets.filter(
+          (a) => a && a.status === 'ready' && a.file && tryBundleCgFile(a.file),
+        );
+        if (bundledAssets.length > 0) copy.cgAssets = bundledAssets;
+        else delete copy.cgAssets;
+      }
+      return copy;
+    });
+    turnsByArc[String(arc)] = turns;
   }
+
+  const cleanCampaign = stripHostCampaignFields(campaign, validBranchIds);
+  if (cleanCampaign.cgPinnedRefAsset?.file && !(cleanCampaign.cgPinnedRefAsset.file in cgMediaByFile)) {
+    delete cleanCampaign.cgPinnedRefAsset;
+  }
+
   const varsByBranch: Record<string, Record<string, unknown>> = {};
+  const archivesByBranch: Record<string, string> = {};
+  const handoffTailByBranch: Record<string, HandoffTailTurn[]> = {};
   for (const b of branches) {
     const v = store.getCampaignVars(campaign.id, b.id);
     if (Object.keys(v).length > 0) varsByBranch[b.id] = v;
+    const arch = store.getArchive(campaign.id, b.id).trim();
+    if (arch) archivesByBranch[b.id] = arch;
+    const tail = store.getHandoffTail(campaign.id, b.id);
+    if (tail.length > 0) handoffTailByBranch[b.id] = tail;
   }
+
   const card = campaign.cardId ? store.getCard(campaign.cardId) : null;
-  const cleanCard = card ? (({ sourcePath: _s, ...rest }) => rest)(card) : null;
+  let cleanCard: CharacterCardData | null = null;
+  let cardAvatarBase64: string | undefined;
+  if (card) {
+    const { sourcePath: _s, ...restCard } = card;
+    const avatarBuf = store.getCardAvatarBuffer(card);
+    if (avatarBuf && avatarBuf.length > 0) {
+      cardAvatarBase64 = avatarBuf.toString('base64');
+      cleanCard = restCard;
+    } else {
+      const { avatarFile: _a, ...cardNoAvatar } = restCard;
+      cleanCard = cardNoAvatar;
+    }
+  }
+
   const worldbooks = campaign.activeWorldbookIds
     .map((id) => store.getWorldbook(id))
     .filter((w): w is WorldbookData => Boolean(w))
     .map(({ sourcePath: _s, ...rest }) => rest);
-  const preset = campaign.presetId ? store.getPreset(campaign.presetId) : null;
-  const cleanPreset = preset ? (({ sourcePath: _s, ...rest }) => rest)(preset) : null;
 
+  const preset = campaign.presetId ? store.getPreset(campaign.presetId) : null;
+  const exportedPreset = preset ? exportPresetToNativeJson(preset, { store }) : null;
+  const presetProcessorCode =
+    exportedPreset && typeof exportedPreset.processorCode === 'string'
+      ? exportedPreset.processorCode
+      : undefined;
+
+  const visualNotes = store.getCampaignVisualNotes(campaign.id).trim() || undefined;
   const cardTasteAnchors = card ? store.getCardTasteAnchors(card.id) || undefined : undefined;
   const cardPresetEntries = card ? store.listCardPresetTasteAnchors(card.id) : [];
   const cardPresetTasteAnchors =
@@ -770,111 +1059,282 @@ export function exportCampaignBundle(store: TavernStore, campaignId: string): Ag
   return {
     format: 'agytavern_campaign_bundle_v1',
     exportedAt: new Date().toISOString(),
-    campaign,
-    branches,
+    campaign: cleanCampaign,
+    branches: cleanBranches,
     turnsByArc,
     varsByBranch,
+    ...(Object.keys(archivesByBranch).length > 0 ? { archivesByBranch } : {}),
+    ...(Object.keys(handoffTailByBranch).length > 0 ? { handoffTailByBranch } : {}),
+    ...(visualNotes ? { visualNotes } : {}),
     tasteAnchors: store.getCampaignTasteAnchors(campaign.id) || undefined,
     ...(cardTasteAnchors ? { cardTasteAnchors } : {}),
     ...(cardPresetTasteAnchors ? { cardPresetTasteAnchors } : {}),
     card: cleanCard,
+    ...(cardAvatarBase64 ? { cardAvatarBase64 } : {}),
     worldbooks,
-    preset: cleanPreset,
+    preset: exportedPreset,
+    ...(presetProcessorCode ? { presetProcessorCode } : {}),
+    ...(Object.keys(cgMediaByFile).length > 0 ? { cgMediaByFile } : {}),
   };
 }
 
 export function importCampaignBundle(
   store: TavernStore,
   bundle: AgyCampaignBundle,
-): { campaign: CampaignMeta; turnCount: number } {
+): { campaign: CampaignMeta; turnCount: number; warnings: string[] } {
+  const warnings: string[] = [];
+  let resolvedCardId = bundle.campaign.cardId || '';
+
   if (bundle.card && bundle.card.name) {
-    if (!store.getCard(bundle.card.id)) {
-      store.saveCard(bundle.card);
-    }
     const targetCardId = sanitizeId(bundle.card.id || bundle.card.name, 'card');
-    if (bundle.cardTasteAnchors?.trim() && !store.getCardTasteAnchors(targetCardId)) {
-      store.saveCardTasteAnchors(targetCardId, bundle.cardTasteAnchors);
+    resolvedCardId = targetCardId;
+    const existingCard = store.getCard(targetCardId);
+    if (!existingCard) {
+      const { sourcePath: _s, avatarFile: _a, ...cardBody } = bundle.card;
+      const savedCard = store.saveCard({ ...cardBody, id: targetCardId });
+      resolvedCardId = savedCard.id;
+      if (typeof bundle.cardAvatarBase64 === 'string' && bundle.cardAvatarBase64.trim()) {
+        try {
+          const avatarBuf = Buffer.from(
+            bundle.cardAvatarBase64.replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, ''),
+            'base64',
+          );
+          if (avatarBuf.length > 0 && avatarBuf.length <= MAX_UPLOAD_BYTES && detectImageFormat(avatarBuf)) {
+            store.saveCardAvatar(savedCard.id, avatarBuf);
+          }
+        } catch {
+          warnings.push('角色卡立绘解码失败，已跳过立绘恢复');
+        }
+      }
+    } else if (
+      !store.resolveCardAvatarFilePath(existingCard) &&
+      typeof bundle.cardAvatarBase64 === 'string' &&
+      bundle.cardAvatarBase64.trim()
+    ) {
+      try {
+        const avatarBuf = Buffer.from(
+          bundle.cardAvatarBase64.replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, ''),
+          'base64',
+        );
+        if (avatarBuf.length > 0 && avatarBuf.length <= MAX_UPLOAD_BYTES && detectImageFormat(avatarBuf)) {
+          store.saveCardAvatar(existingCard.id, avatarBuf);
+        }
+      } catch {
+        // ignore invalid optional avatar
+      }
+    }
+    if (bundle.cardTasteAnchors?.trim() && !store.getCardTasteAnchors(resolvedCardId)) {
+      store.saveCardTasteAnchors(resolvedCardId, bundle.cardTasteAnchors);
     }
     if (bundle.cardPresetTasteAnchors && typeof bundle.cardPresetTasteAnchors === 'object') {
       for (const [pid, content] of Object.entries(bundle.cardPresetTasteAnchors)) {
-        if (typeof content === 'string' && content.trim() && !store.getCardPresetTasteAnchors(targetCardId, pid)) {
-          store.saveCardPresetTasteAnchors(targetCardId, pid, content);
+        if (
+          typeof content === 'string' &&
+          content.trim() &&
+          !store.getCardPresetTasteAnchors(resolvedCardId, pid)
+        ) {
+          store.saveCardPresetTasteAnchors(resolvedCardId, pid, content);
         }
       }
     }
   }
+
+  const resolvedWorldbookIds: string[] = [];
   for (const wb of bundle.worldbooks || []) {
-    if (wb?.name && !store.getWorldbook(wb.id)) {
-      store.saveWorldbook(wb);
+    if (!wb?.name) continue;
+    const wbId = sanitizeId(wb.id || wb.name, 'wb');
+    if (!store.getWorldbook(wbId)) {
+      const { sourcePath: _s, ...cleanWb } = wb;
+      store.saveWorldbook({ ...cleanWb, id: wbId });
     }
+    resolvedWorldbookIds.push(wbId);
   }
-  if (bundle.preset && bundle.preset.name && !store.getPreset(bundle.preset.id)) {
-    store.savePreset(bundle.preset);
+  const activeWorldbookIds = Array.from(
+    new Set([
+      ...(Array.isArray(bundle.campaign.activeWorldbookIds)
+        ? bundle.campaign.activeWorldbookIds
+            .map((id) => sanitizeId(id, 'wb'))
+            .filter((id) => Boolean(store.getWorldbook(id)))
+        : []),
+      ...resolvedWorldbookIds,
+    ]),
+  );
+
+  let resolvedPresetId = bundle.campaign.presetId || '';
+  if (bundle.preset && bundle.preset.name) {
+    const targetPresetId = sanitizeId(bundle.preset.id || bundle.preset.name, 'preset');
+    resolvedPresetId = targetPresetId;
+    if (!store.getPreset(targetPresetId)) {
+      const normalized = normalizeNativePreset(
+        bundle.preset as unknown as Record<string, unknown>,
+        bundle.preset.name,
+      );
+      const procCode =
+        typeof bundle.presetProcessorCode === 'string' && bundle.presetProcessorCode.trim()
+          ? bundle.presetProcessorCode
+          : normalized.processorCode;
+      const savedPreset = saveImportedPreset(store, normalized.preset, {
+        processorCode: procCode,
+      });
+      resolvedPresetId = savedPreset.preset.id;
+      warnings.push(...normalized.warnings, ...savedPreset.warnings);
+    }
   }
 
   const baseId = sanitizeId(bundle.campaign.id || bundle.campaign.name, 'camp');
-  const campId = store.getCampaign(baseId)
-    ? `${baseId}_${crypto.randomBytes(2).toString('hex')}`
-    : baseId;
+  const collided = Boolean(store.getCampaign(baseId));
+  const campId = collided ? `${baseId}_${crypto.randomBytes(2).toString('hex')}` : baseId;
   const now = new Date().toISOString();
+
+  const cleanBranches = (Array.isArray(bundle.branches) ? bundle.branches : [])
+    .filter((b): b is CampaignBranch => Boolean(b && typeof b === 'object' && b.id))
+    .map((b) => {
+      const stripped = stripHostBranchFields(b);
+      return {
+        ...stripped,
+        id: sanitizeId(stripped.id, 'br'),
+        ...(stripped.parentBranchId
+          ? { parentBranchId: sanitizeId(stripped.parentBranchId, 'br') }
+          : {}),
+      };
+    });
+  const validBranchIds = new Set(cleanBranches.map((b) => b.id));
+
+  // Restore bundled CG images first so turn/campaign references only keep files that truly exist
+  const restoredCgFiles = new Set<string>();
+  if (bundle.cgMediaByFile && typeof bundle.cgMediaByFile === 'object') {
+    const cgDir = store.campaignCgDir(campId);
+    let createdCgDir = false;
+    for (const [fileName, b64] of Object.entries(bundle.cgMediaByFile)) {
+      if (typeof b64 !== 'string' || !b64.trim()) continue;
+      try {
+        const targetPath = resolveCgFilePath(store, campId, fileName);
+        const buf = Buffer.from(
+          b64.replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, ''),
+          'base64',
+        );
+        if (buf.length === 0 || buf.length > MAX_UPLOAD_BYTES || !detectImageFormat(buf)) {
+          continue;
+        }
+        if (!createdCgDir) {
+          fs.mkdirSync(cgDir, { recursive: true });
+          createdCgDir = true;
+        }
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPath, buf);
+        fs.renameSync(tmpPath, targetPath);
+        restoredCgFiles.add(path.basename(targetPath));
+      } catch {
+        warnings.push(`已跳过无效的 CG 附件 "${fileName}"`);
+      }
+    }
+  }
+
+  const cleanCampMeta = stripHostCampaignFields(bundle.campaign, validBranchIds);
+  if (cleanCampMeta.personaId && !store.getPersona(cleanCampMeta.personaId)) {
+    delete cleanCampMeta.personaId;
+  }
+  if (cleanCampMeta.cgPinnedRefAsset?.file && !restoredCgFiles.has(cleanCampMeta.cgPinnedRefAsset.file)) {
+    delete cleanCampMeta.cgPinnedRefAsset;
+  }
+
   const savedCamp = store.saveCampaign({
-    ...bundle.campaign,
+    ...cleanCampMeta,
     id: campId,
-    name: store.getCampaign(baseId) ? `${bundle.campaign.name}（导入）` : bundle.campaign.name,
+    name: collided ? `${bundle.campaign.name}（导入）` : bundle.campaign.name,
+    cardId: resolvedCardId,
+    presetId: resolvedPresetId,
+    activeWorldbookIds,
     updatedAt: now,
   });
 
-  // Reset conversationId bindings on imported branches so they don't collide with local host brain IDs
-  const cleanBranches = (bundle.branches || []).map((b) => {
-    const copy = { ...b };
-    delete copy.conversationId;
-    delete copy.transcriptPath;
-    return copy;
-  });
-  for (const b of cleanBranches) {
-    store.saveBranch(campId, b);
+  // Write branches directly without fabricating phantom branches from meta.arcNumber
+  if (cleanBranches.length > 0) {
+    store.replaceBranches(campId, cleanBranches);
   }
   store.ensureBranches(campId);
 
   let turnCount = 0;
   for (const [arcStr, turns] of Object.entries(bundle.turnsByArc || {})) {
-    const arcNum = Number(arcStr) || 1;
-    if (!Array.isArray(turns)) continue;
-    for (const t of turns) {
-      store.appendTurn(
-        campId,
-        {
-          mode: t.mode === 'chat' ? 'chat' : 'theater',
-          userMessage: t.userMessage || '',
-          game: t.game || '',
-          options: Array.isArray(t.options) ? t.options : [],
-          comment: t.comment || '',
-          ...(t.commentLabel ? { commentLabel: t.commentLabel } : {}),
-          ...(t.status ? { status: t.status } : {}),
-          ...(t.tags ? { tags: t.tags } : {}),
-          ...(t.panels ? { panels: t.panels } : {}),
-          ...(t.branchId ? { branchId: t.branchId } : {}),
-          ...(t.starred ? { starred: true } : {}),
-          ...(t.starNote ? { starNote: t.starNote } : {}),
-          ...(t.varsSnapshot ? { varsSnapshot: t.varsSnapshot } : {}),
-        },
-        t.floor,
-        arcNum,
-      );
+    const arcNum = Math.max(1, Math.floor(Number(arcStr) || 1));
+    if (!Array.isArray(turns) || turns.length === 0) continue;
+    const sanitizedTurns: StoryTurn[] = [];
+    for (const rawTurn of turns) {
+      if (!rawTurn || typeof rawTurn !== 'object') continue;
+      const t = rawTurn as StoryTurn;
+      const cleanAssets: TurnCgAsset[] | undefined = Array.isArray(t.cgAssets)
+        ? t.cgAssets.filter(
+            (a) => a && a.status === 'ready' && a.file && restoredCgFiles.has(path.basename(a.file)),
+          )
+        : undefined;
+      const turn: StoryTurn = {
+        id:
+          typeof t.id === 'string' && t.id.trim()
+            ? t.id.trim()
+            : `turn_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+        floor: Math.max(1, Math.floor(Number(t.floor) || sanitizedTurns.length + 1)),
+        arc: arcNum,
+        timestamp: typeof t.timestamp === 'string' && t.timestamp ? t.timestamp : now,
+        mode: t.mode === 'chat' ? 'chat' : 'theater',
+        userMessage: typeof t.userMessage === 'string' ? t.userMessage : '',
+        game: typeof t.game === 'string' ? t.game : '',
+        options: Array.isArray(t.options) ? t.options.map(String) : [],
+        comment: typeof t.comment === 'string' ? t.comment : '',
+        ...(t.commentLabel ? { commentLabel: t.commentLabel } : {}),
+        ...(t.status ? { status: t.status } : {}),
+        ...(t.tags ? { tags: t.tags } : {}),
+        ...(t.panels ? { panels: t.panels } : {}),
+        ...(t.branchId ? { branchId: sanitizeId(t.branchId, 'br') } : {}),
+        ...(t.parentTurnId ? { parentTurnId: t.parentTurnId } : {}),
+        ...(t.varsSnapshot ? { varsSnapshot: t.varsSnapshot } : {}),
+        ...(t.amendsTurnId ? { amendsTurnId: t.amendsTurnId } : {}),
+        ...(t.amendMode === 'replace' || t.amendMode === 'splice'
+          ? { amendMode: t.amendMode }
+          : {}),
+        ...(t.amendAnchor ? { amendAnchor: t.amendAnchor } : {}),
+        ...(t.amendPrefix !== undefined ? { amendPrefix: t.amendPrefix } : {}),
+        ...(t.amendJoiner !== undefined ? { amendJoiner: t.amendJoiner } : {}),
+        ...(t.amendInstruction ? { amendInstruction: t.amendInstruction } : {}),
+        ...(typeof t.revisionNumber === 'number' && Number.isFinite(t.revisionNumber)
+          ? { revisionNumber: t.revisionNumber }
+          : {}),
+        ...(t.starred ? { starred: true } : {}),
+        ...(t.starNote ? { starNote: t.starNote } : {}),
+        ...(t.folded ? { folded: true } : {}),
+        ...(t.cgCue ? { cgCue: t.cgCue } : {}),
+        ...(cleanAssets && cleanAssets.length > 0 ? { cgAssets: cleanAssets } : {}),
+      };
+      sanitizedTurns.push(turn);
       turnCount += 1;
+    }
+    if (sanitizedTurns.length > 0) {
+      store.replaceArcTurns(campId, arcNum, sanitizedTurns);
     }
   }
 
   for (const [brId, vars] of Object.entries(bundle.varsByBranch || {})) {
-    if (vars && typeof vars === 'object') {
-      store.saveCampaignVars(campId, vars, brId);
+    if (vars && typeof vars === 'object' && !Array.isArray(vars)) {
+      store.saveCampaignVars(campId, vars, sanitizeId(brId, 'br'));
     }
+  }
+  for (const [brId, archiveMd] of Object.entries(bundle.archivesByBranch || {})) {
+    if (typeof archiveMd === 'string' && archiveMd.trim()) {
+      store.saveArchive(campId, archiveMd, sanitizeId(brId, 'br'));
+    }
+  }
+  for (const [brId, tail] of Object.entries(bundle.handoffTailByBranch || {})) {
+    if (Array.isArray(tail) && tail.length > 0) {
+      store.saveHandoffTail(campId, tail, sanitizeId(brId, 'br'));
+    }
+  }
+  if (typeof bundle.visualNotes === 'string' && bundle.visualNotes.trim()) {
+    store.saveCampaignVisualNotes(campId, bundle.visualNotes);
   }
   if (bundle.tasteAnchors?.trim()) {
     store.saveCampaignTasteAnchors(campId, bundle.tasteAnchors);
   }
   store.saveConfig({ activeCampaignId: campId });
-  return { campaign: savedCamp, turnCount };
+  return { campaign: savedCamp, turnCount, warnings };
 }
 
 // ---- Unified Browser Upload Asset Parser ----
@@ -884,7 +1344,7 @@ export type UploadedAssetHintKind = 'auto' | 'card' | 'worldbook' | 'preset' | '
 export type ParsedUploadedAsset =
   | { kind: 'card'; card: CharacterCardData; pngBuffer?: Buffer }
   | { kind: 'worldbook'; worldbook: WorldbookData }
-  | { kind: 'preset'; preset: PresetProfile }
+  | { kind: 'preset'; preset: PresetProfile; processorCode?: string; warnings?: string[] }
   | { kind: 'chat'; chat: ParsedStChat }
   | { kind: 'bundle'; bundle: AgyCampaignBundle };
 
@@ -900,7 +1360,11 @@ const DEFAULT_CHAT_CONTRACT = [
   '- 当前为 OOC 自由讨论模式（用于商量剧情走向、设定调整、节奏控制或复盘）。请直接自然对话交流，不要推进剧情或调用 `rp_commit_turn`。',
 ].join('\n');
 
-function normalizeNativePreset(raw: Record<string, unknown>, fallbackName: string): PresetProfile {
+export function normalizeNativePreset(
+  raw: Record<string, unknown>,
+  fallbackName: string,
+): { preset: PresetProfile; processorCode?: string; warnings: string[] } {
+  const warnings: string[] = [];
   const name = String(raw.name ?? fallbackName).trim() || fallbackName;
   const usedIds = new Set<string>();
   const rawModules = Array.isArray(raw.modules) ? raw.modules : [];
@@ -962,15 +1426,35 @@ function normalizeNativePreset(raw: Record<string, unknown>, fallbackName: strin
     normalized.postExtractTags = raw.postExtractTags as PostExtractTagRule[];
   }
   if (Array.isArray(raw.postRegex)) {
-    normalized.postRegex = raw.postRegex as PostRegexRule[];
+    const { rules, droppedCount } = sanitizePostRegexList(raw.postRegex);
+    if (rules.length > 0) normalized.postRegex = rules;
+    if (droppedCount > 0) {
+      warnings.push(`已跳过 ${droppedCount} 条无效的 postRegex 正则规则`);
+    }
   }
+  let processorCode: string | undefined;
   if (typeof raw.processorFile === 'string' && raw.processorFile.trim()) {
-    normalized.processorFile = path.basename(raw.processorFile.trim());
+    const safeProc = sanitizeProcessorFilename(raw.processorFile);
+    if (safeProc) {
+      normalized.processorFile = safeProc;
+      if (typeof raw.processorCode === 'string' && raw.processorCode.trim().length > 0) {
+        processorCode = raw.processorCode;
+      }
+    } else {
+      warnings.push(`已忽略非法伴生脚本文件名 "${raw.processorFile.trim()}"`);
+    }
   }
   if (raw.customCss && typeof raw.customCss === 'object' && !Array.isArray(raw.customCss)) {
     normalized.customCss = raw.customCss as CustomCssBundle;
   }
-  return normalized;
+  if (raw.stMeta && typeof raw.stMeta === 'object' && !Array.isArray(raw.stMeta)) {
+    normalized.stMeta = raw.stMeta as Record<string, unknown>;
+  }
+  return {
+    preset: normalized,
+    ...(processorCode !== undefined ? { processorCode } : {}),
+    warnings,
+  };
 }
 
 function isCampaignBundleJson(obj: Record<string, unknown>): boolean {
@@ -1151,7 +1635,15 @@ export function parseUploadedBase64Asset(params: {
 
   if (hintKind === 'preset') {
     if (isNativePresetJson(obj)) {
-      return { kind: 'preset', preset: normalizeNativePreset(obj, baseName) };
+      const normalized = normalizeNativePreset(obj, baseName);
+      return {
+        kind: 'preset',
+        preset: normalized.preset,
+        ...(normalized.processorCode !== undefined
+          ? { processorCode: normalized.processorCode }
+          : {}),
+        ...(normalized.warnings.length > 0 ? { warnings: normalized.warnings } : {}),
+      };
     }
     if (isStPresetJson(obj)) {
       return { kind: 'preset', preset: parseStPresetJson(obj, baseName) };
@@ -1178,7 +1670,15 @@ export function parseUploadedBase64Asset(params: {
     return { kind: 'bundle', bundle: obj as unknown as AgyCampaignBundle };
   }
   if (isNativePresetJson(obj)) {
-    return { kind: 'preset', preset: normalizeNativePreset(obj, baseName) };
+    const normalized = normalizeNativePreset(obj, baseName);
+    return {
+      kind: 'preset',
+      preset: normalized.preset,
+      ...(normalized.processorCode !== undefined
+        ? { processorCode: normalized.processorCode }
+        : {}),
+      ...(normalized.warnings.length > 0 ? { warnings: normalized.warnings } : {}),
+    };
   }
   if (isStPresetJson(obj)) {
     return { kind: 'preset', preset: parseStPresetJson(obj, baseName) };
