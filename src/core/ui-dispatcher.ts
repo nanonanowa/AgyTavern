@@ -45,7 +45,23 @@ import {
 } from '../shared/host-theme-plugin.js';
 import { applySafeUpdate, checkForUpdates } from '../shared/updater.js';
 import {
+  attachCgToFloor,
+  buildArtStudioDiscussionPrompt,
+  buildArtStudioTaskPrompt,
+  deleteCgFromFloor,
+  generateWithExternalCgProvider,
+  markCgJobStatus,
+  normalizeAspectRatio,
+  queueOrPendingCgOnFloor,
+  readCgMediaFile,
+  resolveCampaignCgPolicy,
+  resolveReferenceImagePaths,
+} from '../shared/cg-engine.js';
+import {
   AGY_TAVERN_VERSION,
+  type CampaignMeta,
+  type CgMode,
+  type CgProviderKind,
   type CharacterCardData,
   type CustomCssBundle,
   type LorebookEntry,
@@ -123,12 +139,22 @@ function writeExportFileToDisk(
   };
 }
 
+export interface UiDispatchSidecarOps {
+  dispatchArtStudioMessage?: (params: {
+    campaign: CampaignMeta;
+    storyConversationId?: string;
+    prompt: string;
+    model?: string;
+  }) => Promise<{ conversationId: string; created: boolean }>;
+}
+
 export async function handleUiDispatch(
   rt: AppEngineRuntime,
   params: {
     action: string;
     payload?: Record<string, unknown>;
     sessionCtx: UiSessionContext;
+    sidecarOps?: UiDispatchSidecarOps;
   },
 ): Promise<UiDispatchResult> {
   const { store } = rt;
@@ -1884,6 +1910,424 @@ export async function handleUiDispatch(
       }
 
       throw new Error(`Unsupported export kind: ${kind}`);
+    }
+
+    case 'get_cg_media': {
+      const campaignId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+      const file = typeof args.file === 'string' ? args.file.trim() : '';
+      if (!campaignId || !file) {
+        throw new Error('get_cg_media 需要提供 campaignId 与 file');
+      }
+      const media = readCgMediaFile(store, campaignId, file);
+      if (!media) {
+        throw new Error(`未找到 CG 图片：${file}`);
+      }
+      const dataUrl = `data:${media.mimeType};base64,${media.buffer.toString('base64')}`;
+      return {
+        content: [{ type: 'text', text: `cg_media:${file}` }],
+        structuredContent: { campaignId, file, mimeType: media.mimeType, dataUrl },
+      };
+    }
+
+    case 'cg_action': {
+      const subAction = typeof args.action === 'string' ? args.action.trim() : '';
+
+      if (subAction === 'save_config') {
+        const patch: Record<string, unknown> = {};
+        if (args.defaultMode === 'off' || args.defaultMode === 'suggest' || args.defaultMode === 'auto') {
+          patch.cgDefaultMode = args.defaultMode;
+        }
+        if (
+          args.defaultProvider === 'host-native' ||
+          args.defaultProvider === 'openai-compat' ||
+          args.defaultProvider === 'gemini-api'
+        ) {
+          patch.cgDefaultProvider = args.defaultProvider;
+        }
+        const cooldown = toFiniteNumber(args.cooldownFloors);
+        if (cooldown !== undefined) {
+          patch.cgCooldownFloors = Math.max(1, Math.min(50, Math.floor(cooldown)));
+        }
+        if (typeof args.styleNote === 'string') patch.cgStyleNote = args.styleNote.trim();
+        if (typeof args.artModel === 'string' && args.artModel.trim()) {
+          patch.cgArtModel = args.artModel.trim();
+        }
+        if (typeof args.openaiBaseUrl === 'string') patch.cgOpenAiBaseUrl = args.openaiBaseUrl.trim();
+        if (typeof args.openaiModel === 'string') patch.cgOpenAiModel = args.openaiModel.trim();
+        if (typeof args.geminiBaseUrl === 'string') patch.cgGeminiBaseUrl = args.geminiBaseUrl.trim();
+        if (typeof args.geminiModel === 'string') patch.cgGeminiModel = args.geminiModel.trim();
+
+        if (Object.keys(patch).length > 0) {
+          store.saveConfig(patch);
+        }
+        const secretPatch: { openaiApiKey?: string; geminiApiKey?: string } = {};
+        if (args.clearOpenAiKey === true) secretPatch.openaiApiKey = '';
+        else if (typeof args.openaiApiKey === 'string' && args.openaiApiKey.trim()) {
+          secretPatch.openaiApiKey = args.openaiApiKey.trim();
+        }
+        if (args.clearGeminiKey === true) secretPatch.geminiApiKey = '';
+        else if (typeof args.geminiApiKey === 'string' && args.geminiApiKey.trim()) {
+          secretPatch.geminiApiKey = args.geminiApiKey.trim();
+        }
+        if (Object.keys(secretPatch).length > 0) {
+          store.saveCgSecrets(secretPatch);
+        }
+        invalidateDataWarningsCache(rt);
+        const viewCampId = typeof args.campaignId === 'string' ? args.campaignId.trim() : undefined;
+        const state = buildState(
+          viewCampId
+            ? {
+                campaignId: viewCampId,
+                branchId: typeof args.branchId === 'string' ? args.branchId.trim() : undefined,
+              }
+            : { standby: true },
+        );
+        return {
+          content: [{ type: 'text', text: 'cg_config_saved' }],
+          structuredContent: { ...state, toast: '✅ 已保存场景 CG 与绘图接口配置' },
+        };
+      }
+
+      const { campaign: camp, branch: activeBranch } = resolveCampaignOrThrowForApp(
+        store,
+        args,
+        sessionCtx,
+      );
+      const effBranchId = activeBranch?.id || camp.activeBranchId || '';
+
+      if (subAction === 'save_campaign_cg') {
+        const next: CampaignMeta = { ...camp };
+        if (args.modeOverride === '' || args.modeOverride === null) {
+          delete next.cgMode;
+        } else if (
+          args.modeOverride === 'off' ||
+          args.modeOverride === 'suggest' ||
+          args.modeOverride === 'auto'
+        ) {
+          next.cgMode = args.modeOverride as CgMode;
+        }
+        if (args.providerOverride === '' || args.providerOverride === null) {
+          delete next.cgProvider;
+        } else if (
+          args.providerOverride === 'host-native' ||
+          args.providerOverride === 'openai-compat' ||
+          args.providerOverride === 'gemini-api'
+        ) {
+          next.cgProvider = args.providerOverride as CgProviderKind;
+        }
+        const cooldown = toFiniteNumber(args.cooldownFloors);
+        if (cooldown !== undefined) {
+          next.cgCooldownFloors = Math.max(1, Math.min(50, Math.floor(cooldown)));
+        }
+        if (typeof args.styleNote === 'string') {
+          next.cgStyleNote = args.styleNote.trim() || undefined;
+        }
+        if (typeof args.useCardAvatarRef === 'boolean') {
+          next.cgUseCardAvatarRef = args.useCardAvatarRef;
+        }
+        if (args.unbindArtStudio === true) {
+          delete next.artConversationId;
+        }
+        store.saveCampaign(next);
+        if (typeof args.visualNotes === 'string') {
+          store.saveCampaignVisualNotes(camp.id, args.visualNotes);
+        }
+        invalidateDataWarningsCache(rt);
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+        return {
+          content: [{ type: 'text', text: 'campaign_cg_saved' }],
+          structuredContent: { ...state, toast: '✅ 已保存本局 CG 与美术室设置' },
+        };
+      }
+
+      if (subAction === 'pin_ref') {
+        const file = typeof args.file === 'string' ? args.file.trim() : '';
+        if (!file || !readCgMediaFile(store, camp.id, file)) {
+          throw new Error('未找到要钉选的 CG 文件');
+        }
+        const floor = toFiniteNumber(args.floor);
+        const caption = typeof args.caption === 'string' ? args.caption.trim() : undefined;
+        store.saveCampaign({
+          ...camp,
+          cgPinnedRefAsset: {
+            file,
+            ...(caption ? { caption } : {}),
+            ...(floor !== undefined ? { floor: Math.floor(floor) } : {}),
+          },
+        });
+        invalidateDataWarningsCache(rt);
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+        return {
+          content: [{ type: 'text', text: 'cg_ref_pinned' }],
+          structuredContent: { ...state, toast: '📌 已设为本局视觉参考图（生成时可自由勾选启用）' },
+        };
+      }
+
+      if (subAction === 'unpin_ref') {
+        store.saveCampaign({ ...camp, cgPinnedRefAsset: undefined });
+        invalidateDataWarningsCache(rt);
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+        return {
+          content: [{ type: 'text', text: 'cg_ref_unpinned' }],
+          structuredContent: { ...state, toast: '已取消本局参考图钉选' },
+        };
+      }
+
+      if (subAction === 'delete_cg') {
+        const floor = toFiniteNumber(args.floor);
+        const assetId = typeof args.assetId === 'string' ? args.assetId.trim() : '';
+        if (floor === undefined || !assetId) {
+          throw new Error('删除 CG 需要 floor 与 assetId');
+        }
+        deleteCgFromFloor(store, camp.id, Math.floor(floor), assetId, effBranchId);
+        invalidateDataWarningsCache(rt);
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+        return {
+          content: [{ type: 'text', text: 'cg_deleted' }],
+          structuredContent: { ...state, toast: '已删除该张 CG' },
+        };
+      }
+
+      if (subAction === 'open_art_studio') {
+        const visualNotes = store.getCampaignVisualNotes(camp.id);
+        const discussionPrompt = buildArtStudioDiscussionPrompt({
+          campaign: camp,
+          branchId: effBranchId,
+          visualNotes,
+        });
+        if (camp.artConversationId && args.recreate !== true) {
+          const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+          return {
+            content: [{ type: 'text', text: `art_studio:${camp.artConversationId}` }],
+            structuredContent: {
+              ...state,
+              artConversationId: camp.artConversationId,
+              openArtStudio: true,
+            },
+          };
+        }
+        if (isAgySidecar && params.sidecarOps?.dispatchArtStudioMessage) {
+          const policy = resolveCampaignCgPolicy(store.getConfig(), camp);
+          const storyConvId =
+            activeBranch?.conversationId ||
+            (sessionCtx.host === 'agy-sidecar' ? sessionCtx.conversationId : undefined);
+          const dispatched = await params.sidecarOps.dispatchArtStudioMessage({
+            campaign: camp,
+            storyConversationId: storyConvId,
+            prompt: discussionPrompt,
+            model: policy.artModel,
+          });
+          store.saveCampaign({ ...camp, artConversationId: dispatched.conversationId });
+          invalidateDataWarningsCache(rt);
+          const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+          return {
+            content: [{ type: 'text', text: `art_studio:${dispatched.conversationId}` }],
+            structuredContent: {
+              ...state,
+              artConversationId: dispatched.conversationId,
+              openArtStudio: true,
+              toast: '🎨 已创建本局专属美术室，正在跳转…',
+            },
+          };
+        }
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+        return {
+          content: [{ type: 'text', text: 'art_studio_copy' }],
+          structuredContent: {
+            ...state,
+            copyPrompt: discussionPrompt,
+            toast: '已生成美术室开场指令，新建一个独立对话粘贴即可作为本局美术室',
+          },
+        };
+      }
+
+      if (subAction === 'generate') {
+        const floor = toFiniteNumber(args.floor);
+        if (floor === undefined || floor < 1) {
+          throw new Error('请指定有效的目标楼层 floor');
+        }
+        const floorNum = Math.floor(floor);
+        const policy = resolveCampaignCgPolicy(store.getConfig(), camp);
+        const rawProv = typeof args.provider === 'string' ? args.provider.trim() : '';
+        const provider: CgProviderKind =
+          rawProv === 'host-native' || rawProv === 'openai-compat' || rawProv === 'gemini-api'
+            ? rawProv
+            : policy.provider;
+        const promptText = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        const sourceSnippet = typeof args.sourceSnippet === 'string' ? args.sourceSnippet.trim() : '';
+        const caption = typeof args.caption === 'string' ? args.caption.trim() : '';
+        const aspectRatio = normalizeAspectRatio(
+          typeof args.aspectRatio === 'string' ? args.aspectRatio : '16:9',
+        );
+        const useCardAvatarRef = args.useCardAvatarRef === true;
+        const usePinnedRef = args.usePinnedRef === true;
+        const openArtStudio = args.openArtStudio === true;
+
+        const refs = resolveReferenceImagePaths(store, camp, {
+          useCardAvatarRef,
+          usePinnedRef,
+        });
+
+        if (provider === 'host-native') {
+          const visualNotes = store.getCampaignVisualNotes(camp.id);
+          const taskPrompt = buildArtStudioTaskPrompt({
+            campaign: camp,
+            branchId: effBranchId,
+            floor: floorNum,
+            brief: promptText || undefined,
+            sourceSnippet: sourceSnippet || undefined,
+            caption: caption || undefined,
+            aspectRatio,
+            styleNote: policy.styleNote || undefined,
+            visualNotes: visualNotes || undefined,
+            referenceImages: refs,
+            hostKind: isCodexUi ? 'codex' : 'agy',
+            isFirstMessage: !camp.artConversationId,
+          });
+
+          if (isAgySidecar && params.sidecarOps?.dispatchArtStudioMessage) {
+            const pendingAsset = queueOrPendingCgOnFloor(store, {
+              campaignId: camp.id,
+              branchId: effBranchId,
+              floor: floorNum,
+              status: 'pending',
+              provider: 'host-native',
+              prompt: promptText || sourceSnippet || undefined,
+              caption: caption || undefined,
+              aspectRatio,
+              sourceSnippet: sourceSnippet || undefined,
+              useCardAvatarRef,
+              usePinnedRef,
+            });
+            try {
+              const storyConvId =
+                activeBranch?.conversationId ||
+                (sessionCtx.host === 'agy-sidecar' ? sessionCtx.conversationId : undefined);
+              const dispatched = await params.sidecarOps.dispatchArtStudioMessage({
+                campaign: camp,
+                storyConversationId: storyConvId,
+                prompt: taskPrompt,
+                model: policy.artModel,
+              });
+              if (dispatched.conversationId && dispatched.conversationId !== camp.artConversationId) {
+                store.saveCampaign({ ...camp, artConversationId: dispatched.conversationId });
+              }
+              invalidateDataWarningsCache(rt);
+              const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+              return {
+                content: [{ type: 'text', text: `cg_dispatched:${pendingAsset.id}` }],
+                structuredContent: {
+                  ...state,
+                  artConversationId: dispatched.conversationId,
+                  openArtStudio,
+                  pendingAssetId: pendingAsset.id,
+                  toast: openArtStudio
+                    ? '🎨 已派发给美术室并跳转，可在副对话里继续讨论精修'
+                    : '🎨 已派发给独立美术室后台绘制（主剧情不受影响，完成后自动淡入）',
+                },
+              };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              markCgJobStatus(store, {
+                campaignId: camp.id,
+                branchId: effBranchId,
+                floor: floorNum,
+                assetId: pendingAsset.id,
+                status: 'failed',
+                error: msg,
+              });
+              invalidateDataWarningsCache(rt);
+              const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+              return {
+                content: [{ type: 'text', text: `cg_dispatch_failed:${msg}` }],
+                structuredContent: {
+                  ...state,
+                  copyPrompt: taskPrompt,
+                  toast: `派发美术室失败（已生成可复制指令）：${msg}`,
+                },
+              };
+            }
+          }
+
+          // Codex or Global view: return a crisp self-contained task prompt to paste into the parallel Art Studio thread
+          const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+          return {
+            content: [{ type: 'text', text: 'cg_copy_prompt' }],
+            structuredContent: {
+              ...state,
+              copyPrompt: taskPrompt,
+              toast: '📋 已复制美术室绘图指令，粘贴到你的独立美术室对话即可调用原生生图并自动回挂本楼',
+            },
+          };
+        }
+
+        // External image provider (openai-compat / gemini-api): direct async generation without touching any chat LLM!
+        const finalPrompt = [policy.styleNote, promptText || sourceSnippet]
+          .filter(Boolean)
+          .join('\n\n')
+          .trim();
+        if (!finalPrompt) {
+          throw new Error('请填写要绘制的画面描述或划选剧情片段');
+        }
+        const pendingAsset = queueOrPendingCgOnFloor(store, {
+          campaignId: camp.id,
+          branchId: effBranchId,
+          floor: floorNum,
+          status: 'pending',
+          provider,
+          prompt: finalPrompt,
+          caption: caption || undefined,
+          aspectRatio,
+          sourceSnippet: sourceSnippet || undefined,
+          useCardAvatarRef,
+          usePinnedRef,
+        });
+        invalidateDataWarningsCache(rt);
+        const state = buildState({ campaignId: camp.id, branchId: effBranchId });
+
+        void generateWithExternalCgProvider(store, {
+          provider,
+          prompt: finalPrompt,
+          aspectRatio,
+          referenceImages: refs,
+        })
+          .then((img) => {
+            attachCgToFloor(store, {
+              campaignId: camp.id,
+              branchId: effBranchId,
+              floor: floorNum,
+              imageBuffer: img.buffer,
+              caption: caption || undefined,
+              prompt: img.revisedPrompt || finalPrompt,
+              provider,
+              aspectRatio,
+              replaceAssetId: pendingAsset.id,
+            });
+            bumpStateMutationNonce(rt);
+          })
+          .catch((err) => {
+            markCgJobStatus(store, {
+              campaignId: camp.id,
+              branchId: effBranchId,
+              floor: floorNum,
+              assetId: pendingAsset.id,
+              status: 'failed',
+              error: err instanceof Error ? err.message : String(err),
+            });
+            bumpStateMutationNonce(rt);
+          });
+
+        return {
+          content: [{ type: 'text', text: `cg_external_started:${pendingAsset.id}` }],
+          structuredContent: {
+            ...state,
+            pendingAssetId: pendingAsset.id,
+            toast: `🎨 已提交外部绘图引擎（${provider}）后台生成，完成后自动显示`,
+          },
+        };
+      }
+
+      throw new Error(`Unsupported cg_action: ${subAction}`);
     }
 
     case 'check_update': {

@@ -7,6 +7,7 @@ import { CodexApp } from '../shared/codex-app.js';
 import { acquireCodexLock, boundBranch, partialFile, readerStateFile, readSession } from '../shared/codex-session.js';
 import { getBranchAncestryTurns } from '../shared/branch-engine.js';
 import { resolveAllowedImageDomains } from '../shared/css-engine.js';
+import { readCgMediaFile } from '../shared/cg-engine.js';
 import { syncHistory } from '../shared/codex-timeline.js';
 import type { TavernStore } from '../shared/storage.js';
 
@@ -40,7 +41,7 @@ frame.src='/reader';
 const rpc = z.discriminatedUnion('method',[
   z.object({method:z.literal('tools/call'),params:z.object({
     name:z.literal('rp_app_dispatch'),
-    arguments:z.object({action:z.enum(['get_state','get_avatars','update_campaign','import_st','toggle_floor_meta',
+    arguments:z.object({action:z.enum(['get_state','get_avatars','get_cg_media','cg_action','update_campaign','import_st','toggle_floor_meta',
       'inspect_asset','save_taste','search_floors','manage_asset','upload_asset','export_asset']),
       payload:z.record(z.unknown()).default({})}),
   })}),
@@ -115,6 +116,20 @@ export async function startReader(store:TavernStore,threadId:string,html:string,
       }
       if(req.method==='GET' && req.url==='/favicon.ico'){
         res.writeHead(204).end();return;
+      }
+      if(req.method==='GET' && req.url?.startsWith('/api/media?')){
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+        const campaignId = parsedUrl.searchParams.get('campaignId') || '';
+        const file = parsedUrl.searchParams.get('file') || '';
+        const media = campaignId && file ? readCgMediaFile(store, campaignId, file) : null;
+        if (!media) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
+          return;
+        }
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.setHeader('Content-Type', media.mimeType);
+        res.end(media.buffer);
+        return;
       }
       if(req.method==='GET' && (req.url==='/'||req.url==='/reader')){
         res.setHeader('Content-Type','text/html; charset=utf-8');

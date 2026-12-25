@@ -457,6 +457,8 @@ export function buildPreInvocationTail(params: {
   branchId?: string;
   /** When true (right after /ooc or when user asks to rewrite), append a 1-line amend hint */
   suggestAmendHint?: boolean;
+  /** When true (CG mode is 'suggest' or 'auto' with cooldown clear), allow optional freeform cgCue on rp_commit_turn */
+  cgEligibleForCue?: boolean;
 }): {
   text: string;
   newlyTriggeredKeys: string[];
@@ -478,6 +480,7 @@ export function buildPreInvocationTail(params: {
     skipLoreScan = false,
     branchId,
     suggestAmendHint = false,
+    cgEligibleForCue = false,
   } = params;
 
   const vars = {
@@ -538,6 +541,11 @@ export function buildPreInvocationTail(params: {
     if (suggestAmendHint) {
       ruleLines.push(
         `[修订提示] 若本轮是按用户反馈重写/修改上一楼而非推进下一楼，调用 \`rp_commit_turn\` 时请传 \`amend: true\`（整楼覆盖）；若仅保留上一楼前半段、从中间某句后重写后半段，**只需流式输出改写后的后半段**，并传 \`amend: true\` 与 \`amendAfterAnchor: "<原楼保留部分末尾 10~25 字精确原句>"\`，系统将自动无缝拼接并保留旧版本。`,
+      );
+    }
+    if (cgEligibleForCue) {
+      ruleLines.push(
+        `[场景 CG 提示（可选）] 若本楼恰好出现极具画面感的名场面（如新场景首见、关键人物登场、情感高光），可在 \`rp_commit_turn\` 附带可选字段 \`cgCue: { brief, caption?, aspectRatio? }\`（自由描述那一帧的构图、光影、人物外貌/服饰与情绪，由独立美术室绘制，主对话内勿调用画图工具）；普通推进或过渡楼直接省略。`,
       );
     }
   } else if (isSingleTurnOoc) {

@@ -48,6 +48,17 @@ import { spliceAmendedProse } from '../shared/amend.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import { invokeExtensionAction } from '../shared/extensions.js';
 import {
+  attachCgToFloor,
+  generateWithExternalCgProvider,
+  markCgJobStatus,
+  normalizeAspectRatio,
+  queueOrPendingCgOnFloor,
+  resolveCampaignCgPolicy,
+  resolveReferenceImagePaths,
+  shouldAutoTriggerCg,
+} from '../shared/cg-engine.js';
+import type { CgProviderKind, TurnCgCue } from '../shared/types.js';
+import {
   MAX_SAFE_MCP_RECALL_CHARS,
   recallFloorsHybrid,
   type RecallOptions,
@@ -108,6 +119,7 @@ const editorTools = new Set([
   'rp_list_sessions',
   'rp_inspect_campaign_index',
   'rp_validate_data',
+  'rp_cg_studio',
 ]);
 const codexTools = new Set([
   'rp_open_reader',
@@ -117,6 +129,7 @@ const codexTools = new Set([
   'rp_ext_call',
   'rp_list_sessions',
   'rp_read_reference',
+  'rp_cg_studio',
   'rp_app_dispatch',
 ]);
 
@@ -600,6 +613,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           mood: { type: 'string' },
           outfit: { type: 'string' },
           summary: { type: 'string', description: 'Optional 1-line summary of what happened this floor.' },
+          cgCue: {
+            type: 'object',
+            description:
+              'Optional freeform visual cue ONLY when this floor features a genuinely cinematic/memorable moment worth illustrating as a scene CG (handled asynchronously by the separate Art Studio / external engine, never drawn in main chat). Omit on ordinary turns.',
+            properties: {
+              brief: {
+                type: 'string',
+                description:
+                  'Freeform scene description (framing, lighting, character look/outfit as established in this campaign, atmosphere).',
+              },
+              caption: { type: 'string', description: 'Optional short poetic title for the CG card.' },
+              aspectRatio: { type: 'string', description: 'Optional aspect ratio (e.g. "16:9", "4:3", "3:4", "1:1").' },
+            },
+            required: ['brief'],
+          },
           amend: {
             type: 'boolean',
             description:
@@ -816,7 +844,57 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
-    // ---- Multiplexed App-only dispatcher (keeps total MCP tools strictly <= 9, well under AGY's 20-tool cap) ----
+    {
+      name: 'rp_cg_studio',
+      description:
+        'AgyTavern Art Studio tool (for dedicated Art Studio conversations, Codex artist threads, or rp-studio-editor): attach a locally generated CG image (from Antigravity Nano Banana or Codex GPT Image 2) to a story floor, generate via configured external image API (openai-compat / gemini-api), or read/save campaign visual-notes.md.',
+      inputSchema: {
+        type: 'object',
+        required: ['action', 'campaignId'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['attach', 'generate', 'get_visual_notes', 'save_visual_notes'],
+            description: 'Art Studio action to perform.',
+          },
+          campaignId: { type: 'string', description: 'Target campaign ID.' },
+          branchId: { type: 'string', description: 'Optional target branch ID (defaults to active branch).' },
+          floor: { type: 'number', description: 'Target 1-based story floor number (required for attach / generate).' },
+          imagePath: {
+            type: 'string',
+            description: 'Absolute local path of the generated PNG/JPEG/WebP image (required for action="attach").',
+          },
+          caption: { type: 'string', description: 'Optional short caption displayed on the CG card.' },
+          prompt: {
+            type: 'string',
+            description: 'Prompt used to generate the image (required for action="generate", optional metadata for "attach").',
+          },
+          aspectRatio: {
+            type: 'string',
+            description: 'Optional aspect ratio ("16:9" | "4:3" | "3:4" | "1:1", default "16:9").',
+          },
+          provider: {
+            type: 'string',
+            enum: ['host-native', 'openai-compat', 'gemini-api', 'manual'],
+            description: 'Provider tag for attach, or external provider override for generate.',
+          },
+          replaceAssetId: { type: 'string', description: 'Optional existing CG asset ID to replace in place.' },
+          useCardAvatarRef: {
+            type: 'boolean',
+            description: 'Opt-in: include character card avatar.png as reference image (default false).',
+          },
+          usePinnedRef: {
+            type: 'boolean',
+            description: 'Opt-in: include campaign pinned reference CG (default false).',
+          },
+          content: {
+            type: 'string',
+            description: 'Markdown visual notes content for action="save_visual_notes".',
+          },
+        },
+      },
+    },
+    // ---- Multiplexed App-only dispatcher (keeps total MCP tools strictly <= 11, well under AGY's 20-tool cap) ----
     {
       name: 'rp_app_dispatch',
       description: 'Unified AgyTavern MCP App UI dispatcher (invisible to the model).',
@@ -829,6 +907,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             enum: [
               'get_state',
               'get_avatars',
+              'get_cg_media',
+              'cg_action',
               'focus_from_turn',
               'update_campaign',
               'import_st',
@@ -1272,6 +1352,23 @@ async function handleTool(req: CallToolRequest) {
             })
           : { draft: baseDraft, vars: store.getCampaignVars(camp.id, branch.id) };
 
+        const rawCgCue =
+          args.cgCue && typeof args.cgCue === 'object' && !Array.isArray(args.cgCue)
+            ? (args.cgCue as Record<string, unknown>)
+            : null;
+        const parsedCgCue: TurnCgCue | undefined =
+          rawCgCue && typeof rawCgCue.brief === 'string' && rawCgCue.brief.trim()
+            ? {
+                brief: rawCgCue.brief.trim(),
+                ...(typeof rawCgCue.caption === 'string' && rawCgCue.caption.trim()
+                  ? { caption: rawCgCue.caption.trim() }
+                  : {}),
+                ...(typeof rawCgCue.aspectRatio === 'string' && rawCgCue.aspectRatio.trim()
+                  ? { aspectRatio: normalizeAspectRatio(rawCgCue.aspectRatio) }
+                  : {}),
+              }
+            : undefined;
+
         const turn = store.appendTurn(
           camp.id,
           {
@@ -1284,6 +1381,7 @@ async function handleTool(req: CallToolRequest) {
             ...(processed.draft.status ? { status: processed.draft.status } : {}),
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
+            ...(parsedCgCue ? { cgCue: parsedCgCue } : {}),
             branchId: branch.id,
             ...(parentTurnId ? { parentTurnId } : {}),
             ...(branch.conversationId ? { conversationId: branch.conversationId } : {}),
@@ -1306,6 +1404,77 @@ async function handleTool(req: CallToolRequest) {
           commitFloor,
           branch.arcNumber,
         );
+
+        // Non-blocking auto-CG trigger when director emitted a cgCue and cooldown permits
+        if (parsedCgCue && !amendTarget && shouldAutoTriggerCg(store, camp, branch, turn.floor)) {
+          const cgPolicy = resolveCampaignCgPolicy(cfg, camp);
+          const fullPrompt = [cgPolicy.styleNote, parsedCgCue.brief].filter(Boolean).join('\n\n');
+          if (cgPolicy.provider === 'host-native') {
+            if (!codex) {
+              queueOrPendingCgOnFloor(store, {
+                campaignId: camp.id,
+                branchId: branch.id,
+                floor: turn.floor,
+                status: 'queued',
+                provider: 'host-native',
+                prompt: parsedCgCue.brief,
+                caption: parsedCgCue.caption,
+                aspectRatio: parsedCgCue.aspectRatio || '16:9',
+                useCardAvatarRef: cgPolicy.useCardAvatarRef,
+                usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
+              });
+            }
+          } else {
+            const extProvider = cgPolicy.provider;
+            const pendingAsset = queueOrPendingCgOnFloor(store, {
+              campaignId: camp.id,
+              branchId: branch.id,
+              floor: turn.floor,
+              status: 'pending',
+              provider: extProvider,
+              prompt: fullPrompt,
+              caption: parsedCgCue.caption,
+              aspectRatio: parsedCgCue.aspectRatio || '16:9',
+              useCardAvatarRef: cgPolicy.useCardAvatarRef,
+              usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
+            });
+            const refs = resolveReferenceImagePaths(store, camp, {
+              useCardAvatarRef: cgPolicy.useCardAvatarRef,
+              usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
+            });
+            void generateWithExternalCgProvider(store, {
+              provider: extProvider,
+              prompt: fullPrompt,
+              aspectRatio: parsedCgCue.aspectRatio || '16:9',
+              referenceImages: refs,
+            })
+              .then((img) => {
+                attachCgToFloor(store, {
+                  campaignId: camp.id,
+                  branchId: branch.id,
+                  floor: turn.floor,
+                  imageBuffer: img.buffer,
+                  caption: parsedCgCue.caption,
+                  prompt: img.revisedPrompt || fullPrompt,
+                  provider: extProvider,
+                  aspectRatio: parsedCgCue.aspectRatio || '16:9',
+                  replaceAssetId: pendingAsset.id,
+                });
+                bumpStateMutationNonce();
+              })
+              .catch((err) => {
+                markCgJobStatus(store, {
+                  campaignId: camp.id,
+                  branchId: branch.id,
+                  floor: turn.floor,
+                  assetId: pendingAsset.id,
+                  status: 'failed',
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                bumpStateMutationNonce();
+              });
+          }
+        }
 
         store.saveBranch(camp.id, {
           ...reconciledCommit.branch,
@@ -1656,6 +1825,145 @@ async function handleTool(req: CallToolRequest) {
             })),
           },
         };
+      }
+
+      case 'rp_cg_studio': {
+        const subAction = typeof args.action === 'string' ? args.action.trim() : '';
+        const campaignId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
+        if (!campaignId) throw new Error('campaignId 不能为空');
+        const camp = store.getCampaign(campaignId);
+        if (!camp) throw new Error(`未找到剧目：${campaignId}`);
+
+        if (subAction === 'get_visual_notes') {
+          const notes = store.getCampaignVisualNotes(camp.id);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: notes
+                  ? `# 《${camp.name}》本局视觉备忘\n\n${notes}`
+                  : `《${camp.name}》暂无视觉备忘（可使用 rp_cg_studio action="save_visual_notes" 保存）。`,
+              },
+            ],
+            structuredContent: { campaignId: camp.id, visualNotes: notes },
+          };
+        }
+
+        if (subAction === 'save_visual_notes') {
+          const content = typeof args.content === 'string' ? args.content : '';
+          store.saveCampaignVisualNotes(camp.id, content);
+          bumpStateMutationNonce();
+          return {
+            content: [
+              {
+                type: 'text',
+                text: content.trim()
+                  ? `✅ 已保存《${camp.name}》的本局视觉备忘（${content.trim().length} 字）。`
+                  : `✅ 已清空《${camp.name}》的本局视觉备忘。`,
+              },
+            ],
+            structuredContent: { campaignId: camp.id, saved: true },
+          };
+        }
+
+        const branchId = typeof args.branchId === 'string' && args.branchId.trim()
+          ? args.branchId.trim()
+          : camp.activeBranchId || store.getActiveBranch(camp.id)?.id;
+        const floor = toFiniteNumber(args.floor);
+        if (floor === undefined || floor < 1) {
+          throw new Error('请指定有效的楼层号 floor (>= 1)');
+        }
+
+        if (subAction === 'attach') {
+          const imagePath = typeof args.imagePath === 'string' ? args.imagePath.trim() : '';
+          if (!imagePath) throw new Error('action="attach" 必须提供 imagePath');
+          const providerRaw = typeof args.provider === 'string' ? args.provider : 'host-native';
+          const provider: CgProviderKind | 'manual' =
+            providerRaw === 'openai-compat' ||
+            providerRaw === 'gemini-api' ||
+            providerRaw === 'manual'
+              ? providerRaw
+              : 'host-native';
+          const attached = attachCgToFloor(store, {
+            campaignId: camp.id,
+            branchId,
+            floor: Math.floor(floor),
+            imagePath,
+            caption: typeof args.caption === 'string' ? args.caption : undefined,
+            prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+            aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio : undefined,
+            provider,
+            replaceAssetId: typeof args.replaceAssetId === 'string' ? args.replaceAssetId : undefined,
+          });
+          bumpStateMutationNonce();
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `✅ 已将场景 CG 挂载到《${camp.name}》第 #${Math.floor(floor)} 楼（文件：${attached.asset.file}，右侧阅读器将自动刷新显示）。`,
+              },
+            ],
+            structuredContent: {
+              campaignId: camp.id,
+              branchId: attached.asset.branchId,
+              floor: Math.floor(floor),
+              asset: attached.asset,
+            },
+          };
+        }
+
+        if (subAction === 'generate') {
+          const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+          if (!prompt) throw new Error('action="generate" 必须提供 prompt');
+          const policy = resolveCampaignCgPolicy(store.getConfig(), camp);
+          const requestedProv = typeof args.provider === 'string' ? args.provider : '';
+          const extProvider: 'openai-compat' | 'gemini-api' =
+            requestedProv === 'gemini-api'
+              ? 'gemini-api'
+              : requestedProv === 'openai-compat'
+                ? 'openai-compat'
+                : policy.provider === 'gemini-api'
+                  ? 'gemini-api'
+                  : 'openai-compat';
+          const refs = resolveReferenceImagePaths(store, camp, {
+            useCardAvatarRef: args.useCardAvatarRef === true,
+            usePinnedRef: args.usePinnedRef === true,
+          });
+          const generated = await generateWithExternalCgProvider(store, {
+            provider: extProvider,
+            prompt,
+            aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio : '16:9',
+            referenceImages: refs,
+          });
+          const attached = attachCgToFloor(store, {
+            campaignId: camp.id,
+            branchId,
+            floor: Math.floor(floor),
+            imageBuffer: generated.buffer,
+            caption: typeof args.caption === 'string' ? args.caption : undefined,
+            prompt: generated.revisedPrompt || prompt,
+            aspectRatio: typeof args.aspectRatio === 'string' ? args.aspectRatio : '16:9',
+            provider: extProvider,
+            replaceAssetId: typeof args.replaceAssetId === 'string' ? args.replaceAssetId : undefined,
+          });
+          bumpStateMutationNonce();
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `✅ 已通过 ${extProvider} 生成场景 CG 并挂载到《${camp.name}》第 #${Math.floor(floor)} 楼（${attached.asset.file}）。`,
+              },
+            ],
+            structuredContent: {
+              campaignId: camp.id,
+              branchId: attached.asset.branchId,
+              floor: Math.floor(floor),
+              asset: attached.asset,
+            },
+          };
+        }
+
+        throw new Error(`不支持的 rp_cg_studio action: ${subAction}`);
       }
 
       case 'rp_inspect_campaign_index': {

@@ -37,6 +37,11 @@ import {
 } from '../shared/css-engine.js';
 import { getHostThemePluginStatus } from '../shared/host-theme-plugin.js';
 import {
+  collectBranchCgGallery,
+  expandEnvSecret,
+  resolveCampaignCgPolicy,
+} from '../shared/cg-engine.js';
+import {
   AGY_TAVERN_VERSION,
   type CampaignBranch,
   type CampaignMeta,
@@ -386,6 +391,7 @@ export function computeQuickStateVersion(
     effCampId,
     resolvedBranchId,
     statSigSafe(path.join(dataDir, 'config.json')),
+    statSigSafe(path.join(dataDir, 'runtime', 'cg-secrets.json')),
     statSigSafe(path.join(dataDir, 'hook-state.json')),
     statSigSafe(path.join(dataDir, 'active-turn.json')),
     statSigSafe(path.join(dataDir, 'taste-anchors.md')),
@@ -399,6 +405,8 @@ export function computeQuickStateVersion(
     campDir ? statSigSafe(path.join(campDir, 'meta.json')) : '0:0',
     campDir ? statSigSafe(path.join(campDir, 'branches.json')) : '0:0',
     campDir ? statSigSafe(path.join(campDir, 'taste-anchors.md')) : '0:0',
+    campDir ? statSigSafe(path.join(campDir, 'visual-notes.md')) : '0:0',
+    campDir ? statSigSafe(path.join(campDir, 'cg')) : '0:0',
     campDir ? statSigSafe(path.join(campDir, 'vars.json')) : '0:0',
     statSigSafe(rt.brainRootDir),
     String(Math.floor(Date.now() / 60_000)),
@@ -940,15 +948,58 @@ export function buildStatePayload(
         ...(resolvedAgy.branch?.id ? { branchId: resolvedAgy.branch.id } : {}),
         bindable: resolvedAgy.bindable,
         sessionInjected: resolvedAgy.sessionInjected,
+        ...(resolvedAgy.isArtStudio ? { isArtStudio: true } : {}),
       };
     }
     return null;
   })();
 
+  const cgSecrets = store.getCgSecrets();
+  const effectiveCgPolicy = resolveCampaignCgPolicy(config, activeCampaign);
+  const allVisibleTurns = [...priorArcTurns, ...currentArcTurns];
+  const cgGallery = activeCampaign
+    ? collectBranchCgGallery(allVisibleTurns, activeCampaign.cgPinnedRefAsset?.file)
+    : [];
+  const storyConversationId =
+    activeBranch?.conversationId ||
+    branches.find((b) => b.conversationId)?.conversationId ||
+    undefined;
+
   return {
     config,
     ...(isCodexUi ? { codexReader: true } : {}),
     ...(isAgySidecar ? { agySidecar: true } : {}),
+    ...(resolvedAgy?.isArtStudio ? { isArtStudioConversation: true } : {}),
+    cgStatus: {
+      defaultMode: config.cgDefaultMode || 'off',
+      defaultProvider: config.cgDefaultProvider || 'host-native',
+      cooldownFloors: config.cgCooldownFloors ?? 4,
+      styleNote: config.cgStyleNote || '',
+      artModel: config.cgArtModel || 'flash',
+      openaiBaseUrl: config.cgOpenAiBaseUrl || '',
+      openaiModel: config.cgOpenAiModel || '',
+      geminiBaseUrl: config.cgGeminiBaseUrl || '',
+      geminiModel: config.cgGeminiModel || '',
+      hasOpenAiKey: Boolean(expandEnvSecret(cgSecrets.openaiApiKey)),
+      hasGeminiKey: Boolean(expandEnvSecret(cgSecrets.geminiApiKey)),
+    },
+    campaignCg: activeCampaign
+      ? {
+          effectiveMode: effectiveCgPolicy.mode,
+          effectiveProvider: effectiveCgPolicy.provider,
+          modeOverride: activeCampaign.cgMode || '',
+          providerOverride: activeCampaign.cgProvider || '',
+          cooldownFloors: effectiveCgPolicy.cooldownFloors,
+          styleNote: activeCampaign.cgStyleNote ?? '',
+          useCardAvatarRef: Boolean(activeCampaign.cgUseCardAvatarRef),
+          hasCardAvatar: Boolean(activeCard && store.cardAvatarFilePath(activeCard.id)),
+          pinnedRefAsset: activeCampaign.cgPinnedRefAsset || null,
+          artConversationId: activeCampaign.artConversationId || '',
+          storyConversationId: storyConversationId || '',
+          visualNotes: store.getCampaignVisualNotes(activeCampaign.id),
+        }
+      : null,
+    cgGallery,
     campaigns: enrichedCampaigns,
     activeCampaign,
     activeBranch: activeBranch

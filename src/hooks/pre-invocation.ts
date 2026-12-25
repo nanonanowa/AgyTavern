@@ -29,6 +29,7 @@ import {
 } from '../shared/session-binder.js';
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
 import { runExtensionsSlashCommand } from '../shared/extensions.js';
+import { resolveCampaignCgPolicy, shouldAutoTriggerCg } from '../shared/cg-engine.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -70,6 +71,10 @@ export async function runPreInvocation(
   terminationBehavior?: string;
 }> {
   const store = new TavernStore(workspaceRoot);
+  // Dedicated Art Studio conversations never trigger RP director story hooks
+  if (payload.conversationId && store.findCampaignByArtConversation(payload.conversationId)) {
+    return {};
+  }
   const latestUserInfo = readLatestUserStepInfo(payload.transcriptPath, payload.conversationId);
   const latestUserStepIndex = latestUserInfo?.stepIndex;
 
@@ -966,6 +971,13 @@ export async function runPreInvocation(
       effectiveUserInput,
     );
   const extraPreBlocks = [...preProc.extraBlocks];
+  const cgPolicy = resolveCampaignCgPolicy(cfg, campaign);
+  const nextStoryFloor = (arcTurns.at(-1)?.floor || 0) + 1;
+  const cgEligibleForCue =
+    effectiveMode === 'theater' &&
+    !isSingleTurnOoc &&
+    (cgPolicy.mode === 'suggest' ||
+      (cgPolicy.mode === 'auto' && shouldAutoTriggerCg(store, campaign, branch, nextStoryFloor)));
   const tail = buildPreInvocationTail({
     campaign,
     card,
@@ -983,6 +995,7 @@ export async function runPreInvocation(
     branchId: branch.id,
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
+    cgEligibleForCue,
   });
 
   convState.campaignId = campaign.id;

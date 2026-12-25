@@ -48,6 +48,78 @@ export interface TurnRevisionItem {
   revisionNumber: number;
 }
 
+export type CgMode = 'off' | 'suggest' | 'auto';
+export type CgProviderKind = 'host-native' | 'openai-compat' | 'gemini-api';
+
+export interface TurnCgCue {
+  brief: string;
+  caption?: string;
+  aspectRatio?: string;
+}
+
+export interface TurnCgAsset {
+  id: string;
+  file: string;
+  mimeType: string;
+  caption?: string;
+  prompt?: string;
+  provider: CgProviderKind | 'manual';
+  aspectRatio?: string;
+  status: 'queued' | 'pending' | 'ready' | 'failed';
+  error?: string;
+  branchId?: string;
+  sourceSnippet?: string;
+  useCardAvatarRef?: boolean;
+  usePinnedRef?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CgGalleryItem {
+  id: string;
+  floor: number;
+  branchId: string;
+  file: string;
+  mimeType: string;
+  caption?: string;
+  prompt?: string;
+  provider: CgProviderKind | 'manual';
+  aspectRatio?: string;
+  status: TurnCgAsset['status'];
+  error?: string;
+  createdAt: string;
+  isPinnedRef?: boolean;
+}
+
+export interface CgGlobalStatus {
+  defaultMode: CgMode;
+  defaultProvider: CgProviderKind;
+  cooldownFloors: number;
+  styleNote: string;
+  artModel: string;
+  openaiBaseUrl: string;
+  openaiModel: string;
+  geminiBaseUrl: string;
+  geminiModel: string;
+  hasOpenAiKey: boolean;
+  hasGeminiKey: boolean;
+}
+
+export interface CampaignCgInfo {
+  effectiveMode: CgMode;
+  effectiveProvider: CgProviderKind;
+  modeOverride: CgMode | '';
+  providerOverride: CgProviderKind | '';
+  cooldownFloors: number;
+  styleNote: string;
+  useCardAvatarRef: boolean;
+  hasCardAvatar: boolean;
+  pinnedRefAsset: { file: string; caption?: string; floor?: number } | null;
+  artConversationId: string;
+  storyConversationId: string;
+  visualNotes: string;
+}
+
 export interface TurnItem {
   id: string;
   floor: number;
@@ -77,6 +149,8 @@ export interface TurnItem {
   starred?: boolean;
   starNote?: string;
   folded?: boolean;
+  cgCue?: TurnCgCue;
+  cgAssets?: TurnCgAsset[];
 }
 
 export interface PresetModule {
@@ -296,6 +370,10 @@ export interface ActiveBranchInfo {
 export interface StudioState {
   codexReader?: boolean;
   agySidecar?: boolean;
+  isArtStudioConversation?: boolean;
+  cgStatus?: CgGlobalStatus;
+  campaignCg?: CampaignCgInfo | null;
+  cgGallery?: CgGalleryItem[];
   config: {
     activeCampaignId: string;
     activePresetId: string;
@@ -369,6 +447,7 @@ export interface StudioState {
     branchId?: string;
     bindable: boolean;
     sessionInjected: boolean;
+    isArtStudio?: boolean;
   } | null;
   silentBound?: boolean;
   activeCard: {

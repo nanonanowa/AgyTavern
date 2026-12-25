@@ -7,6 +7,15 @@ import { applyLayeredCustomCssToDocument } from './html-panel';
 import { collectRenderedSearchHits, type ReaderSearchHitInfo } from './reader-search';
 import { SetupTab } from './SetupTab';
 import {
+  canUseDirectHttpMedia,
+  CgComposerModal,
+  CgGalleryModal,
+  CgLightboxModal,
+  FloorCgStrip,
+  type CgComposerDraft,
+  type CgLightboxTarget,
+} from './CgStudio';
+import {
   buildRailEntries,
   formatRailItemClock,
   type RailGroupEntry,
@@ -84,6 +93,18 @@ function AgyTavernApp() {
     floor: number;
     anchor: string;
     instruction: string;
+  } | null>(null);
+  const [cgComposer, setCgComposer] = useState<CgComposerDraft | null>(null);
+  const [cgLightbox, setCgLightbox] = useState<CgLightboxTarget | null>(null);
+  const [cgGalleryOpen, setCgGalleryOpen] = useState(false);
+  const [dismissedCgCueFloors, setDismissedCgCueFloors] = useState<Record<number, boolean>>({});
+  const [cgMediaCache, setCgMediaCache] = useState<Record<string, string>>({});
+  const cgMediaInFlightRef = useRef<Set<string>>(new Set());
+  const [selectionCgPill, setSelectionCgPill] = useState<{
+    floor: number;
+    text: string;
+    x: number;
+    y: number;
   } | null>(null);
   const [onboardingDragOver, setOnboardingDragOver] = useState(false);
   const onboardingFileRef = useRef<HTMLInputElement | null>(null);
@@ -500,6 +521,7 @@ function AgyTavernApp() {
         'rp_app_search_floors',
         'rp_app_export_asset',
         'rp_app_manage_asset',
+        'rp_app_cg_action',
       ]);
       if (scopedTools.has(name) && !isCampaignChange) {
         if (!('campaignId' in scopedArgs) && curView.campaignId) {
@@ -1057,6 +1079,108 @@ function AgyTavernApp() {
   const openFile = useCallback((fileUri: string) => {
     transportRef.current?.openFile(fileUri);
   }, []);
+
+  const useDirectHttpMedia = useMemo(() => canUseDirectHttpMedia(hostMode), [hostMode]);
+
+  const requestLazyCgMedia = useCallback((campaignId: string, file: string) => {
+    const key = `${campaignId}:${file}`;
+    if (!campaignId || !file || cgMediaInFlightRef.current.has(key)) return;
+    const transport = transportRef.current;
+    if (!transport) return;
+    cgMediaInFlightRef.current.add(key);
+    void transport
+      .dispatch('get_cg_media', { campaignId, file })
+      .then((res) => {
+        const sc = res?.structuredContent as { dataUrl?: string } | undefined;
+        if (sc?.dataUrl) {
+          setCgMediaCache((prev) => ({ ...prev, [key]: sc.dataUrl! }));
+        }
+      })
+      .catch(() => {
+        // ignore transient lazy media failure
+      })
+      .finally(() => {
+        cgMediaInFlightRef.current.delete(key);
+      });
+  }, []);
+
+  const runCgAction = useCallback(
+    async (payload: Record<string, unknown>) => {
+      const res = await callTool('rp_app_cg_action', payload);
+      const sc = res?.structuredContent as
+        | {
+            copyPrompt?: string;
+            artConversationId?: string;
+            openArtStudio?: boolean;
+            toast?: string;
+          }
+        | undefined;
+      if (sc?.copyPrompt) {
+        await copyText(sc.copyPrompt, sc.toast || '已复制美术室指令到剪贴板');
+      }
+      if (sc?.openArtStudio && sc?.artConversationId && canSwitchConversation) {
+        openConversation(sc.artConversationId);
+      }
+      return res;
+    },
+    [callTool, canSwitchConversation, copyText, openConversation],
+  );
+
+  // Floating "🎨 画这一段" pill when user selects text inside any story floor
+  useEffect(() => {
+    if (tab !== 'reader' || !state?.activeCampaign) {
+      setSelectionCgPill(null);
+      return;
+    }
+    const updateSelectionPill = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelectionCgPill(null);
+        return;
+      }
+      const text = sel.toString().trim();
+      if (text.length < 6 || text.length > 1500) {
+        setSelectionCgPill(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const commonNode =
+        range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.commonAncestorContainer as Element)
+          : range.commonAncestorContainer.parentElement;
+      const floorHost = commonNode?.closest('[data-cg-floor]');
+      if (!floorHost) {
+        setSelectionCgPill(null);
+        return;
+      }
+      const floorNum = Number(floorHost.getAttribute('data-cg-floor'));
+      if (!Number.isFinite(floorNum) || floorNum < 1) {
+        setSelectionCgPill(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        setSelectionCgPill(null);
+        return;
+      }
+      setSelectionCgPill({
+        floor: floorNum,
+        text,
+        x: Math.max(76, Math.min(window.innerWidth - 76, rect.left + rect.width / 2)),
+        y: Math.max(54, rect.top - 8),
+      });
+    };
+    const clearPill = () => setSelectionCgPill(null);
+    document.addEventListener('mouseup', updateSelectionPill);
+    document.addEventListener('keyup', updateSelectionPill);
+    const scroller = mainScrollRef.current;
+    scroller?.addEventListener('scroll', clearPill, { passive: true });
+    return () => {
+      document.removeEventListener('mouseup', updateSelectionPill);
+      document.removeEventListener('keyup', updateSelectionPill);
+      scroller?.removeEventListener('scroll', clearPill);
+    };
+  }, [tab, state?.activeCampaign?.id]);
 
   const sendToChat = useCallback(
     async (text: string) => {
@@ -1781,11 +1905,32 @@ function AgyTavernApp() {
               </button>
             </div>
           )}
-          {camp && !isViewingBoundChat && (
+          {camp && !isViewingBoundChat && !state?.isArtStudioConversation && (
             <span className="tag" title="当前左侧对话未绑定此剧目，处于只读浏览模式">
               👀 仅浏览
             </span>
           )}
+          {camp && (() => {
+            const readyCount = (state?.cgGallery || []).filter((g) => g.status === 'ready').length;
+            const pendingCount = (state?.cgGallery || []).filter(
+              (g) => g.status === 'pending' || g.status === 'queued',
+            ).length;
+            return (
+              <button
+                className={`icon-btn ${pendingCount > 0 ? 'on' : ''}`}
+                disabled={busy}
+                onClick={() => setCgGalleryOpen(true)}
+                title={
+                  pendingCount > 0
+                    ? `场景 CG 画廊（${readyCount} 张已解锁，${pendingCount} 张绘制中…）`
+                    : `场景 CG 画廊与独立美术室（${readyCount} 张）`
+                }
+              >
+                🖼{readyCount > 0 ? ` ${readyCount}` : ''}
+                {pendingCount > 0 ? ' ·' : ''}
+              </button>
+            );
+          })()}
           <button
             className="icon-btn"
             disabled={busy}
@@ -1808,6 +1953,28 @@ function AgyTavernApp() {
           ) : null}
         </button>
       </div>
+
+      {state?.isArtStudioConversation && camp && (
+        <div className="art-studio-banner">
+          <span>
+            🎨 当前位于《<strong>{camp.name}</strong>》专属美术室（独立副对话，讨论人设与出图不污染主剧情）
+          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="btn sm" onClick={() => setCgGalleryOpen(true)}>
+              🖼 CG 画廊 / 视觉备忘
+            </button>
+            {canSwitchConversation && state.campaignCg?.storyConversationId && (
+              <button
+                type="button"
+                className="btn sm primary"
+                onClick={() => openConversation(state.campaignCg!.storyConversationId)}
+              >
+                ↗ 返回主剧情对话
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {mcpMismatchNotice && (
         <div className="toast-bar error">
@@ -3414,6 +3581,21 @@ function AgyTavernApp() {
                             )}
                             <button
                               className="icon-btn"
+                              disabled={busy}
+                              onClick={() =>
+                                setCgComposer({
+                                  floor: turn.floor,
+                                  prompt: turn.cgCue?.brief || '',
+                                  caption: turn.cgCue?.caption || '',
+                                  aspectRatio: turn.cgCue?.aspectRatio || '16:9',
+                                })
+                              }
+                              title={`为第 #${turn.floor} 楼生成场景 CG（也可先在正文中划选一小段文字）`}
+                            >
+                              🎨
+                            </button>
+                            <button
+                              className="icon-btn"
                               onClick={() =>
                                 copyText(viewingRev.game, `已复制第 #${turn.floor} 楼正文`)
                               }
@@ -3591,7 +3773,7 @@ function AgyTavernApp() {
                                 <HighlightText text={turn.userMessage} query={activeHighlightQuery} />
                               </div>
                             )}
-                            <div data-search-section="正文">
+                            <div data-search-section="正文" data-cg-floor={turn.floor}>
                               <RpMarkdown
                                 className="prose"
                                 style={{ fontSize, lineHeight }}
@@ -3599,6 +3781,62 @@ function AgyTavernApp() {
                                 highlightQuery={activeHighlightQuery}
                               />
                             </div>
+                            {camp && (
+                              <FloorCgStrip
+                                campaignId={camp.id}
+                                floor={turn.floor}
+                                assets={turn.cgAssets || []}
+                                cgCue={turn.cgCue}
+                                campaignCg={state?.campaignCg}
+                                useDirectHttp={useDirectHttpMedia}
+                                cgMediaCache={cgMediaCache}
+                                onRequestLazyMedia={requestLazyCgMedia}
+                                dismissedCue={Boolean(dismissedCgCueFloors[turn.floor])}
+                                onDismissCue={() =>
+                                  setDismissedCgCueFloors((prev) => ({
+                                    ...prev,
+                                    [turn.floor]: true,
+                                  }))
+                                }
+                                canSwitchConversation={canSwitchConversation}
+                                onOpenArtStudio={() =>
+                                  void runCgAction({ action: 'open_art_studio' })
+                                }
+                                onOpenComposer={(draft) => setCgComposer(draft)}
+                                onQuickGenerateFromCue={(cue) =>
+                                  void runCgAction({
+                                    action: 'generate',
+                                    floor: turn.floor,
+                                    prompt: cue.brief,
+                                    caption: cue.caption || '',
+                                    aspectRatio: cue.aspectRatio || '16:9',
+                                    useCardAvatarRef: Boolean(state?.campaignCg?.useCardAvatarRef),
+                                    usePinnedRef: Boolean(state?.campaignCg?.pinnedRefAsset?.file),
+                                  })
+                                }
+                                onOpenLightbox={(target) => setCgLightbox(target)}
+                                onPinRef={(asset) =>
+                                  void runCgAction(
+                                    state?.campaignCg?.pinnedRefAsset?.file === asset.file
+                                      ? { action: 'unpin_ref' }
+                                      : {
+                                          action: 'pin_ref',
+                                          file: asset.file,
+                                          floor: turn.floor,
+                                          caption: asset.caption || `第 #${turn.floor} 楼 CG`,
+                                        },
+                                  )
+                                }
+                                onDeleteCg={(assetId) =>
+                                  void runCgAction({
+                                    action: 'delete_cg',
+                                    floor: turn.floor,
+                                    assetId,
+                                  })
+                                }
+                                busy={busy}
+                              />
+                            )}
                             {viewingRev.panels && viewingRev.panels.length > 0 && (
                               <div className="turn-panels" data-search-section="面板">
                                 {viewingRev.panels.map((panel, pi) => {
@@ -3936,6 +4174,7 @@ function AgyTavernApp() {
               applyingUpdate={applyingUpdate}
               onCheckUpdate={() => void runUpdateCheck(true)}
               onApplyUpdate={() => void runApplyUpdate()}
+              runCgAction={runCgAction}
             />
           )}
         </div>
@@ -4168,6 +4407,128 @@ function AgyTavernApp() {
           );
         })()}
       </div>
+
+      {selectionCgPill && (
+        <button
+          type="button"
+          className="cg-selection-pill"
+          style={{ left: `${selectionCgPill.x}px`, top: `${selectionCgPill.y}px` }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            const picked = selectionCgPill;
+            setSelectionCgPill(null);
+            window.getSelection()?.removeAllRanges();
+            setCgComposer({
+              floor: picked.floor,
+              prompt: '',
+              sourceSnippet: picked.text,
+            });
+          }}
+        >
+          🎨 画这一段（#{selectionCgPill.floor}）
+        </button>
+      )}
+
+      {cgComposer && camp && (
+        <CgComposerModal
+          draft={cgComposer}
+          campaignCg={state?.campaignCg}
+          cgStatus={state?.cgStatus}
+          isAgySidecar={isAgySidecar}
+          canSwitchConversation={canSwitchConversation}
+          busy={busy}
+          onClose={() => setCgComposer(null)}
+          onSubmit={(opts) => {
+            setCgComposer(null);
+            void runCgAction({ action: 'generate', ...opts });
+          }}
+        />
+      )}
+
+      {cgLightbox && camp && (
+        <CgLightboxModal
+          campaignId={camp.id}
+          target={cgLightbox}
+          pinnedFile={state?.campaignCg?.pinnedRefAsset?.file}
+          useDirectHttp={useDirectHttpMedia}
+          cgMediaCache={cgMediaCache}
+          onRequestLazyMedia={requestLazyCgMedia}
+          canSwitchConversation={canSwitchConversation}
+          onClose={() => setCgLightbox(null)}
+          onPinToggle={() =>
+            void runCgAction(
+              state?.campaignCg?.pinnedRefAsset?.file === cgLightbox.asset.file
+                ? { action: 'unpin_ref' }
+                : {
+                    action: 'pin_ref',
+                    file: cgLightbox.asset.file,
+                    floor: cgLightbox.floor,
+                    caption: cgLightbox.asset.caption || `第 #${cgLightbox.floor} 楼 CG`,
+                  },
+            )
+          }
+          onRedraw={() => {
+            const t = cgLightbox;
+            setCgLightbox(null);
+            setCgComposer({
+              floor: t.floor,
+              prompt: t.asset.prompt || t.asset.sourceSnippet || '',
+              sourceSnippet: t.asset.sourceSnippet,
+              caption: t.asset.caption || '',
+              aspectRatio: t.asset.aspectRatio || '16:9',
+            });
+          }}
+          onOpenArtStudio={() => {
+            setCgLightbox(null);
+            void runCgAction({ action: 'open_art_studio' });
+          }}
+          onDelete={() => {
+            const t = cgLightbox;
+            setCgLightbox(null);
+            void runCgAction({
+              action: 'delete_cg',
+              floor: t.floor,
+              assetId: t.asset.id,
+            });
+          }}
+          onCopyPrompt={(p) => void copyText(p, '已复制生图 Prompt')}
+        />
+      )}
+
+      {cgGalleryOpen && camp && (
+        <CgGalleryModal
+          campaignId={camp.id}
+          campaignName={camp.name}
+          gallery={state?.cgGallery || []}
+          campaignCg={state?.campaignCg}
+          useDirectHttp={useDirectHttpMedia}
+          cgMediaCache={cgMediaCache}
+          onRequestLazyMedia={requestLazyCgMedia}
+          canSwitchConversation={canSwitchConversation}
+          isAgySidecar={isAgySidecar}
+          busy={busy}
+          onClose={() => setCgGalleryOpen(false)}
+          onJumpFloor={(floor) => {
+            setTab('reader');
+            window.setTimeout(() => {
+              const el = floorElsRef.current[`floor-${floor}`];
+              el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 60);
+          }}
+          onOpenLightbox={(target) => {
+            setCgGalleryOpen(false);
+            setCgLightbox(target);
+          }}
+          onOpenArtStudio={() => {
+            setCgGalleryOpen(false);
+            void runCgAction({ action: 'open_art_studio' });
+          }}
+          onSaveVisualNotes={(notes) =>
+            void runCgAction({ action: 'save_campaign_cg', visualNotes: notes })
+          }
+          onUnpinRef={() => void runCgAction({ action: 'unpin_ref' })}
+        />
+      )}
     </div>
   );
 }

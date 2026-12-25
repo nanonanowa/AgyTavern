@@ -21,6 +21,7 @@ import type {
   CampaignBranch,
   CampaignMeta,
   CampaignSessionRecord,
+  CgSecrets,
   CharacterCardData,
   ConversationHookState,
   GlobalConfig,
@@ -73,6 +74,10 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   allowCardCss: true,
   allowedImageDomains: [],
   autoCheckUpdates: true,
+  cgDefaultMode: 'off',
+  cgDefaultProvider: 'host-native',
+  cgCooldownFloors: 4,
+  cgArtModel: 'flash',
 };
 
 function findInstalledRepoRoot(): string | null {
@@ -952,7 +957,15 @@ export class TavernStore {
     patch: Partial<
       Pick<
         StoryTurn,
-        'userMessage' | 'game' | 'comment' | 'tags' | 'panels' | 'varsSnapshot' | 'amendInstruction'
+        | 'userMessage'
+        | 'game'
+        | 'comment'
+        | 'tags'
+        | 'panels'
+        | 'varsSnapshot'
+        | 'amendInstruction'
+        | 'cgCue'
+        | 'cgAssets'
       >
     >,
   ): StoryTurn | null {
@@ -977,6 +990,82 @@ export class TavernStore {
   public branchDir(campaignId: string, branchId: string): string {
     const safeBranch = sanitizeId(branchId, 'br');
     return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'branches', safeBranch));
+  }
+
+  public campaignCgDir(campaignId: string): string {
+    return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'cg'));
+  }
+
+  public campaignVisualNotesPath(campaignId: string): string {
+    return this.assertInDataDir(path.join(this.campaignDir(campaignId), 'visual-notes.md'));
+  }
+
+  getCampaignVisualNotes(campaignId: string): string {
+    if (!campaignId) return '';
+    const fp = this.campaignVisualNotesPath(campaignId);
+    return fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : '';
+  }
+
+  saveCampaignVisualNotes(campaignId: string, markdown: string): void {
+    if (!campaignId) throw new Error('campaignId is required');
+    const fp = this.campaignVisualNotesPath(campaignId);
+    const clean = String(markdown || '').trim();
+    if (clean) {
+      this.writeFileAtomic(fp, `${clean}\n`);
+    } else if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+    }
+  }
+
+  public cgSecretsPath(): string {
+    return this.assertInDataDir(path.join(this.dataDir, 'runtime', 'cg-secrets.json'));
+  }
+
+  getCgSecrets(): CgSecrets {
+    return this.readJsonSafe<CgSecrets>(this.cgSecretsPath(), {});
+  }
+
+  saveCgSecrets(patch: Partial<CgSecrets>): CgSecrets {
+    const cur = this.getCgSecrets();
+    const next: CgSecrets = { ...cur };
+    if (patch.openaiApiKey !== undefined) {
+      const v = String(patch.openaiApiKey || '').trim();
+      if (v) next.openaiApiKey = v;
+      else delete next.openaiApiKey;
+    }
+    if (patch.geminiApiKey !== undefined) {
+      const v = String(patch.geminiApiKey || '').trim();
+      if (v) next.geminiApiKey = v;
+      else delete next.geminiApiKey;
+    }
+    const fp = this.cgSecretsPath();
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    renameSyncWithRetry(tmp, fp);
+    return next;
+  }
+
+  findCampaignByArtConversation(conversationId: string): CampaignMeta | null {
+    const convId = String(conversationId || '').trim();
+    if (!convId) return null;
+    for (const camp of this.listCampaigns()) {
+      if (camp.artConversationId && camp.artConversationId.trim() === convId) {
+        return camp;
+      }
+    }
+    return null;
+  }
+
+  cardAvatarFilePath(cardId: string): string | null {
+    if (!cardId) return null;
+    const card = this.getCard(cardId);
+    if (!card?.avatarFile) return null;
+    const safeName = path.basename(card.avatarFile);
+    const dir = this.cardDir(card.id);
+    const fp = this.assertInDataDir(path.join(dir, safeName));
+    if (!isPathInside(dir, fp) || !fs.existsSync(fp)) return null;
+    return fp;
   }
 
   /**

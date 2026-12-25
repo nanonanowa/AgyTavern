@@ -2,6 +2,42 @@ export const AGY_TAVERN_VERSION = '0.2.0';
 
 export type RpMode = 'theater' | 'chat';
 
+export type CgMode = 'off' | 'suggest' | 'auto';
+export type CgProviderKind = 'host-native' | 'openai-compat' | 'gemini-api';
+
+export interface TurnCgCue {
+  /** Freeform director visual note for a striking scene moment (no rigid template) */
+  brief: string;
+  caption?: string;
+  aspectRatio?: string;
+}
+
+export interface TurnCgAsset {
+  id: string;
+  /** Filename inside data/campaigns/<campaignId>/cg/ (empty while queued/pending) */
+  file: string;
+  mimeType: string;
+  caption?: string;
+  prompt?: string;
+  provider: CgProviderKind | 'manual';
+  aspectRatio?: string;
+  status: 'queued' | 'pending' | 'ready' | 'failed';
+  error?: string;
+  /** Target branch ID when queued/created so Sidecar auto-dispatcher knows exact branch */
+  branchId?: string;
+  /** User-selected text or custom instruction that initiated this CG */
+  sourceSnippet?: string;
+  useCardAvatarRef?: boolean;
+  usePinnedRef?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CgSecrets {
+  openaiApiKey?: string;
+  geminiApiKey?: string;
+}
+
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 
 export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
@@ -306,6 +342,10 @@ export interface StoryTurn {
   starred?: boolean;
   starNote?: string;
   folded?: boolean;
+  /** Optional lightweight freeform visual cue emitted by director in rp_commit_turn */
+  cgCue?: TurnCgCue;
+  /** Attached scene CG assets (stored on disk under data/campaigns/<id>/cg/; never inline base64) */
+  cgAssets?: TurnCgAsset[];
 }
 
 export interface HandoffTailTurn {
@@ -428,6 +468,24 @@ export interface CampaignMeta {
   pinnedTimelineId?: string;
   /** Last reconciled timeline head turn ID (used to trigger varsSnapshot rollback on Revert/Fork) */
   lastSyncedHeadTurnId?: string;
+  /** Dedicated Art Studio conversation ID bound to this campaign (isolated from story branches) */
+  artConversationId?: string;
+  /** Per-campaign CG mode override (omit to inherit GlobalConfig.cgDefaultMode) */
+  cgMode?: CgMode;
+  /** Per-campaign CG provider override (omit to inherit GlobalConfig.cgDefaultProvider) */
+  cgProvider?: CgProviderKind;
+  /** Minimum floors between automatic CG triggers (default: 4) */
+  cgCooldownFloors?: number;
+  /** Optional freeform art direction / style preference (empty = full LLM freedom) */
+  cgStyleNote?: string;
+  /** Opt-in: pass character card avatar.png as reference image (default false — characters are often improvised) */
+  cgUseCardAvatarRef?: boolean;
+  /** Optional generated CG pinned by user as visual reference for subsequent CGs in THIS campaign */
+  cgPinnedRefAsset?: {
+    file: string;
+    caption?: string;
+    floor?: number;
+  };
 }
 
 export type OutputMode = 'chat_inline' | 'side_panel';
@@ -466,6 +524,24 @@ export interface GlobalConfig {
   autoCheckUpdates?: boolean;
   /** Remembered default extensions automatically mounted onto every newly created campaign */
   defaultExtensionIds?: string[];
+  /** Global default CG trigger mode ('off' | 'suggest' | 'auto', default 'off') */
+  cgDefaultMode?: CgMode;
+  /** Global default CG provider ('host-native' | 'openai-compat' | 'gemini-api', default 'host-native') */
+  cgDefaultProvider?: CgProviderKind;
+  /** Default minimum floor gap between automatic CG triggers (default: 4) */
+  cgCooldownFloors?: number;
+  /** Optional global default freeform style note */
+  cgStyleNote?: string;
+  /** Model tier for Antigravity Art Studio background conversation (default: 'flash') */
+  cgArtModel?: string;
+  /** External OpenAI-compatible Images API base URL (e.g. https://api.openai.com/v1) */
+  cgOpenAiBaseUrl?: string;
+  /** External OpenAI-compatible Images API model ID (e.g. gpt-image-1 / flux) */
+  cgOpenAiModel?: string;
+  /** External Gemini API base URL (default https://generativelanguage.googleapis.com) */
+  cgGeminiBaseUrl?: string;
+  /** External Gemini Image model ID (e.g. gemini-2.5-flash-image) */
+  cgGeminiModel?: string;
 }
 
 export interface ConversationHookState {

@@ -32,6 +32,8 @@ export interface ResolvedAgyConversation {
   bindable: boolean;
   sessionInjected: boolean;
   transcriptPath?: string;
+  /** True when this conversation is bound as a campaign's dedicated Art Studio side thread */
+  isArtStudio?: boolean;
 }
 
 /**
@@ -54,6 +56,22 @@ export function resolveAgySidecarConversation(
 ): ResolvedAgyConversation | null {
   const convId = (conversationId || '').trim();
   if (!convId) return null;
+
+  // Dedicated Art Studio conversations stay strictly isolated from story branches:
+  // they bind directly to their owning campaign in Art Studio mode and are never bindable as RP chat.
+  const artCampaign = store.findCampaignByArtConversation(convId);
+  if (artCampaign) {
+    const activeBranch = store.getActiveBranch(artCampaign.id);
+    return {
+      conversationId: convId,
+      campaign: artCampaign,
+      branch: activeBranch,
+      isNewlyForked: false,
+      bindable: false,
+      sessionInjected: false,
+      isArtStudio: true,
+    };
+  }
 
   const convTurnCtx = store.getConversationTurnContext(convId);
 

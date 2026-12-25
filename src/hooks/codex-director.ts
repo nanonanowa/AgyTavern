@@ -10,6 +10,7 @@ import { getBranchAncestryTurns } from '../shared/branch-engine.js';
 import { buildPreInvocationTail, buildSessionStartSections, buildPostCheckpointRehydrationSections, estimateArcContextTokens } from '../shared/prompt-engine.js';
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
 import { runExtensionsSlashCommand } from '../shared/extensions.js';
+import { resolveCampaignCgPolicy, shouldAutoTriggerCg } from '../shared/cg-engine.js';
 import { stripLeadingMentionsForCommand } from '../shared/telemetry.js';
 import type { TavernStore } from '../shared/storage.js';
 
@@ -208,11 +209,19 @@ export async function runCodexDirector(store: TavernStore, rawEvent: unknown) {
     if (slash?.systemMessage) sections.push(slash.systemMessage);
     if (slash?.userMarkdown) sections.push(slash.userMarkdown);
     const pre = pending ? {extraBlocks:[]} : await runPreTurnProcessor({...processor,lastUserInput:effectivePrompt,turnCount,mode});
+    const cgPolicy = resolveCampaignCgPolicy(store.getConfig(), campaign);
+    const nextStoryFloor = (arcTurns.at(-1)?.floor || 0) + 1;
+    const cgEligibleForCue =
+      mode === 'theater' &&
+      !singleOoc &&
+      (cgPolicy.mode === 'suggest' ||
+        (cgPolicy.mode === 'auto' && shouldAutoTriggerCg(store, campaign, branch, nextStoryFloor)));
     const tail = buildPreInvocationTail({
       ...common,lastUserInput:effectivePrompt,recentTurns:arcTurns,alreadyInjectedKeys:keys,turnNum:turnCount,
       estimatedArcTokens:session.usage?.total_tokens || estimateArcContextTokens(0,arcTurns,[]),extraPreBlocks:pre.extraBlocks,
       effectiveMode:mode,isSingleTurnOoc:singleOoc,
       suggestAmendHint:arcTurns.length>0 && (session.lastWasOoc || /重写|改写|修订|amend/i.test(effectivePrompt)),
+      cgEligibleForCue,
     });
     sections.push(tail.text);
     if (pending) {

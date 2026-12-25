@@ -231,6 +231,12 @@ export function foldAmendedTurns(turns: StoryTurn[]): StoryTurn[] {
         userMessage: turn.userMessage || prev.userMessage,
         revisionNumber: priorRevisions.length + 1,
         previousRevisions: priorRevisions,
+        ...(turn.cgCue ? { cgCue: turn.cgCue } : prev.cgCue ? { cgCue: prev.cgCue } : {}),
+        ...(turn.cgAssets?.length
+          ? { cgAssets: turn.cgAssets }
+          : prev.cgAssets?.length
+            ? { cgAssets: prev.cgAssets }
+            : {}),
       };
       result[slot] = folded;
       slotById.set(turn.id, slot);

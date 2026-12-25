@@ -133,6 +133,7 @@ describe('Codex Editor', () => {
       );
 
       expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
+        'rp_cg_studio',
         'rp_inspect_campaign_index',
         'rp_list_sessions',
         'rp_read_reference',

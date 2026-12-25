@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppearanceTab } from './AppearanceTab';
+import { CgSettingsTab } from './CgSettingsTab';
 import {
   base64ToUint8Array,
   formatBranchLabel,
@@ -12,6 +13,7 @@ import {
   type FullWorldbookAsset,
   type InspectorState,
   type LorebookEntry,
+  type McpToolResult,
   type PresetModule,
   type RequestConfirmFn,
   type SelectiveLogic,
@@ -29,6 +31,7 @@ type SetupSubTab =
   | 'worldbooks'
   | 'extensions'
   | 'presets'
+  | 'cg'
   | 'appearance'
   | 'io';
 
@@ -81,6 +84,7 @@ export interface SetupTabProps {
   applyingUpdate: boolean;
   onCheckUpdate: () => void;
   onApplyUpdate: () => void;
+  runCgAction: (payload: Record<string, unknown>) => Promise<McpToolResult | null>;
 }
 
 interface LoreFormDraft {
@@ -856,6 +860,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   applyingUpdate,
   onCheckUpdate,
   onApplyUpdate,
+  runCgAction,
 }) => {
   const camp = state.activeCampaign;
   const [subTab, setSubTab] = useState<SetupSubTab>('campaigns');
@@ -2344,6 +2349,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             ['worldbooks', '世界书'],
             ['extensions', '扩展与变量'],
             ['presets', '预设模块'],
+            ['cg', '🎨 CG 美术室'],
             ['appearance', '外观与 CSS'],
             ['io', '导入与导出'],
           ] as Array<[SetupSubTab, string]>
@@ -4172,7 +4178,19 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         </div>
       )}
 
-      {/* SUB-TAB 5: 外观与自定义 CSS */}
+      {/* SUB-TAB 5: CG 与独立美术室 */}
+      {subTab === 'cg' && (
+        <CgSettingsTab
+          state={state}
+          busy={busy}
+          isSidecarMode={isSidecarMode}
+          canSwitchConversation={canSwitchConversation}
+          openConversation={openConversation}
+          runCgAction={runCgAction}
+        />
+      )}
+
+      {/* SUB-TAB 6: 外观与自定义 CSS */}
       {subTab === 'appearance' && (
         <AppearanceTab
           state={state}

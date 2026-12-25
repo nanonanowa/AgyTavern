@@ -31,6 +31,9 @@ export async function runStop(
   }
 
   const store = new TavernStore(workspaceRoot);
+  if (payload.conversationId && store.findCampaignByArtConversation(payload.conversationId)) {
+    return {};
+  }
   const cfg = store.getConfig();
   const hookState = store.getHookState();
 

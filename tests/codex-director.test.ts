@@ -152,6 +152,7 @@ describe('Codex Director', () => {
     const mcp = await connect();
     expect((await mcp.listTools()).tools.map((t) => t.name).sort()).toEqual([
       'rp_app_dispatch',
+      'rp_cg_studio',
       'rp_commit_turn',
       'rp_ext_call',
       'rp_list_sessions',
