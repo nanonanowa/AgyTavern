@@ -123,7 +123,7 @@ export const CgSettingsTab: React.FC<{
           </div>
 
           <p className="hint-text" style={{ marginTop: 0, marginBottom: 10 }}>
-            绘图与反复讨论人设/服装均在<strong>独立美术室副对话</strong>（或外部绘图接口）中进行，主剧情对话保持零图片 Token 污染。在阅读器中<strong>划选任意一小段文字</strong>即可直接点「🎨 画这一段」。
+            出图和讨论人设、服装都在<strong>独立美术室</strong>（或外部绘图接口）里进行，不打扰主线剧情。在阅读器中<strong>选中一段文字</strong>，点「🎨 画这一段」即可出图。
           </p>
 
           <div className="form-grid">
@@ -135,9 +135,9 @@ export const CgSettingsTab: React.FC<{
                   onChange={(e) => setCampMode(e.target.value as CgMode | '')}
                 >
                   <option value="">跟随全局默认（当前：{cgStatus?.defaultMode || 'off'}）</option>
-                  <option value="off">关闭自动/推荐（仍可随时手动划词画图）</option>
-                  <option value="suggest">半自动推荐（名场面亮按钮，点一下才画）</option>
-                  <option value="auto">名场面自动（过冷却后自动后台出图）</option>
+                  <option value="off">关闭（仍可手动选中文字画图）</option>
+                  <option value="suggest">推荐（名场面出现按钮，点击后才画）</option>
+                  <option value="auto">自动（名场面自动出图）</option>
                 </select>
               </label>
 
@@ -168,7 +168,7 @@ export const CgSettingsTab: React.FC<{
               </label>
 
               <label className="form-field">
-                <span>本局画风偏好（可选，留空完全交由 LLM 自由发挥）</span>
+                <span>本局画风偏好（可选）</span>
                 <input
                   type="text"
                   value={campStyle}
@@ -184,11 +184,11 @@ export const CgSettingsTab: React.FC<{
                 checked={campUseAvatar}
                 onChange={(e) => setCampUseAvatar(e.target.checked)}
               />
-              默认把角色卡立绘 avatar.png 作为参考图（默认关闭，建议仅在严格按卡面外貌游玩时开启）
+              使用角色卡立绘作为参考图（适合需要严格还原卡面外貌时）
             </label>
 
             <label className="form-field">
-              <span>本局视觉备忘（visual-notes.md · 记录当场捏的人物外貌、服装与画风共识）</span>
+              <span>本局视觉备忘（人物外貌、服装与画风约定）</span>
               <textarea
                 rows={4}
                 value={visualNotes}
@@ -224,7 +224,7 @@ export const CgSettingsTab: React.FC<{
       <div className="panel-section">
         <h3>⚙️ 全局 CG 默认策略与外部绘图接口</h3>
         <p className="hint-text" style={{ marginTop: 0, marginBottom: 10 }}>
-          默认使用宿主原生引擎（Antigravity 内置 Nano Banana / Codex 内置 GPT Image 2，免配置 API Key）。如遇敏感场景或需要指定画风，可配置外部接口随时切换或单楼重画；API Key 独立保存在 <code>data/runtime/cg-secrets.json</code>（支持填 <code>{'${ENV_VAR}'}</code>），绝不随导出包泄露。
+          默认使用宿主自带的绘图能力，无需 API Key。需要特定画风或其他模型时，可配置外部接口，并随时切换或单楼重画。API Key 支持填写 <code>{'${ENV_VAR}'}</code>，不会随导出包带出。
         </p>
 
         <div className="form-grid">
@@ -235,9 +235,9 @@ export const CgSettingsTab: React.FC<{
                 value={defaultMode}
                 onChange={(e) => setDefaultMode(e.target.value as CgMode)}
               >
-                <option value="off">关闭（仅手动划词 / 点 🎨 生成）</option>
-                <option value="suggest">半自动推荐（推荐）</option>
-                <option value="auto">名场面自动后台出图</option>
+                <option value="off">关闭（仅手动生成）</option>
+                <option value="suggest">推荐（默认）</option>
+                <option value="auto">自动（名场面自动出图）</option>
               </select>
             </label>
 
@@ -269,9 +269,9 @@ export const CgSettingsTab: React.FC<{
             <label className="form-field">
               <span>Antigravity 美术室对话模型档位</span>
               <select value={artModel} onChange={(e) => setArtModel(e.target.value)}>
-                <option value="flash">flash（快速省额，推荐）</option>
-                <option value="pro">pro（更强构图与人设理解）</option>
-                <option value="flash_lite">flash_lite（极速轻量）</option>
+                <option value="flash">flash（快速，推荐）</option>
+                <option value="pro">pro（构图与人设更好）</option>
+                <option value="flash_lite">flash_lite（最快）</option>
               </select>
             </label>
           </div>
@@ -282,14 +282,14 @@ export const CgSettingsTab: React.FC<{
               type="text"
               value={defaultStyle}
               onChange={(e) => setDefaultStyle(e.target.value)}
-              placeholder="留空则完全交由各局或导演/美术室自由决定"
+              placeholder="留空则由各局自行决定"
             />
           </label>
 
           <hr style={{ border: 'none', borderTop: '1px solid var(--border-main)', margin: '4px 0' }} />
 
           <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-            外部接口 1：OpenAI Images 兼容（通吃 OpenAI / 中转站 / Flux / Grok / 硅基流动）
+            外部接口 1：OpenAI Images 兼容（OpenAI / 中转站 / Flux / Grok / 硅基流动等）
           </div>
           <div className="form-row-2">
             <label className="form-field">
@@ -314,7 +314,7 @@ export const CgSettingsTab: React.FC<{
           <div className="row" style={{ gap: 6, alignItems: 'flex-end' }}>
             <label className="form-field" style={{ flex: 1 }}>
               <span>
-                API Key（{cgStatus?.hasOpenAiKey ? '已安全保存，留空不修改' : '未配置；可填 sk-... 或 ${OPENAI_API_KEY}'}）
+                API Key（{cgStatus?.hasOpenAiKey ? '已保存，留空不修改' : '未配置；可填 sk-... 或 ${OPENAI_API_KEY}'}）
               </span>
               <input
                 type="password"
@@ -338,7 +338,7 @@ export const CgSettingsTab: React.FC<{
           <hr style={{ border: 'none', borderTop: '1px solid var(--border-main)', margin: '4px 0' }} />
 
           <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-            外部接口 2：Gemini Nano Banana API（支持官方或自定义中转 Base URL）
+            外部接口 2：Gemini Nano Banana API（支持自定义 Base URL）
           </div>
           <div className="form-row-2">
             <label className="form-field">
@@ -363,7 +363,7 @@ export const CgSettingsTab: React.FC<{
           <div className="row" style={{ gap: 6, alignItems: 'flex-end' }}>
             <label className="form-field" style={{ flex: 1 }}>
               <span>
-                API Key（{cgStatus?.hasGeminiKey ? '已安全保存，留空不修改' : '未配置；可填 AIza... 或 ${GEMINI_API_KEY}'}）
+                API Key（{cgStatus?.hasGeminiKey ? '已保存，留空不修改' : '未配置；可填 AIza... 或 ${GEMINI_API_KEY}'}）
               </span>
               <input
                 type="password"

@@ -359,15 +359,15 @@ export async function handleUiDispatch(
         if (bindRes.silentBound) {
           bindToast =
             initialMode === 'chat'
-              ? `✦ 已绑定「${target.name}」并进入 OOC 筹备模式，直接在左侧开聊即可（首轮自动注卡）！`
-              : `✦ 已将当前对话静音绑定至「${target.name}」，直接在左侧发消息即可开始！`;
+              ? `✦ 已绑定「${target.name}」并进入 OOC 筹备模式，在左侧直接开聊即可`
+              : `✦ 当前对话已绑定「${target.name}」，在左侧发消息即可开始`;
         } else if (args.bindToForeground === true) {
           bindToast =
             bindRes.reason === 'campaign_already_bound'
-              ? `⚠️「${target.name}」已绑定到原有对话，不允许在新对话中重新启动；当前已切换为只读浏览，请切回原对话继续游玩。`
+              ? `⚠️「${target.name}」已绑定到原有对话，无法在此重新启动；已切换为只读浏览，请回到原对话继续。`
               : isCodexUi
-                ? '⚠️ 当前 Codex 线程不可重新绑定（已开始发言、正在生成或处于全局侧栏）；当前已切换为只读浏览，要续接请新建空白线程发 /rp。'
-                : '⚠️ 当前对话不可绑定（请先在全新空白对话发送 /rp 以分配会话 ID）；当前已切换为只读浏览。';
+                ? '⚠️ 当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）；已切换为只读浏览，续接请新建空白线程并发送 /rp。'
+                : '⚠️ 当前对话无法绑定，请先在空白对话中发送 /rp；已切换为只读浏览。';
         }
         return {
           content: [{ type: 'text', text: `switched:${target.id}` }],
@@ -383,8 +383,8 @@ export async function handleUiDispatch(
         if (!fg) {
           throw new Error(
             isCodexUi
-              ? '当前 Codex 线程不可绑定（已开始发言、正在生成或处于全局侧栏）：请在空白线程中发送 /rp 后再选卡开新局。'
-              : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，待侧栏同步后选卡开新局。',
+              ? '当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）：请在空白线程中发送 /rp 后再选卡开局。'
+              : '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再选卡开局。',
           );
         }
         const cardId = String(args.cardId || '');
@@ -438,8 +438,8 @@ export async function handleUiDispatch(
           store.deleteCampaign(created.id);
           throw new Error(
             isCodexUi
-              ? '当前 Codex 线程已不可绑定（可能已开始发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
-              : '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+              ? '当前 Codex 线程无法绑定（可能已有发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
+              : '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
           );
         }
         invalidateDataWarningsCache(rt);
@@ -455,8 +455,8 @@ export async function handleUiDispatch(
             focusTab: 'reader',
             toast:
               initialMode === 'chat'
-                ? `✦ 已新开「${created.name}」并静音绑定为 OOC 筹备模式，直接在左侧开聊设定即可（首轮自动注卡）！`
-                : `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发第一句行动即可开演！`,
+                ? `✦ 已新开「${created.name}」并进入 OOC 筹备模式，在左侧直接聊设定即可`
+                : `✦ 已新开「${created.name}」，在左侧发出第一句行动即可开演`,
           },
         };
       } else if (subAction === 'new_run') {
@@ -464,8 +464,8 @@ export async function handleUiDispatch(
         if (!fg) {
           throw new Error(
             isCodexUi
-              ? '当前 Codex 线程不可绑定（已开始发言、正在生成或处于全局侧栏）：请新建空白线程并发送 /rp 后再开新局。'
-              : '当前没有可绑定的全新对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再开新局。',
+              ? '当前 Codex 线程无法绑定（已有发言、正在生成或处于全局视图）：请新建空白线程并发送 /rp 后再开新局。'
+              : '没有可绑定的空白对话：请先在左侧新建空白对话（Agent 选 rp-director）并发送 /rp，再开新局。',
           );
         }
         const { campaign: prev } = resolveCampaignOrThrowForApp(store, args, sessionCtx);
@@ -512,8 +512,8 @@ export async function handleUiDispatch(
           store.deleteCampaign(created.id);
           throw new Error(
             isCodexUi
-              ? '当前 Codex 线程已不可绑定（可能已开始发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
-              : '当前对话已不可绑定（可能已开始发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
+              ? '当前 Codex 线程无法绑定（可能已有发言或正在生成）：请新建空白线程并发送 /rp 后再开新局。'
+              : '当前对话无法绑定（可能已有发言或不是空白对话）：请新建空白对话并发送 /rp 后再开新局。',
           );
         }
         invalidateDataWarningsCache(rt);
@@ -527,7 +527,7 @@ export async function handleUiDispatch(
             ...state,
             silentBound: true,
             focusTab: 'reader',
-            toast: `✦ 已新开「${created.name}」并静音绑定当前对话，直接在左侧发消息即可开始！`,
+            toast: `✦ 已新开「${created.name}」，在左侧发消息即可开始`,
           },
         };
       } else if (subAction === 'delete_campaign') {
@@ -741,8 +741,8 @@ export async function handleUiDispatch(
           structuredContent: {
             ...state,
             toast: attach
-              ? `已为当前剧目挂载扩展「${extLabel}」（新开对话后生效静态规则，工具与斜杠命令立即可用）`
-              : `已取消挂载扩展「${extLabel}」`,
+              ? `已为当前剧目启用扩展「${extLabel}」（命令立即可用，部分规则需新开对话后生效）`
+              : `已为当前剧目停用扩展「${extLabel}」`,
           },
         };
       } else if (subAction === 'toggle_default_extension') {
@@ -764,7 +764,7 @@ export async function handleUiDispatch(
           structuredContent: {
             ...state,
             toast: enabled
-              ? `已将「${extLabel}」设为新剧目默认启用（之后新建剧目/导入新卡自动挂载）`
+              ? `已将「${extLabel}」设为新剧目默认启用`
               : `已取消「${extLabel}」的新剧目默认启用`,
           },
         };
@@ -818,8 +818,8 @@ export async function handleUiDispatch(
             saveSession(store, session);
             if (session.active) {
               modeSwitchToast = session.ooc
-                ? '已切至 OOC 模式（将在下一轮生效，本轮生成不受影响）'
-                : '已切至剧场模式（将在下一轮生效，本轮生成不受影响）';
+                ? '已切至 OOC 模式，下一轮生效'
+                : '已切至剧场模式，下一轮生效';
             }
           } finally {
             unlock();
@@ -924,7 +924,7 @@ export async function handleUiDispatch(
           store.saveCardAvatar(card.id, fs.readFileSync(fullPath));
           rt.cachedAvatarsByCard.delete(card.id);
         }
-        importedMessage = `已导入角色卡「${card.name}」（在全新对话发 /rp 即可选卡开局）`;
+        importedMessage = `已导入角色卡「${card.name}」（在新对话发 /rp 即可开局）`;
       } else if (kind === 'worldbook') {
         const wb = store.saveWorldbook(parseWorldbookFile(fullPath));
         importedMessage = `已导入世界书：${wb.name}（${wb.entries.length} 条）`;
@@ -1259,7 +1259,7 @@ export async function handleUiDispatch(
           }
           toast = existing
             ? `已保存角色卡「${saved.name}」`
-            : `已新建角色卡「${saved.name}」（在全新对话发 /rp 即可选卡开局）`;
+            : `已新建角色卡「${saved.name}」（在新对话发 /rp 即可开局）`;
         } else if (op === 'delete') {
           const targetId = idArg || (typeof data.id === 'string' ? data.id.trim() : '');
           if (!targetId) throw new Error('删除角色卡时 id 不能为空');
@@ -1272,11 +1272,11 @@ export async function handleUiDispatch(
           if (cascadeMode === 'all' && res.deletedCampaignIds.length > 0) {
             toast = `已彻底删除角色卡及关联的 ${res.deletedCampaignIds.length} 个剧目存档`;
           } else if (res.deletedCampaignIds.length > 0 && res.detachedCampaignIds.length > 0) {
-            toast = `已删除角色卡（自动清理 ${res.deletedCampaignIds.length} 个空剧目，保留 ${res.detachedCampaignIds.length} 个有剧情的存档并已解绑原卡）`;
+            toast = `已删除角色卡（清理了 ${res.deletedCampaignIds.length} 个空剧目；${res.detachedCampaignIds.length} 个有剧情的存档已保留并与该卡解绑）`;
           } else if (res.deletedCampaignIds.length > 0) {
-            toast = `已彻底删除角色卡（同时清理了 ${res.deletedCampaignIds.length} 个未开玩的空剧目）`;
+            toast = `已删除角色卡，并清理了 ${res.deletedCampaignIds.length} 个未开玩的空剧目`;
           } else if (res.detachedCampaignIds.length > 0) {
-            toast = `已删除角色卡（保留 ${res.detachedCampaignIds.length} 个有剧情的存档并已解绑原卡）`;
+            toast = `已删除角色卡（${res.detachedCampaignIds.length} 个有剧情的存档已保留并与该卡解绑）`;
           } else {
             toast = '已删除角色卡';
           }
@@ -1691,10 +1691,10 @@ export async function handleUiDispatch(
           store.saveCardAvatar(card.id, parsed.pngBuffer);
           rt.cachedAvatarsByCard.delete(card.id);
         }
-        toast = `已上传导入角色卡「${card.name}」（在全新对话发 /rp 即可选卡开局）`;
+        toast = `已导入角色卡「${card.name}」（在新对话发 /rp 即可开局）`;
       } else if (parsed.kind === 'worldbook') {
         const wb = store.saveWorldbook(parsed.worldbook);
-        toast = `已上传导入世界书：${wb.name}（${wb.entries.length} 条）`;
+        toast = `已导入世界书：${wb.name}（${wb.entries.length} 条）`;
         if (!isStandbyCall) {
           const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
           if (camp && !camp.activeWorldbookIds.includes(wb.id)) {
@@ -1712,7 +1712,7 @@ export async function handleUiDispatch(
         });
         createdCampId = res.campaign.id;
         focusTab = 'reader';
-        toast = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮续写上下文）`;
+        toast = `已导入酒馆对话「${res.campaign.name}」（共 ${res.turnCount} 楼，已载入最近 ${res.tailCount} 轮上下文）`;
       } else if (parsed.kind === 'bundle') {
         const res = importCampaignBundle(store, parsed.bundle);
         createdCampId = res.campaign.id;
@@ -1737,7 +1737,7 @@ export async function handleUiDispatch(
         const procSuffix = savedRes.restoredProcessorFile
           ? `，含伴生脚本 ${savedRes.restoredProcessorFile}`
           : '';
-        toast = `已上传导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块${procSuffix}）`;
+        toast = `已导入并激活预设：${preset.name}（${preset.modules.length} 个可开关模块${procSuffix}）`;
         if (allWarnings.length > 0) {
           toast += `；提示：${allWarnings.join('；')}`;
         }
@@ -2120,7 +2120,7 @@ export async function handleUiDispatch(
         const state = buildState({ campaignId: camp.id, branchId: effBranchId });
         return {
           content: [{ type: 'text', text: 'cg_ref_pinned' }],
-          structuredContent: { ...state, toast: '📌 已设为本局视觉参考图（生成时可自由勾选启用）' },
+          structuredContent: { ...state, toast: '📌 已设为本局参考图（生成时可勾选使用）' },
         };
       }
 
@@ -2130,7 +2130,7 @@ export async function handleUiDispatch(
         const state = buildState({ campaignId: camp.id, branchId: effBranchId });
         return {
           content: [{ type: 'text', text: 'cg_ref_unpinned' }],
-          structuredContent: { ...state, toast: '已取消本局参考图钉选' },
+          structuredContent: { ...state, toast: '已取消本局参考图' },
         };
       }
 
@@ -2197,7 +2197,7 @@ export async function handleUiDispatch(
           structuredContent: {
             ...state,
             copyPrompt: discussionPrompt,
-            toast: '已生成美术室开场指令，新建一个独立对话粘贴即可作为本局美术室',
+            toast: '已生成美术室开场指令，粘贴到新对话即可作为本局美术室',
           },
         };
       }
@@ -2205,7 +2205,7 @@ export async function handleUiDispatch(
       if (subAction === 'generate') {
         const floor = toFiniteNumber(args.floor);
         if (floor === undefined || floor < 1) {
-          throw new Error('请指定有效的目标楼层 floor');
+          throw new Error('请指定有效的目标楼层');
         }
         const floorNum = Math.floor(floor);
         const policy = resolveCampaignCgPolicy(store.getConfig(), camp);
@@ -2283,8 +2283,8 @@ export async function handleUiDispatch(
                   openArtStudio,
                   pendingAssetId: pendingAsset.id,
                   toast: openArtStudio
-                    ? '🎨 已派发给美术室并跳转，可在副对话里继续讨论精修'
-                    : '🎨 已派发给独立美术室后台绘制（主剧情不受影响，完成后自动淡入）',
+                    ? '🎨 已交给美术室并跳转，可在美术室对话里继续精修'
+                    : '🎨 美术室正在后台绘制，完成后自动显示',
                 },
               };
             } catch (err) {
@@ -2304,7 +2304,7 @@ export async function handleUiDispatch(
                 structuredContent: {
                   ...state,
                   copyPrompt: taskPrompt,
-                  toast: `派发美术室失败（已生成可复制指令）：${msg}`,
+                  toast: `发送到美术室失败，已生成可复制的指令：${msg}`,
                 },
               };
             }
@@ -2317,7 +2317,7 @@ export async function handleUiDispatch(
             structuredContent: {
               ...state,
               copyPrompt: taskPrompt,
-              toast: '📋 已复制美术室绘图指令，粘贴到你的独立美术室对话即可调用原生生图并自动回挂本楼',
+              toast: '📋 已复制绘图指令，粘贴到美术室对话即可生成，图片会自动挂回本楼',
             },
           };
         }
@@ -2383,7 +2383,7 @@ export async function handleUiDispatch(
           structuredContent: {
             ...state,
             pendingAssetId: pendingAsset.id,
-            toast: `🎨 已提交外部绘图引擎（${provider}）后台生成，完成后自动显示`,
+            toast: `🎨 已提交 ${provider} 后台生成，完成后自动显示`,
           },
         };
       }

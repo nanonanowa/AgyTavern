@@ -22,7 +22,7 @@ const THEME_CHOICES: Array<{
   {
     id: 'auto',
     label: '跟随宿主',
-    desc: '自动联动宿主任意主题色板与壁纸',
+    desc: '与宿主主题配色、壁纸保持一致',
     swatches: ['#2b2622', '#f6f2ea', '#d9a86c'],
   },
   {
@@ -34,7 +34,7 @@ const THEME_CHOICES: Array<{
   {
     id: 'warm-paper',
     label: '暖纸书页',
-    desc: '米白宣纸护眼长文阅读',
+    desc: '米白纸色，适合长文阅读',
     swatches: ['#f4ede1', '#fbf7ef', '#9a6220'],
   },
   {
@@ -176,7 +176,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           // Auto-revert!
           window.clearInterval(revertTimerRef.current);
           void persistCssForScope(prev.scope, prev.previous, prev.assetId).then(() => {
-            showToast('10 秒内未确认，已自动回滚到之前的自定义 CSS 样式', 'info');
+            showToast('10 秒内未确认，已回滚到之前的样式', 'info');
           });
           return null;
         }
@@ -236,7 +236,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
       allowedImageDomains: list,
     });
     if (res && !res.isError) {
-      showToast('已保存外链图片域名白名单（重开侧边栏或刷新页面后对新加载图片生效）', 'ok');
+      showToast('已保存图片域名白名单，刷新后生效', 'ok');
     }
   };
 
@@ -254,7 +254,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
       showToast(
         followHost
           ? '已同步宿主主题包并切换为「跟随宿主」！可在 Settings > Appearance > Preset 选用 AgyTavern'
-          : '已更新 Antigravity 宿主主题包（agy-tavern-themes）',
+          : '已更新宿主主题包',
         'ok',
       );
     }
@@ -266,7 +266,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
       op: 'uninstall',
     });
     if (res && !res.isError) {
-      showToast('已移除全局配套主题包 agy-tavern-themes', 'info');
+      showToast('已移除宿主主题包', 'info');
     }
   };
 
@@ -331,8 +331,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               )}
             </div>
             <p style={{ margin: '4px 0 8px', color: 'var(--text-muted)', lineHeight: 1.55 }}>
-              将墨夜酒馆（Dark）与暖纸书卷（Light）注册到 Antigravity 桌面端主题列表（含带低干扰书页暗纹壁纸的{' '}
-              <code>AgyTavern</code> 与纯色版 <code>AgyTavern Pure</code>），让左侧主对话区与右侧阅读器完全同色沉浸阅读。
+              把墨夜酒馆（深色）与暖纸书卷（浅色）加入 Antigravity 主题列表，提供带书页暗纹的{' '}
+              <code>AgyTavern</code> 与纯色的 <code>AgyTavern Pure</code>，让对话区与阅读器配色一致。
             </p>
             <div className="row" style={{ justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -346,7 +346,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     ? currentTheme === 'auto'
                       ? '↻ 重新同步宿主主题包'
                       : '✓ 同步并切换为「跟随宿主」'
-                    : '✨ 一键安装宿主主题并设为「跟随宿主」'}
+                    : '✨ 安装宿主主题并设为「跟随宿主」'}
                 </button>
                 {hostTheme?.installed && currentTheme !== 'auto' && (
                   <button
@@ -380,7 +380,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
       {/* 2. 3-Layer Custom CSS Studio */}
       <div className="panel-section">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>✨ 自定义 CSS 美化（侧边栏 + 楼层控制栏）</h3>
+          <h3 style={{ margin: 0 }}>✨ 自定义 CSS</h3>
           <button
             type="button"
             className={`btn sm ${safeMode ? 'primary' : ''}`}
@@ -398,8 +398,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         </div>
 
         <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
-          支持按 <strong>预设 &lt; 角色卡 &lt; 全局个人样式</strong> 三层叠加覆盖。误写坏样式时可按{' '}
-          <code>Ctrl+Shift+Alt+0</code> 或点左下角安全盾牌一键恢复；保存时会自动开启 10 秒试运行防误锁。
+          按 <strong>预设 &lt; 角色卡 &lt; 全局个人样式</strong> 依次覆盖。保存后有 10 秒试运行，样式出错时可按{' '}
+          <code>Ctrl+Shift+Alt+0</code> 或点左下角盾牌恢复。
         </p>
 
         <div className="row" style={{ gap: 14, marginBottom: 10, flexWrap: 'wrap' }}>
@@ -436,7 +436,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         {revertState && (
           <div className="css-revert-banner" role="alert">
             <span>
-              ⏱ 新样式已生效试运行中（<strong>{revertState.secondsLeft}s</strong> 后自动回滚）—— 画面显示正常吗？
+              ⏱ 新样式试运行中，<strong>{revertState.secondsLeft}s</strong> 后自动回滚。显示正常吗？
             </span>
             <div className="row" style={{ gap: 6 }}>
               <button
@@ -528,7 +528,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                 onClick={() =>
                   copyText(
                     '请帮我为 AgyTavern 写一套阅读器自定义 CSS（我想要的风格是：___）。可用变量：--bg-main / --bg-card / --bg-soft / --text-main / --text-muted / --accent / --dialogue-color / --border-main；侧边栏常用类名：.floor-card / .prose / .turn-panel / .option-btn；每轮底栏常用类名：.tb-wrap / .tb-tag / .tb-opt / .tb-comment。',
-                    '已复制主题定制提示词，粘贴给任意 AI 即可帮你写 CSS！',
+                    '已复制提示词，发给任意 AI 即可生成 CSS',
                   )
                 }
               >
@@ -560,7 +560,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           <summary>常用 CSS 变量与类名速查</summary>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.7, marginTop: 6 }}>
             <div>
-              <strong>核心色彩变量</strong>（推荐优先改变量，侧边栏和底栏一起换肤）：
+              <strong>核心色彩变量</strong>（侧边栏与底栏共用）：
               <code>--bg-main</code>、<code>--bg-card</code>、<code>--bg-soft</code>、
               <code>--text-main</code>、<code>--text-muted</code>、<code>--accent</code>、
               <code>--dialogue-color</code>、<code>--border-main</code>
@@ -582,9 +582,9 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
 
       {/* 3. External Image CDN CSP Allowlist */}
       <div className="panel-section">
-        <h3>🖼 状态栏与卡面外链图床白名单</h3>
+        <h3>🖼 外链图片白名单</h3>
         <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
-          角色卡的 HTML 状态栏、立绘或 Markdown 里的外链图片需命中白名单才能在沙盒内加载（本地头像与内嵌图片无需配置）。
+          状态栏、立绘和正文中的外链图片，域名在白名单内才会显示。本地与内嵌图片不受影响。
         </p>
         <div className="row" style={{ gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
           <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>已内置常见图床：</span>
@@ -595,7 +595,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           ))}
         </div>
         <label className="form-field">
-          <span>额外放行的图片域名（每行一个，支持 <code>*.example.com</code> 通配子域）</span>
+          <span>额外允许的图片域名（每行一个，支持 <code>*.example.com</code>）</span>
           <textarea
             className="css-code-input"
             rows={3}
@@ -606,7 +606,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         </label>
         <div className="row" style={{ marginTop: 8, justifyContent: 'space-between', alignItems: 'center' }}>
           <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            仅放行静态资源（图片/字体），绝不开放脚本跨域请求。
+            仅允许加载图片与字体。
           </span>
           <button type="button" className="btn sm primary" disabled={busy} onClick={handleSaveDomains}>
             保存图床白名单
@@ -622,7 +622,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         </div>
         {state.codexReader ? (
           <p style={{ margin: 0, fontSize: 12, color: 'var(--text-muted)' }}>
-            当前运行在 Codex 本地阅读器模式；请在 AgyTavern 源码目录通过 Git 更新并重新运行{' '}
+            Codex 阅读器模式下，请在源码目录用 Git 更新后运行{' '}
             <code>npm run build:server &amp;&amp; npm run build:ui</code>。
           </p>
         ) : (
@@ -640,7 +640,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                 })
               }
             />
-            打开侧边栏时后台检查新版本（超时 3.5 秒自动静默，不卡启动）
+            打开侧边栏时检查新版本
           </label>
           <button
             type="button"
@@ -672,7 +672,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     {updateInfo.installMode === 'git' ? 'Git 源码' : '预编译包'}）
                   </>
                 ) : updateInfo.status === 'offline' ? (
-                  '当前无法连接 GitHub（不影响本地离线使用）'
+                  '无法连接 GitHub，可稍后再试'
                 ) : (
                   `已是最新版本 v${updateInfo.currentVersion}`
                 )}
@@ -685,7 +685,7 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
                     disabled={applyingUpdate}
                     onClick={onApplyUpdate}
                   >
-                    {applyingUpdate ? '正在更新…' : '一键安全更新（保留存档）'}
+                    {applyingUpdate ? '正在更新…' : '更新（保留存档）'}
                   </button>
                   <a
                     className="btn sm"

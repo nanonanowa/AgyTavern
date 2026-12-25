@@ -1,7 +1,7 @@
 ---
 name: rp-preset
 description: >-
-  在 rp-studio-editor 资产工坊中查看、切换、重载或停用写作预设（默认开局已自动原样载入当前激活预设的全部启用模块与全局 Taste 锚点）。支持 /rp-preset、/rp-preset <预设名或ID>、/rp-preset reload、/rp-preset --campaign <剧目名>、/rp-preset off。触发词：/rp-preset。
+  在 rp-studio-editor 资产工坊中查看、切换、重载或停用写作预设（开局已自动载入当前激活预设的全部启用模块与全局 Taste 锚点）。支持 /rp-preset、/rp-preset <预设名或ID>、/rp-preset reload、/rp-preset --campaign <剧目名>、/rp-preset off。触发词：/rp-preset。
 ---
 
 # 工坊写作预设控制 (`/rp-preset`)
@@ -14,4 +14,4 @@ description: >-
 - **`/rp-preset --campaign <剧目名或ID>`**：载入指定剧目绑定的预设 + 该剧目专属 Taste 锚点。
 - **`/rp-preset off`**：停用本对话的创作预设，切回纯技术助手风格。
 
-> 若当前对话并非 `rp-studio-editor`（例如处于 `rp-director` 或普通对话），请告知用户切到 `rp-studio-editor` 使用 `/rp-preset`（剧场游玩预设请在右侧 AgyTavern 面板的「设定 & 导入」中切换）。
+> 若当前对话并非 `rp-studio-editor`（例如处于 `rp-director` 或普通对话），请告知用户切到 `rp-studio-editor` 使用 `/rp-preset`（剧场游玩预设请在右侧 AgyTavern 面板的「预设」页切换）。

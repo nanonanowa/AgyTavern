@@ -671,7 +671,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_recall_floors',
       description:
-        'On-demand flashback tool: recall exact floors by multi-range coordinates (e.g. [[17, 19], 42]) or CJK-aware BM25 hybrid keyword search across archived & active-branch floors without bloating context.',
+        'Recall exact floors by coordinates (e.g. [[17, 19], 42]) or keyword search across archived & active-branch floors.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -689,7 +689,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           fromFloor: { type: 'number', description: 'Optional starting floor number (inclusive).' },
           toFloor: { type: 'number', description: 'Optional ending floor number (inclusive).' },
           arc: { type: 'number', description: 'Optional specific arc number.' },
-          query: { type: 'string', description: 'Optional keyword/phrase for CJK-aware BM25 search.' },
+          query: { type: 'string', description: 'Optional keyword/phrase to search for.' },
           starredOnly: { type: 'boolean', description: 'If true, only include starred bookmark floors.' },
           mode: {
             type: 'string',
@@ -711,7 +711,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           maxChars: {
             type: 'number',
-            description: `Strict output character budget (default & hard cap ${MAX_SAFE_MCP_RECALL_CHARS} to avoid host truncation).`,
+            description: `Output character budget (default and max ${MAX_SAFE_MCP_RECALL_CHARS}).`,
           },
           campaignId: {
             type: 'string',
@@ -751,7 +751,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_ext_call',
       description:
-        'Invoke an action exposed by a mounted AgyTavern campaign extension (e.g. built-in `dice` extension for true CSPRNG Anko/COC/D&D rolls, or hot-loaded custom extensions under data/extensions/<id>/). Omit `extension` or pass `extension: "list"` to inspect mounted extensions.',
+        'Invoke an action exposed by a mounted AgyTavern campaign extension (e.g. built-in `dice` extension for Anko/COC/D&D rolls, or custom extensions under data/extensions/<id>/). Omit `extension` or pass `extension: "list"` to inspect mounted extensions.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -792,7 +792,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_inspect_campaign_index',
       description:
-        'Build a compact structural radar index of a campaign (active card/worldbook/preset metadata, per-arc floor breakdowns, starred floors, OOC counts, archive headings, taste anchors, vars keys, and data integrity warnings).',
+        'Build a compact structural index of a campaign (active card/worldbook/preset metadata, per-arc floor breakdowns, starred floors, OOC counts, archive headings, taste anchors, vars keys, and data integrity warnings).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -806,7 +806,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'rp_read_reference',
       description:
-        'Browse or read jailed reference books/novels/lore docs inside data/references/ (auto-decodes UTF-8/GB18030/UTF-16; supports list, outline, chapter, excerpt, and search modes).',
+        'Browse or read reference books/novels/lore docs inside data/references/ (supports list, outline, chapter, excerpt, and search modes).',
       inputSchema: {
         type: 'object',
         properties: {

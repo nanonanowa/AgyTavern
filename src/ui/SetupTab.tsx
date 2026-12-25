@@ -371,7 +371,7 @@ const LoreEntryForm: React.FC<LoreEntryFormProps> = ({
             checked={draft.constant}
             onChange={(e) => onChange({ ...draft, constant: e.target.checked })}
           />
-          常驻（静态注入）
+          常驻
         </label>
         <label className="check-label">
           <input
@@ -447,7 +447,7 @@ const LoreEntryForm: React.FC<LoreEntryFormProps> = ({
               />
             </label>
             <label className="form-field">
-              <span>单独扫描轮数（空=默认）</span>
+              <span>单独扫描轮数</span>
               <input
                 type="number"
                 min={0}
@@ -591,7 +591,7 @@ const CardEditorForm: React.FC<CardEditorFormProps> = ({
       </div>
 
       <label className="form-field">
-        <span>开场白 #1（First Message）</span>
+        <span>开场白 #1</span>
         <textarea
           rows={5}
           value={draft.firstMessage}
@@ -742,7 +742,7 @@ const ModuleEditorForm: React.FC<ModuleEditorFormProps> = ({
           />
         </label>
         <label className="form-field">
-          <span>分类 (category)</span>
+          <span>分类</span>
           <input
             type="text"
             value={draft.category}
@@ -760,12 +760,12 @@ const ModuleEditorForm: React.FC<ModuleEditorFormProps> = ({
               onChange({ ...draft, placement: e.target.value === 'tail' ? 'tail' : 'system' })
             }
           >
-            <option value="system">常驻系统段 (system)</option>
-            <option value="tail">每轮尾注 (tail)</option>
+            <option value="system">常驻系统段</option>
+            <option value="tail">每轮尾注</option>
           </select>
         </label>
         <label className="form-field">
-          <span>单选互斥组 (radioGroup，可选)</span>
+          <span>单选互斥组（可选）</span>
           <input
             type="text"
             value={draft.radioGroup}
@@ -1374,7 +1374,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   const handleUploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files).filter((f) => /\.(png|json|jsonl|txt)$/i.test(f.name));
     if (list.length === 0) {
-      showToast('仅支持上传 .png（角色卡）、.json（卡/世界书/预设/备份包）或 .jsonl（酒馆聊天记录）', 'error');
+      showToast('仅支持 .png、.json 或 .jsonl 文件', 'error');
       return;
     }
     for (const file of list) {
@@ -1434,9 +1434,9 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         const blob = new Blob([content], { type: sc.mimeType || 'text/plain;charset=utf-8' });
         const ok = triggerBlobDownload(blob, filename);
         if (ok) {
-          showToast(`已触发下载：${filename}（若环境拦截下载，可点下方「一键复制」）`, 'ok');
+          showToast(`已开始下载：${filename}（未弹出下载可点下方「复制内容」）`, 'ok');
         } else {
-          await copyText(content, `当前视图拦截了下载，已自动复制 ${filename} 到剪贴板`);
+          await copyText(content, `无法下载，已将 ${filename} 复制到剪贴板`);
         }
       }
     } finally {
@@ -1492,8 +1492,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       } else {
         showToast(
           isSidecarMode
-            ? '当前视图拦截了浏览器下载'
-            : '当前视图拦截了文件下载，请尝试在全屏模式或桌面端导出',
+            ? '下载被拦截'
+            : '下载被拦截，请在全屏模式或桌面端重试',
           'error',
         );
       }
@@ -1511,8 +1511,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       <div className="data-warning-banner" role="alert">
         <div className="data-warning-title">
           {hasErrors
-            ? `⚠ 检测到 ${warnings.length} 条数据目录校验告警（含损坏或格式异常的文件）`
-            : `ℹ 检测到 ${warnings.length} 条数据引用提醒（文件未损坏，可按需清理）`}
+            ? `⚠ 发现 ${warnings.length} 个问题，部分数据文件损坏或格式异常`
+            : `ℹ 有 ${warnings.length} 条数据引用提醒，可按需清理`}
         </div>
         <ul className="data-warning-list">
           {warnings.map((w, idx) => (
@@ -1633,7 +1633,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           className="btn sm"
                           disabled={busy}
                           onClick={() => avatarFileInputRef.current?.click()}
-                          title="上传或更换角色卡头像/立绘图片"
+                          title="更换头像或立绘"
                         >
                           更换头像
                         </button>
@@ -1641,7 +1641,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           className="btn sm"
                           disabled={busy || exporting}
                           onClick={() => handleExportCardPng(c.id)}
-                          title="导出为 SillyTavern V2/V3 兼容 PNG 角色卡"
+                          title="导出为 SillyTavern 兼容的 PNG 角色卡"
                         >
                           导出 PNG 卡
                         </button>
@@ -1992,11 +1992,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             const modules = livePreset && livePreset.id === p.id ? livePreset.modules : p.modules;
             const q = inspectorSearch.trim().toLowerCase();
             const coreBlocks = [
-              { key: 'role', label: '预设总纲 / 导演身份 (personaRolePrompt)', text: p.personaRolePrompt },
-              { key: 'theater', label: '正文模式输出契约 (outputContractTheater)', text: p.outputContractTheater },
-              { key: 'chat', label: 'OOC 聊天输出契约 (outputContractChat)', text: p.outputContractChat },
+              { key: 'role', label: '预设总纲 / 导演身份', text: p.personaRolePrompt },
+              { key: 'theater', label: '正文模式输出契约', text: p.outputContractTheater },
+              { key: 'chat', label: 'OOC 聊天输出契约', text: p.outputContractChat },
               ...(p.compactionTemplate
-                ? [{ key: 'compact', label: '预设专属压缩模板 (compactionTemplate)', text: p.compactionTemplate }]
+                ? [{ key: 'compact', label: '预设专属压缩模板', text: p.compactionTemplate }]
                 : []),
               ...(p.quickActions?.length
                 ? [
@@ -2024,7 +2024,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       key: 'post',
                       label: '后处理与伴生脚本配置',
                       text: [
-                        p.processorFile ? `伴生脚本：data/presets/${p.id}/${p.processorFile}` : '',
+                        p.processorFile ? `伴生脚本：${p.processorFile}` : '',
                         p.postExtractTags?.length
                           ? `标签抽取：${p.postExtractTags.map((t) => `<${t.tag}> → ${t.title}`).join('，')}`
                           : '',
@@ -2184,7 +2184,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             />
                           </label>
                           <label className="form-field">
-                            <span>自定义压缩总结模板（留空使用内置 6 维模板）</span>
+                            <span>自定义压缩模板（留空则用内置模板）</span>
                             <textarea
                               rows={4}
                               value={editingPresetMeta.compactionTemplate}
@@ -2476,7 +2476,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   </div>
                   <div className="row" style={{ gap: 6, marginTop: 6 }}>
                     <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      主对话框逐字流式输出并自动同步右侧阅读器 · 临时 OOC 发 <code>/ooc 你的话</code> · 历史直跳发 <code>/sessions</code>
+                      场外聊天发 <code>/ooc 你的话</code> · 跳转历史分支发 <code>/sessions</code>
                     </span>
                   </div>
                 </div>
@@ -2525,13 +2525,13 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                         disabled={busy}
                         title={
                           state.codexReader
-                            ? '本地零模型调用，输出带 codex://threads/ 链接的分支清单'
-                            : '本地零模型调用，直接在主对话框输出带 conversation:// 链接的分支清单'
+                            ? '列出所有分支及跳转链接'
+                            : '在主对话框列出所有分支及跳转链接'
                         }
                         onClick={() =>
                           canSendMessage
                             ? sendToChat('/sessions')
-                            : copyText('/sessions', '已复制 /sessions，粘贴到左侧对话发送即可一键点击跳转')
+                            : copyText('/sessions', '已复制 /sessions，粘贴到对话中发送即可')
                         }
                       >
                         {canSendMessage ? '直跳清单' : '/sessions'}
@@ -2688,7 +2688,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                     onClick={() =>
                                       copyText(
                                         `[${camp.name} · ${b.label} (${floorSpan})](${b.conversationId?.startsWith('codex:') ? 'codex://threads/' + b.conversationId.slice(6) : 'conversation://' + b.conversationId})`,
-                                        '已复制直跳链接，粘贴到对话即可点击跳转',
+                                        '已复制跳转链接',
                                       )
                                     }
                                   >
@@ -2707,8 +2707,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           onClick={() => setShowAllBranches((v) => !v)}
                         >
                           {showAllBranches
-                            ? '收起分支列表（仅看前 3 条）▴'
-                            : `展开全部 ${sortedBranches.length} 条分支（还有 ${sortedBranches.length - displayedBranches.length} 条）▾`}
+                            ? '收起 ▴'
+                            : `展开其余 ${sortedBranches.length - displayedBranches.length} 条分支 ▾`}
                         </button>
                       )}
                     </>
@@ -2841,7 +2841,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           <button
                             className="btn sm primary"
                             disabled={busy}
-                            title="用此角色卡在当前全新对话开新局并静音绑定"
+                            title="用此角色卡在当前对话开新局"
                             onClick={() => {
                               callTool('rp_app_update_campaign', {
                                 action: 'create',
@@ -2864,7 +2864,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                               <button
                                 className="btn sm danger"
                                 disabled={busy}
-                                title="删除角色卡并自动清理未开玩的空剧目，保留有剧情记录的历史存档"
+                                title="删除角色卡，保留有剧情的存档"
                                 onClick={async () => {
                                   setPendingCardDeleteId(null);
                                   await callTool('rp_app_manage_asset', {
@@ -2907,8 +2907,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                               disabled={busy}
                               title={
                                 playedRunsCount > 0
-                                  ? `该卡下有 ${playedRunsCount} 个已游玩存档，点击选择仅删卡或连同存档一起删除`
-                                  : '彻底删除此角色卡（同时自动清理名下未开玩的空剧目）'
+                                  ? `该卡有 ${playedRunsCount} 个存档，点击选择删除方式`
+                                  : '删除此角色卡'
                               }
                               onClick={() => {
                                 if (playedRunsCount > 0) {
@@ -3012,14 +3012,14 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                 }
                               >
                                 {showAllRuns
-                                  ? '收起其余局数 ▴'
-                                  : `展开全部 ${group.runs.length} 局（还有 ${group.runs.length - visibleRuns.length} 局）▾`}
+                                  ? '收起 ▴'
+                                  : `展开其余 ${group.runs.length - visibleRuns.length} 局 ▾`}
                               </button>
                             )}
                           </>
                         ) : (
                           <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '4px 6px' }}>
-                            暂无游玩存档（在左侧新建空白对话发送 <code>/rp</code> 即可选此卡开局）。
+                            暂无存档。新建对话并发送 <code>/rp</code> 即可用此卡开局。
                           </div>
                         )}
                       </div>
@@ -3107,13 +3107,13 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               )}
             </div>
             <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-              从 <code>/</code> 菜单发送 <code>/compact</code> 压缩后，插件会自动无损重注完整角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
+              发送 <code>/compact</code> 压缩后，会自动重新载入角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
             </p>
             <textarea
               rows={3}
               value={authorsNoteDraft}
               onChange={(e) => setAuthorsNoteDraft(e.target.value)}
-              placeholder="导演注释（Author's Note）：挂在每轮动态尾注中，用于临时微调气氛、推进方向或禁忌，不会破坏静态前缀缓存…"
+              placeholder="导演注释（Author's Note）：每轮附加，用于临时调整气氛、走向或禁忌…"
             />
           </div>
         </>
@@ -3267,7 +3267,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               </div>
             ) : (
               <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '6px 0' }}>
-                暂无已保存的人设档案，点右上角「+ 新建人设」创建后可在不同剧目间一键切换复用。
+                暂无人设。点右上角「+ 新建人设」创建后，可在多个剧目间复用。
               </div>
             )}
           </div>
@@ -3317,14 +3317,14 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               rows={4}
               value={userPersonaDraft}
               onChange={(e) => setUserPersonaDraft(e.target.value)}
-              placeholder="玩家人设描述（写入 SessionStart 静态段）"
+              placeholder="玩家人设描述"
             />
           </div>
 
           {/* Player Taste Anchors (4 layers: global -> card -> card×preset -> campaign) */}
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8, gap: 6 }}>
-              <h3 style={{ margin: 0 }}>🎯 玩家口味锚点（4 层合并）</h3>
+              <h3 style={{ margin: 0 }}>🎯 玩家口味锚点</h3>
               <div className="mode-pill" role="tablist" aria-label="口味锚点作用域">
                 <button
                   type="button"
@@ -3372,7 +3372,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   })
                 }
               />
-              <span>开局及压缩重注时自动注入（静态前缀缓存，按「全局 → 角色卡 → 卡×预设 → 本剧目」合并）</span>
+              <span>开局和压缩后自动生效，按「全局 → 角色卡 → 卡×预设 → 本剧目」依次合并</span>
             </label>
 
             <div
@@ -3412,7 +3412,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       角色卡：<strong>{tasteCardName}</strong>
                       {tasteScope === 'card' && (
                         <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
-                          （随卡独立 Git 追踪，新开同卡自动带上）
+                          （新开同卡自动带上）
                         </span>
                       )}
                     </>
@@ -3459,25 +3459,25 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               onChange={(e) => setActiveTasteDraft(e.target.value)}
               placeholder={
                 tasteScope === 'campaign'
-                  ? '仅作用于本剧目存档的临时文风/节奏共识与剧情雷点…'
+                  ? '仅本剧目生效的文风、节奏与剧情雷点…'
                   : tasteScope === 'card_preset'
-                    ? `针对「${tasteCardName} × ${tastePresetTargetName}」的定向模型/预设微调（例如同一张卡跑 Astra 与跑 Gemini 的差异纠偏，冲突时覆盖角色卡与全局层）…`
+                    ? `仅在「${tasteCardName} × ${tastePresetTargetName}」组合下生效的微调，冲突时优先于角色卡与全局层…`
                     : tasteScope === 'card'
-                      ? `针对角色卡「${tasteCardName}」跨局复用的文风基调、镜头纪律与人物边界（随卡保存，新开同张卡自动生效）…`
-                      : '仅保留跨所有角色卡与预设通用的写作底线与全局雷区…'
+                      ? `角色卡「${tasteCardName}」通用的文风基调与人物边界，新开同卡自动生效…`
+                      : '对所有角色卡和预设生效的写作底线与雷区…'
               }
             />
 
             <div className="row" style={{ marginTop: 8, justifyContent: 'space-between' }}>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                提示：清空并保存可移除该层；也可切到 <code>rp-studio-editor</code> 按层提炼。
+                清空并保存即可移除该层；也可让 <code>rp-studio-editor</code> 帮你提炼。
               </span>
               <div className="row">
                 {canSendMessage && camp && (
                   <button
                     className="btn sm"
                     disabled={busy}
-                    title="让当前或编辑助手根据标星楼层提炼口味锚点"
+                    title="根据标星楼层提炼口味锚点"
                     onClick={() => {
                       const scopeHint =
                         tasteScope === 'card_preset'
@@ -3592,7 +3592,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                           <button
                             className={`btn sm ${confirmKey === `wb:${w.id}` ? 'danger' : ''}`}
                             disabled={busy}
-                            title="仅删除 AgyTavern 内副本，不影响 SillyTavern 原文件"
+                            title="仅删除本地副本，不影响 SillyTavern 原文件"
                             onClick={() =>
                               requestConfirm(`wb:${w.id}`, () =>
                                 callTool('rp_app_update_campaign', {
@@ -3635,7 +3635,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
           <div className="panel-section">
             <h3>当前剧目世界书扫描与递归设置</h3>
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0 }}>
-              控制动态关键词触发的回溯窗口与递归触发层数（支持 SillyTavern 4 路次关键词逻辑与正则词条）。
+              控制关键词回溯范围和词条联动层数。
             </p>
             <div className="form-row-2" style={{ marginBottom: 10 }}>
               <label className="form-field">
@@ -3689,7 +3689,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                     })
                   }
                 />
-                <span>在主对话框回显每轮触发的世界书词条（默认关闭）</span>
+                <span>在主对话框显示每轮触发的世界书词条</span>
               </label>
             </div>
           </div>
@@ -3713,14 +3713,14 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 className="btn sm"
                 disabled={busy}
                 onClick={() => callTool('rp_app_get_state', { forceRefresh: true })}
-                title="重新扫描 data/extensions/ 目录"
+                title="重新扫描扩展"
               >
                 ↻ 重新扫描
               </button>
             </div>
             <p style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 0, marginBottom: 10 }}>
-              每个剧目可独立开关扩展；点击「★ 新局默认」记住你的常用扩展（未显式设置时，新开剧目/导入新卡也会自动继承上一局已启用的扩展）。自定义扩展放于{' '}
-              <code>data/extensions/&lt;id&gt;/</code>，热加载无需重启 MCP 服务。
+              每个剧目可单独开关扩展；点「☆ 设为默认」后，新开剧目会自动启用。自定义扩展放在{' '}
+              <code>data/extensions/&lt;id&gt;/</code> 下。
             </p>
 
             {(state.extensions || []).length > 0 ? (
@@ -3794,8 +3794,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                             disabled={busy}
                             title={
                               isDefault
-                                ? '已记住为新剧目默认启用（点击取消默认）'
-                                : '设为新剧目默认启用（之后新开剧目/导入新卡自动挂载）'
+                                ? '新剧目默认启用，点击取消'
+                                : '设为新剧目默认启用'
                             }
                             onClick={() =>
                               callTool('rp_app_update_campaign', {
@@ -3870,8 +3870,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               )}
             </div>
             <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 0, marginBottom: 8, lineHeight: 1.55 }}>
-              每个分支独立保存在 <code>data/campaigns/&lt;剧目&gt;/branches/&lt;分支&gt;/vars.json</code>，每楼自动留存{' '}
-              <code>varsSnapshot</code>，Revert 或 Fork 时自动回滚到精确楼层；扩展（如 <code>dice</code>）会自动读写各自命名空间，你也可以在下方直接手改初始数值（如 HP、SAN、金币等）。
+              每个分支独立保存变量，回退或分叉时自动恢复到对应楼层；
+              也可在下方直接修改数值（如 HP、SAN、金币）。
             </p>
             {camp ? (
               <VarsInlineEditor
@@ -4224,7 +4224,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         <>
           {/* Browser Drag-and-Drop Upload Zone */}
           <div className="panel-section">
-            <h3>📤 本地文件拖拽上传（.png / .json / .jsonl）</h3>
+            <h3>📤 上传本地文件</h3>
             <div className="row" style={{ marginBottom: 8, justifyContent: 'space-between' }}>
               <label className="row" style={{ fontSize: 12 }}>
                 类型识别：
@@ -4299,11 +4299,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               />
               <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--accent)' }}>
                 {uploadingName
-                  ? `正在上传解析：${uploadingName}…`
+                  ? `正在导入：${uploadingName}…`
                   : '拖拽 .png / .json / .jsonl 到此处，或点击选择文件'}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                零拒答机械解析：支持 ST V2/V3 PNG 角色卡、JSON 世界书/预设、SillyTavern .jsonl 聊天记录与剧目备份包
+                支持 SillyTavern 角色卡、世界书、预设、聊天记录及剧目备份包
               </div>
             </div>
 
@@ -4316,7 +4316,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 color: 'var(--text-muted)',
               }}
             >
-              <span>含 EJS / MVU 变量卡 / 复杂正则脚本的资产，可交给 Studio 助手精译：</span>
+              <span>含 EJS、MVU 变量或复杂正则的资产，可交给 Studio 助手精译：</span>
               <div className="row" style={{ gap: 6 }}>
                 <button
                   className="btn sm"
@@ -4363,7 +4363,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             <div className="export-block">
               <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-                  1. 纯小说导出（自动清理状态栏与思考残留，支持分章）
+                  1. 纯小说导出（去除状态栏，可分章）
                 </div>
                 {camp && (
                   <button
@@ -4506,7 +4506,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                   className="btn sm"
                   disabled={busy || exporting || !camp}
                   onClick={() => handleExportTextAsset('campaign_bundle')}
-                  title="含全部分支、所有楼层、变量与关联角色卡/预设/世界书，一键跨机迁移"
+                  title="包含全部分支、变量及关联的角色卡、预设和世界书，可用于换机迁移"
                 >
                   整局全量备份 (.json)
                 </button>
@@ -4516,7 +4516,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             {/* 3. Single Asset Exporters (Card / Worldbook / Preset) */}
             <div className="export-block" style={{ marginTop: 10 }}>
               <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
-                3. 导出角色卡、世界书与预设（无损互通 SillyTavern）
+                3. 导出角色卡、世界书与预设
               </div>
               <div className="form-grid" style={{ gap: 8 }}>
                 <div className="row" style={{ gap: 6 }}>
@@ -4653,7 +4653,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                       copyText(lastExported.content!, `已复制 ${lastExported.filename}`)
                     }
                   >
-                    一键复制内容
+                    复制内容
                   </button>
                 )}
               </div>
@@ -4662,12 +4662,12 @@ export const SetupTab: React.FC<SetupTabProps> = ({
 
           {/* Read-only SillyTavern Catalog */}
           <div className="panel-section">
-            <h3>从本地 SillyTavern 目录一键只读导入（{state.stCatalog?.stRoot || '未配置'}）</h3>
+            <h3>从本地 SillyTavern 导入（{state.stCatalog?.stRoot || '未配置'}）</h3>
             {state.stCatalog?.stRoot ? (
               <>
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                  预设（OpenAI Settings）：简单预设可一键导入；含 EJS / 复杂脚本的预设建议切到{' '}
-                  <code>rp-studio-editor</code> 运行 <code>/port-preset</code> 精译移植
+                  预设：简单预设可直接导入；含 EJS 或复杂脚本的建议到{' '}
+                  <code>rp-studio-editor</code> 运行 <code>/port-preset</code> 精译
                 </p>
                 <div className="import-list" style={{ marginBottom: 12 }}>
                   {state.stCatalog.presets.map((p) => (
@@ -4701,7 +4701,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 </div>
 
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                  角色卡（characters）：导入角色卡资产
+                  角色卡
                 </p>
                 <div className="import-list" style={{ marginBottom: 12 }}>
                   {state.stCatalog.cards.map((c) => {
@@ -4735,7 +4735,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 </div>
 
                 <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                  世界书（worlds）：导入并自动挂载到当前剧目
+                  世界书：导入后自动挂载到当前剧目
                 </p>
                 <div className="import-list" style={{ marginBottom: 12 }}>
                   {state.stCatalog.worldbooks.map((w) => {
@@ -4788,7 +4788,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                 {Array.isArray(state.stCatalog.chats) && state.stCatalog.chats.length > 0 && (
                   <>
                     <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-                      聊天记录（chats）：导入为新剧目并自动载入最近上下文续写
+                      聊天记录：导入为新剧目，可接着续写
                     </p>
                     <div className="import-list">
                       {state.stCatalog.chats.slice(0, 40).map((ch) => (
@@ -4813,7 +4813,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               </>
             ) : (
               <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                未配置本地 SillyTavern 目录（可直接用上方拖拽上传区导入文件，或通过环境变量 <code>AGY_TAVERN_ST_DATA</code> 指向你的酒馆 <code>data/default-user</code> 目录）。
+                未配置本地 SillyTavern 目录。可用上方上传区导入文件，或设置环境变量 <code>AGY_TAVERN_ST_DATA</code> 指向酒馆的 <code>data/default-user</code> 目录。
               </p>
             )}
           </div>
@@ -4892,7 +4892,7 @@ const VarsInlineEditor: React.FC<{
             try {
               const parsed = JSON.parse(draft);
               if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                setErr('vars.json 顶层必须是一个 JSON 对象（{ ... }）');
+                setErr('vars.json 顶层必须是 JSON 对象');
                 return;
               }
               setErr('');

@@ -6,7 +6,7 @@ description: >-
 
 # 审美与文风锚点提炼 (`/extract-taste`)
 
-本技能供 `rp-studio-editor` 使用：通过分析剧目中**真实写得好的高光楼层**与**OOC 复盘/纠偏记录**，提炼出具体、可验证、可直接指导 `rp-director` 落笔的 **Taste 锚点（Taste Anchors）**，并写入静态配置文件，在后续新会话的 `SessionStart` 阶段自动注入（保前缀缓存）。
+本技能供 `rp-studio-editor` 使用：通过分析剧目中**真实写得好的高光楼层**与**OOC 复盘/纠偏记录**，提炼出具体、可验证、可直接指导 `rp-director` 落笔的 **Taste 锚点（Taste Anchors）**，并写入静态配置文件，在后续新会话的 `SessionStart` 阶段自动注入。
 
 ## 目标产物位置（4 层合并，由泛到专，冲突时后者优先）
 
@@ -19,7 +19,7 @@ description: >-
 4. **单剧目专属锚点**：`<workspace>/data/campaigns/<campaign_id>/taste-anchors.md`
    - 存放仅限当前这一局的临时剧情共识、阶段性节奏约定或特化偏好。
 
-> 当剧目的 `injectTasteAnchors` 开启（默认开启）时，`SessionStart` 与压缩重注会自动按 `全局 → 角色卡 → 角色卡×预设 → 本剧目` 顺序静态合并加载。
+> 当剧目的 `injectTasteAnchors` 开启（默认开启）时，`SessionStart` 与压缩重注会自动按 `全局 → 角色卡 → 角色卡×预设 → 本剧目` 顺序合并加载。
 
 ## 提炼铁律（杜绝空话）
 
@@ -30,7 +30,7 @@ description: >-
 
 ## 标准执行步骤
 
-1. **定位目标剧目并做雷达摸底（`studio-cli.mjs list` + `rp_inspect_campaign_index`）**：
+1. **定位目标剧目并摸底（`studio-cli.mjs list` + `rp_inspect_campaign_index`）**：
    - 若用户未明确指定剧目名/ID，先运行 `node scripts/studio-cli.mjs list`；存在多个剧目时先请用户确认目标剧目，再调用 `rp_inspect_campaign_index({ campaignId })` 获取分段结构、楼层总数、所有带 ⭐ 书签的楼层号与 `starNote` 批注，以及 OOC（`mode: "chat"`）讨论楼层的分布。
    - 若工作区已有旧版 `taste-anchors.md`，先用 `read_file` 读取，以便增量合并而不是覆盖丢失既有共识。
 
@@ -49,7 +49,7 @@ description: >-
 4. **确认、落盘与校验**：
    - 若用户未指定作用域，先展示精炼草案并建议最合适的层级（题材通用建议写入角色卡级 `data/cards/<card_id>/taste-anchors.md`，模型/预设特调建议写入 `data/cards/<card_id>/taste-by-preset/<preset_id>.md`，仅本局有效写入 `data/campaigns/<id>/taste-anchors.md`，跨题材绝对底线写入全局 `data/taste-anchors.md`），确认后再落盘；若写入角色卡目录下，提醒保留 `git -C data/cards/<card_id> diff` 供审阅。
    - 使用 `write_file` / `edit_file` 写入目标路径，完成后调用 `rp_validate_data` 检查工作区数据完整性。
-   - 告知用户：新开一条对话后，`SessionStart` 将自动静态注入最新版 `taste-anchors.md`。
+   - 告知用户：新开一条对话后，`SessionStart` 将自动注入最新版 `taste-anchors.md`。
 
 ## 推荐文档模板（示意）
 

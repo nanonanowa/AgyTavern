@@ -765,7 +765,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     CHECKPOINT_REHYDRATION_MARKER,
     params.host === 'codex'
       ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
-      : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。为确保角色卡、预设文风与破限规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮正文语感不被压缩稀释，以下为自动一次性原样重注的完整静态设定与尾部原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的动态剧情摘要无缝衔接并继续推进故事。`,
+      : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下重新载入角色卡、预设规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的剧情摘要衔接并继续推进故事。`,
   ].join('\n');
 
   return {

@@ -1,6 +1,6 @@
 ---
 name: cg
-description: "AgyTavern 独立美术室（场景 CG 绘制、角色视觉备忘与多引擎归档）。支持 Antigravity 内置 Nano Banana、Codex 内置 GPT Image 2 与外部主流绘图接口。"
+description: "AgyTavern 美术室：绘制场景 CG、维护角色视觉备忘并归档。支持 Antigravity 内置 Nano Banana、Codex 内置 GPT Image 2 与外部绘图接口。"
 ---
 
 # AgyTavern 美术室技能 (`/cg`)

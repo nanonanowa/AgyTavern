@@ -4,8 +4,8 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 
 | Agent | 职责 | 权限 | 对话钩子 |
 | --- | --- | --- | --- |
-| **`rp-director`** | 专注沉浸式写剧情、扮演角色 | 零文件读写、零终端（仅 10 个 RP 工具） | 发送 `/rp` 并在右侧栏选卡绑定后接管该局 |
-| **`rp-studio-editor`** | 制卡、改卡、精译复杂预设/卡、迁移老档、润色小说、写 CSS 皮肤、数据排错 | 文件读写 + 终端（遵循用户在 Antigravity 中所选权限档位）+ 全量检索工具 | **100% 静默**，不绑定任何剧目 |
+| **`rp-director`** | 写剧情、扮演角色 | 不能读写文件或使用终端，只能调用 RP 工具 | 发送 `/rp` 并在右侧栏选卡后接管该局 |
+| **`rp-studio-editor`** | 制卡、改卡、移植复杂预设/卡、迁移老档、润色小说、写 CSS 皮肤、数据排错 | 文件读写 + 终端（遵循 Antigravity 权限设置）+ 检索工具 | 不绑定剧目，不影响游玩对话 |
 
 ---
 
@@ -13,14 +13,14 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 
 1. 在 Antigravity 左侧点击 **New Conversation** 新建一条对话；
 2. 把输入框左下角的 Agent 切换为 **`rp-studio-editor`**；
-3. **如果你不知道怎么开口，直接发一句「你好」或「你能做什么」**——它会先扫描你当前工作区已有的卡/预设/剧目，并直接弹出一个带编号的功能菜单和示例话术，回个数字或把文件路径丢给它就能开工！
+3. **不知道怎么开口时，发一句「你好」或「你能做什么」**。它会先查看工作区里已有的卡、预设和剧目，再给出带编号的功能菜单和示例，回复数字或发文件路径即可开始。
 
 ---
 
 ## 二、什么时候用侧边栏一键导入，什么时候用 `rp-studio-editor`？
 
-- **普通资产直接拖进侧边栏即可**（零拒答、零 Token 消耗）：标准 SillyTavern PNG/JSON 角色卡、世界书、普通预设、普通 `.jsonl` 聊天记录、一键导出纯小说。
-- **遇到以下情况，交给 `rp-studio-editor` 事半功倍**：
+- **普通资产直接拖进侧边栏**（不经过模型）：标准 SillyTavern PNG/JSON 角色卡、世界书、普通预设、普通 `.jsonl` 聊天记录、一键导出纯小说。
+- **以下情况适合交给 `rp-studio-editor`**：
   - 社区热门重型预设（带 EJS 条件脚本、大量宏、复杂 `regex_scripts`、动态状态栏或单选互斥组）；
   - 带 `tavern_helper` / MVU 变量机制 / 复杂 HTML 状态栏 / 内嵌正则的角色卡；
   - 几十上百楼的 SillyTavern 老聊天记录，想导入的同时自动补齐 6 维前情提要与状态变量；
@@ -30,12 +30,12 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 
 ---
 
-## 三、7 大高频场景 & 直接可复制的话术
+## 三、常见场景与示例话术
 
-### 1. 精译复杂 SillyTavern 预设（`/port-preset`）
+### 1. 移植复杂 SillyTavern 预设（`/port-preset`）
 > `/port-preset 请帮我精译这个酒馆预设：/path/to/preset.json。保留它的核心文风和可开关模块，把 EJS/正则规则适配成 AgyTavern 原生预设并测试通过。`
 
-它会自动先切片检查结构（不会把 1–2MB 大文件塞爆上下文），把可开关模块、单选互斥组、正则或伴生处理器迁移干净，最后用 `test-preset` 跑一次干跑测试再保存激活。
+它会先分段检查结构，再迁移可开关模块、单选互斥组、正则或伴生处理器，最后用 `test-preset` 测试通过后保存并启用。
 
 ### 2. 迁移或深度改写复杂角色卡（`/port-card`）
 > `/port-card 请帮我深度导入这张卡：/path/to/character.png。保留原立绘，把它的 HTML 状态栏适配到 panels，把 MVU/正则逻辑整理干净，并检查内嵌世界书有没有重复词条。`
@@ -43,14 +43,14 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 日常改卡也可以直接说：
 > `请帮我把角色卡「雾钟馆主」的性格微调一下：前期别太快交底，多保留一点防备心；顺便往它的内嵌世界书里加一条关于旧港灯塔的触发词条。`
 
-### 3. 迁移 SillyTavern 长聊天记录并无缝续玩（`/migrate-chat`）
+### 3. 迁移 SillyTavern 长聊天记录并续玩（`/migrate-chat`）
 > `/migrate-chat 请帮我导入这份酒馆聊天记录：/path/to/chat.jsonl。记录有 60 多楼，导入后顺便提炼一份 6 维前情摘要和当前状态变量，方便我直接在新对话接着最后一楼玩。`
 
 ### 4. 把剧目导出并润色成小说（`/export-novel`）
 
-> **说明**：`rp-studio-editor` 对话本身**不绑定任何剧目**，而是直接读写 `data/` 目录。你可以在话术里直接写出剧目名（或在侧边栏「导入与导出」点 **「✨ Studio 精修成书」** 自动带上剧目 ID）；如果没写剧目名且本地有多局存档，它会先列出所有剧目（标出侧边栏上次选中的那一局）让你挑，不会乱猜。
+> **说明**：`rp-studio-editor` 不绑定剧目，可在话术里写明剧目名，或在侧边栏「导入与导出」点 **「✨ Studio 精修成书」** 自动带上剧目。没写剧目名且有多局存档时，它会先列出剧目让你选。
 
-- **只要快速原汁原味版**：
+- **只要直接导出**：
   > `/export-novel 把剧目「雾钟塔夜谈」导出成单文件 HTML 电子书，每 6 楼一章，不要包含玩家行动指令。`
 - **要真正精修成书**：
   > `/export-novel 请先导出剧目「雾钟塔夜谈」的底稿，然后帮我分段润色：把我的行动指令自然融进正文里，统一标点与称呼，按剧情转折重新分章并起好听的章名，最后保存成新的 Markdown 文件。`
@@ -74,30 +74,30 @@ AgyTavern 内置了两个分工明确的专用 Agent：
 ## 四、文件权限与安全边界
 
 - **工作区外文件怎么给它看？**
-  - `rp-studio-editor` 的文件工具和终端（`studio-cli.mjs`）**完全遵循你在 Antigravity 设置里选择的权限档位**（不再被插件硬锁沙盒）：
-  - **推荐不开 Turbo 的日常用法**：先把角色卡/预设拖进右侧 AgyTavern 侧边栏（自动存进工作区 `data/`），或放进当前打开的文件夹，默认安全模式下即可零弹窗处理。
-  - **直接丢电脑任意路径给它**：在默认 `Request Review` / `Auto` 下会弹窗向你确认一次；如果你开启了 **Turbo** 档位（或在 Settings 放行了非工作区文件访问），它可以直接读取你贴给它的桌面、下载目录或本机 SillyTavern 目录下的任意文件。
-- **绝不篡改原酒馆文件**：只读扫描的 SillyTavern 目录与 `data/references/` 下的参考书绝不会被修改。
-- **每资产独立多文件 Git 仓库（可逐行审阅 Diff & 随时回滚）**：
-  - 每张角色卡（`data/cards/<id>/`）、每本世界书（`data/worldbooks/<id>/`）、每个预设（`data/presets/<id>/`）都是独立目录 + 独立 `.git/`（与主仓库严格隔离，含 `avatar.png` 立绘追踪），所有长文本（人设、开场白、世界书条目 `lore/*.md` / `entries/*.md`、预设模块 `modules/*.md`、三层 CSS `css/*.css`、伴生脚本 `processor.mjs`）全部拆为原生 `.md`/`.css`/`.mjs` 文件。
-  - 修改已有资产时，`rp-studio-editor` 会先把改动留在工作区未提交，并做完校验后用原生 `git -C data/<kind>s/<id> diff` 展示变更，你可以直接在 Antigravity 里逐行审阅后再让它 `git commit` 或一句话回滚。
-- **冷门格式也能兜底**：如果遇到非标准社区导出包，`rp-studio-editor` 可以在终端里现写临时转换脚本帮你处理好。
+  - `rp-studio-editor` 的文件工具和终端（`studio-cli.mjs`）**遵循你在 Antigravity 设置里选择的权限档位**：
+  - **日常用法（不开 Turbo）**：先把角色卡/预设拖进右侧侧边栏（会存入工作区 `data/`），或放进当前打开的文件夹，即可直接处理，无需确认。
+  - **直接给出任意路径**：在默认 `Request Review` / `Auto` 下会弹窗确认一次；开启 **Turbo**（或在 Settings 中允许访问工作区外文件）后，可以直接读取桌面、下载目录或本机 SillyTavern 目录中的文件。
+- **不修改原文件**：SillyTavern 目录和 `data/references/` 下的参考书只读不写。
+- **每个资产一个 Git 仓库（可逐行审阅、随时回滚）**：
+  - 每张角色卡（`data/cards/<id>/`）、每本世界书（`data/worldbooks/<id>/`）、每个预设（`data/presets/<id>/`）都有自己的 Git 仓库（含立绘），长文本（人设、开场白、世界书条目 `lore/*.md` / `entries/*.md`、预设模块 `modules/*.md`、三层 CSS `css/*.css`、伴生脚本 `processor.mjs`）各自保存为单独文件。
+  - 修改已有资产时，`rp-studio-editor` 会先保留未提交的改动，校验后用 `git -C data/<kind>s/<id> diff` 展示变更；你审阅后可让它提交或回滚。
+- **非标准格式**：遇到非标准的社区导出包时，`rp-studio-editor` 可以在终端里写临时脚本转换。
 
 ---
 
-## 附：内置 CLI 速查（进阶用户可手动运行）
+## 附：内置 CLI 速查
 
-`rp-studio-editor` 底层使用的是仓库自带的零依赖命令行工具 `scripts/studio-cli.mjs`（同样支持零构建 Release 压缩包环境）：
+`rp-studio-editor` 使用仓库自带的命令行工具 `scripts/studio-cli.mjs`（Release 压缩包中同样可用）：
 
 ```bash
-node scripts/studio-cli.mjs list                                          # 总览本地卡/世界书/预设（含各自独立仓库路径）与 ST 目录
-node scripts/studio-cli.mjs inspect-st <file> [--section regex]           # 切片体检大体积 ST 预设/卡/聊天记录
-node scripts/studio-cli.mjs scaffold <file> [--out draft.json]            # 机械解析并列出未译 EJS/宏告警
-node scripts/studio-cli.mjs save <card|worldbook|preset> <file> [--no-commit] # 原子拆包落盘到多文件资产仓库
-node scripts/studio-cli.mjs test-preset <presetId>                        # 干跑冒烟测试预设规则与处理器
-node scripts/studio-cli.mjs test-lore <campaignId> --text "..."           # 干跑测试世界书关键词与递归触发
+node scripts/studio-cli.mjs list                                          # 列出本地卡/世界书/预设与 ST 目录
+node scripts/studio-cli.mjs inspect-st <file> [--section regex]           # 分段检查大体积 ST 预设/卡/聊天记录
+node scripts/studio-cli.mjs scaffold <file> [--out draft.json]            # 解析并列出未处理的 EJS/宏
+node scripts/studio-cli.mjs save <card|worldbook|preset> <file> [--no-commit] # 保存并拆分到资产仓库
+node scripts/studio-cli.mjs test-preset <presetId>                        # 试运行预设规则与处理器
+node scripts/studio-cli.mjs test-lore <campaignId> --text "..."           # 测试世界书关键词与递归触发
 node scripts/studio-cli.mjs export <kind> <id> [--out path]               # 导出小说/酒馆聊天/卡/预设/备份包
-node scripts/studio-cli.mjs validate                                      # 校验全盘 data/ 数据完整性
+node scripts/studio-cli.mjs validate                                      # 校验 data/ 数据
 # 版本审阅与回滚直接使用原生 git（每个资产目录都是独立仓库）：
 git -C data/cards/<id> -c core.quotePath=false diff                       # 查看未提交改动
 git -C data/cards/<id> log --oneline                                      # 查看历史版本

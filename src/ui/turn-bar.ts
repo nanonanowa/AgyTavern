@@ -267,7 +267,7 @@ function render() {
   );
   rewriteBtn.type = 'button';
   rewriteBtn.disabled = busy || sendingOptIdx !== null;
-  rewriteBtn.title = '原地重写本楼正文（保留 v1/v2 历史）；完整回退/删楼请在对话气泡点 Fork / Revert';
+  rewriteBtn.title = '重写本楼正文，保留历史版本；回退或删楼请在对话气泡上点 Fork / Revert';
   rewriteBtn.addEventListener('click', () => {
     rewritingOpen = !rewritingOpen;
     render();
@@ -281,7 +281,7 @@ function render() {
   );
   starBtn.type = 'button';
   starBtn.disabled = busy;
-  starBtn.title = '标记此楼供压缩锚点与改卡助手重点审阅';
+  starBtn.title = '标记此楼：压缩时保留，改卡时重点参考';
   starBtn.addEventListener('click', () => {
     void toggleMeta({ starred: !turn.starred });
   });
@@ -294,7 +294,7 @@ function render() {
     const inp = el('input', 'tb-note-input');
     inp.type = 'text';
     inp.value = rewriteDraft;
-    inp.placeholder = '重写要求（留空则直接换写法重写本楼，Enter 发送）…';
+    inp.placeholder = '重写要求（可留空，Enter 发送）…';
     const submitRewrite = () => {
       const dir = rewriteDraft.trim();
       rewritingOpen = false;
@@ -366,7 +366,7 @@ function render() {
         el(
           'span',
           'tb-note-text',
-          turn.starNote ? `★ 批注：${turn.starNote}` : '★ 已标星（可加批注，压缩时会自动保留此锚点）',
+          turn.starNote ? `★ 批注：${turn.starNote}` : '★ 已标星（压缩时保留）',
         ),
       );
       const editBtn = el('button', 'tb-btn', turn.starNote ? '编辑批注' : '+ 批注');
@@ -430,7 +430,7 @@ function render() {
       btn.type = 'button';
       btn.disabled = sendingOptIdx !== null;
       btn.title = canSendMessage
-        ? '点击直接发送到所属对话（若刚 Fork 完首轮，建议点右侧「复制」粘贴到新分支输入框）'
+        ? '点击发送（刚 Fork 完时，建议复制后粘贴到新分支）'
         : '点击复制此选项';
       btn.append(
         el('span', '', opt),
@@ -444,7 +444,7 @@ function render() {
       if (canSendMessage) {
         const copyBtn = el('button', 'tb-opt-copy', '复制');
         copyBtn.type = 'button';
-        copyBtn.title = '复制此选项到剪贴板（Fork 后首轮可直接粘贴到新分支发送）';
+        copyBtn.title = '复制此选项';
         copyBtn.addEventListener('click', () => {
           void copyFallback(opt, '已复制选项文本');
         });

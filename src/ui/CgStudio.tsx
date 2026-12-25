@@ -196,7 +196,7 @@ export const FloorCgStrip: React.FC<{
           <button
             type="button"
             className="icon-btn"
-            title="取消/移除此记录"
+            title="取消并移除此记录"
             onClick={() => onDeleteCg(a.id)}
           >
             ×
@@ -242,7 +242,7 @@ export const FloorCgStrip: React.FC<{
                 <div
                   className="cg-img-wrap"
                   onClick={() => onOpenLightbox({ floor, asset })}
-                  title="点击全屏灯箱查看"
+                  title="点击放大查看"
                 >
                   <CgImage
                     campaignId={campaignId}
@@ -263,7 +263,7 @@ export const FloorCgStrip: React.FC<{
                     <button
                       type="button"
                       className={`icon-btn ${isPinned ? 'on' : ''}`}
-                      title={isPinned ? '当前为本局参考图（可在画廊取消）' : '设为本局视觉参考图'}
+                      title={isPinned ? '当前为本局参考图' : '设为本局参考图'}
                       disabled={busy}
                       onClick={() => onPinRef(asset)}
                     >
@@ -290,7 +290,7 @@ export const FloorCgStrip: React.FC<{
                       <button
                         type="button"
                         className="icon-btn"
-                        title="进入本局美术室讨论人设/精修"
+                        title="在本局美术室精修"
                         disabled={busy}
                         onClick={onOpenArtStudio}
                       >
@@ -394,7 +394,7 @@ export const CgComposerModal: React.FC<{
           <div>
             <div style={{ fontWeight: 700, fontSize: 14 }}>🎨 为第 #{draft.floor} 楼生成场景 CG</div>
             <div className="hint-text" style={{ marginTop: 2 }}>
-              Prompt 完全由你或美术室自由发挥，不会污染主剧情对话
+              不会影响主线剧情对话
             </div>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}>
@@ -405,7 +405,7 @@ export const CgComposerModal: React.FC<{
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {draft.sourceSnippet && (
             <div className="cg-snippet-quote">
-              <div className="cg-snippet-label">已划选剧情片段（仅画此瞬间）</div>
+              <div className="cg-snippet-label">已选片段（只画这一幕）</div>
               <div className="cg-snippet-body">{draft.sourceSnippet}</div>
             </div>
           )}
@@ -413,8 +413,8 @@ export const CgComposerModal: React.FC<{
           <label className="form-field">
             <span>
               {isHostNative
-                ? '画面构想 / 补充要求（可自由填写，留空则由美术室结合本楼与历史人设自由构图）'
-                : '自由生图 Prompt（将直接发往外部绘图接口，不经过主对话）'}
+                ? '画面构想（可选，留空则由美术室构图）'
+                : '生图 Prompt'}
             </span>
             <textarea
               rows={4}
@@ -422,8 +422,8 @@ export const CgComposerModal: React.FC<{
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={
                 isHostNative
-                  ? '例如：雨夜落地窗前的半身特写，冷暖对比光影，氛围克制而温柔…（留空也可直接让美术室发挥）'
-                  : '输入完整的英文或中文生图描述（可自由修改细节、画风、镜头与服饰）…'
+                  ? '例如：雨夜落地窗前的半身特写，冷暖对比光影，氛围克制而温柔…'
+                  : '输入生图描述（中英文均可）…'
               }
               autoFocus
             />
@@ -464,7 +464,7 @@ export const CgComposerModal: React.FC<{
             >
               <option value="host-native">
                 {isAgySidecar
-                  ? '宿主原生 · 独立美术室（Nano Banana，免 API Key）'
+                  ? '宿主原生 · 独立美术室（Nano Banana）'
                   : '宿主原生 · 独立美术室（Codex GPT Image 2 / Nano Banana）'}
               </option>
               <option value="openai-compat">
@@ -478,7 +478,7 @@ export const CgComposerModal: React.FC<{
 
           {externalKeyMissing && (
             <div className="fork-safe-tip">
-              当前所选外部接口尚未配置 API Key，请先到「设置 → 🎨 CG 美术室」填写，或切回「宿主原生 · 独立美术室」。
+              所选外部接口尚未配置 API Key，请到「设置 → 🎨 CG 美术室」填写，或改用宿主原生引擎。
             </div>
           )}
 
@@ -508,7 +508,7 @@ export const CgComposerModal: React.FC<{
                     checked={useCardAvatarRef}
                     onChange={(e) => setUseCardAvatarRef(e.target.checked)}
                   />
-                  <span>参考角色卡立绘 avatar.png（默认关闭；若本局按卡面玩可勾选）</span>
+                  <span>参考角色卡立绘</span>
                 </label>
               )}
             </div>
@@ -527,7 +527,7 @@ export const CgComposerModal: React.FC<{
                   className="btn sm"
                   disabled={!canSubmit}
                   onClick={() => doSubmit(true)}
-                  title="把任务发给本局独立美术室并立即跳过去，可在副对话里反复讨论人设和精修"
+                  title="发给本局美术室并跳转过去，可边聊边改"
                 >
                   💬 跳转美术室聊着画
                 </button>
@@ -537,7 +537,7 @@ export const CgComposerModal: React.FC<{
                 className="btn sm primary"
                 disabled={!canSubmit}
                 onClick={() => doSubmit(false)}
-                title="后台派给本局独立美术室绘制，主剧情对话完全不受干扰，完成后自动淡入"
+                title="交给本局美术室在后台绘制，完成后自动显示"
               >
                 🎨 后台派给美术室
               </button>
@@ -783,7 +783,7 @@ export const CgGalleryModal: React.FC<{
               onClick={() => setNotesExpanded((v) => !v)}
             >
               <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-                📝 本局视觉备忘（visual-notes.md）
+                📝 本局视觉备忘
                 {campaignCg?.visualNotes ? ' · 已记录' : ' · 暂无'}
               </span>
               <span className="hint-text">{notesExpanded ? '收起 ▲' : '展开编辑 ▼'}</span>
@@ -794,7 +794,7 @@ export const CgGalleryModal: React.FC<{
                   rows={4}
                   value={notesDraft}
                   onChange={(e) => setNotesDraft(e.target.value)}
-                  placeholder="记录本局当场定下的人物外貌、服装习惯或画风共识（在美术室里讨论时画师也会自动帮你维护此文件）…"
+                  placeholder="记录本局定下的人物外貌、服装或画风约定（美术室也会帮你更新）…"
                 />
                 <div className="row" style={{ justifyContent: 'flex-end' }}>
                   <button
@@ -815,7 +815,7 @@ export const CgGalleryModal: React.FC<{
               <div style={{ fontSize: 22, marginBottom: 6 }}>🎨</div>
               <div>本分支还没有解锁场景 CG</div>
               <div className="hint-text" style={{ marginTop: 4 }}>
-                在阅读正文时<strong>直接划选任意一小段文字</strong>点「🎨 画这一段」，或点楼层右上角的 🎨 图标，也可以在「设定」里开启推荐/自动 CG。
+                阅读时<strong>选中一段文字</strong>点「🎨 画这一段」，或点楼层右上角的 🎨；也可以在「设置」里开启推荐或自动 CG。
               </div>
             </div>
           ) : (

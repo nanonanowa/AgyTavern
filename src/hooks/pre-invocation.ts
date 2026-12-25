@@ -177,7 +177,7 @@ export async function runPreInvocation(
                   systemMessage: '',
                   metadata: {
                     user_markdown:
-                      '⚠️ **仅支持在全新空白对话中绑定剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **+ New Conversation** 新建空白对话，发送 `/rp` 后在右侧侧边栏选卡启动。',
+                      '⚠️ **仅支持在全新空白对话中绑定剧目** — 当前对话已有聊天记录，请先点击左侧 **+ New Conversation** 新建空白对话，发送 `/rp` 后在右侧侧边栏选卡启动。',
                   },
                 },
               },
@@ -195,7 +195,7 @@ export async function runPreInvocation(
                   systemMessage: {
                     systemMessage: '',
                     metadata: {
-                      user_markdown: `⚠️ **剧目「${targetCamp.name}」已绑定到原有对话** — 为避免同一局剧情与上下文割裂，不允许在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
+                      user_markdown: `⚠️ **剧目「${targetCamp.name}」已绑定到原有对话** — 不能在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
                     },
                   },
                 },
@@ -254,7 +254,7 @@ export async function runPreInvocation(
         });
       }
       const md = eligibility.eligible
-        ? '✦ **AgyTavern 会话已就绪** — 右侧面板已同步当前对话，点击下方按钮在侧栏选卡启动（支持剧场开演或 OOC 筹备；零模型消耗）：\n\n[AgyTavern](sidecar://agy-tavern/reader/)'
+        ? '✦ **AgyTavern 会话已就绪** — 右侧面板已同步当前对话，点击下方按钮在侧栏选卡启动（可直接开演或先 OOC 筹备）：\n\n[AgyTavern](sidecar://agy-tavern/reader/)'
         : '✦ **AgyTavern 仅浏览模式** — 当前对话已有其他聊天记录，不会绑定剧目。点击下方按钮浏览历史存档或管理资产；要开新局请先新建空白对话并发送 `/rp`：\n\n[AgyTavern](sidecar://agy-tavern/reader/)';
       return {
         injectSteps: [
@@ -309,7 +309,7 @@ export async function runPreInvocation(
               systemMessage: '',
               metadata: {
                 user_markdown:
-                  '⚠️ **仅支持在全新空白对话中启动剧目** — 检测到当前对话已有聊天记录，为防止串台或污染日常对话，请先点击左侧 **New Conversation** 新建空白对话，切到 `rp-director` 后发送 `/rp` 并在右侧选卡启动。',
+                  '⚠️ **仅支持在全新空白对话中启动剧目** — 当前对话已有聊天记录，请先点击左侧 **New Conversation** 新建空白对话，切到 `rp-director` 后发送 `/rp` 并在右侧选卡启动。',
               },
             },
           },
@@ -332,7 +332,7 @@ export async function runPreInvocation(
               systemMessage: {
                 systemMessage: '',
                 metadata: {
-                  user_markdown: `⚠️ **剧目「${startTargetCamp.name}」已绑定到原有对话** — 为避免同一局剧情与上下文割裂，不允许在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
+                  user_markdown: `⚠️ **剧目「${startTargetCamp.name}」已绑定到原有对话** — 不能在新对话中重新启动旧局。\n\n- 继续游玩旧局：点击 **[前往原对话（${campElig.boundBranchLabel}）](conversation://${campElig.boundConversationId})**\n- 开启新局：直接发送 \`/rp\` 并在右侧选择角色卡点 **「▶ 新开并启动」** 或 **「💬 筹备」**`,
                 },
               },
             },
@@ -355,7 +355,7 @@ export async function runPreInvocation(
               systemMessage: '',
               metadata: {
                 user_markdown:
-                  '⚠️ **尚未创建任何剧目** — 请先打开右侧 **AgyTavern → 设定 & 导入** 导入或新建一张角色卡，再发送 `/rp` 并在右侧选卡启动。',
+                  '⚠️ **尚未创建任何剧目** — 请先打开右侧 **AgyTavern → 设置** 导入或新建一张角色卡，再发送 `/rp` 并在右侧选卡启动。',
               },
             },
           },
@@ -480,7 +480,7 @@ export async function runPreInvocation(
                 '[本地状态变更：已切换为持久 OOC 模式；请忽略上一条 /ooc on 命令本身，后续消息按 OOC 场外讨论响应即可]',
               metadata: {
                 user_markdown:
-                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，正常按关键词触发世界书以便核对设定、不推进楼层；发送 `/ooc off` 或点击右侧/底栏「剧场」按钮随时切回剧场）。',
+                  '💬 **已切换为持久 OOC 模式**（后续消息均为场外讨论，不推进楼层；发送 `/ooc off` 或点「剧场」按钮切回）。',
               },
             },
           },
@@ -826,14 +826,14 @@ export async function runPreInvocation(
     } else if (pending.hadTransitionNote) {
       recoveryLines.push(
         `- 检测到上一轮你已在主对话框完整输出了本轮剧情正文（共 ${proseLen} 字，末尾停在「…${tailAnchor}」后的元数据预告处），仅因额度中断漏掉了 \`rp_commit_turn\` 调用。`,
-        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动无损抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
       );
     } else {
       recoveryLines.push(
         `- 检测到上一轮已输出 ${proseLen} 字剧情正文但尚未调用 \`rp_commit_turn\` 归档（已输出部分末尾停在：「…${tailAnchor}」）。`,
         `- 请先判断该末尾落点：`,
         `  1) **若上一轮剧情场景其实已自然收尾**（只差提交元数据）：**绝对不要重复输出任何正文**，立即直接调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`），工具返回后仅输出单个 \`✦\`；`,
-        `  2) **若上一轮正文在句子或段落中途被硬截断**：请**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字），写完后**必须在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与你续写的后半段严丝合缝拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
+        `  2) **若上一轮正文在句子或段落中途被硬截断**：请**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字），写完后**必须在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与续写部分拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
       );
     }
     if (continueExtra) {
@@ -1069,9 +1069,9 @@ export async function runPreInvocation(
       systemMessage: {
         systemMessage: '',
         metadata: {
-          user_markdown: `> 🗜️ *检测到原生上下文压缩，已自动一次性重注完整角色卡、预设规则、常驻世界书、当前变量${
+          user_markdown: `> 🗜️ *检测到原生上下文压缩，已重新载入角色卡、预设规则、常驻世界书、当前变量${
             rehydratedTailCount > 0 ? `与最近 ${rehydratedTailCount} 轮原文` : ''
-          }，可无缝继续游玩*`,
+          }，可继续游玩*`,
         },
       },
     });

@@ -134,7 +134,7 @@ function appendPendingRolls(
 
 const DICE_EXTENSION_PROMPT = [
   '## 🎲 扩展规则：安科 / 跑团真随机骰子（`dice`）',
-  '本剧目已挂载真随机骰子扩展（底层使用系统加密随机数 `crypto.randomInt`）。凡是需要随机裁决、安科选项表、数值判定或技能检定时，**严禁自行口头编造点数**，必须调用 `rp_ext_call` 工具获取真实点数后再按结果续写剧情：',
+  '本剧目已挂载真随机骰子扩展。凡是需要随机裁决、安科选项表、数值判定或技能检定时，**严禁自行口头编造点数**，必须调用 `rp_ext_call` 工具获取真实点数后再按结果续写剧情：',
   '',
   '### 1. 工具调用方式（`rp_ext_call`）',
   '- 单次掷骰：`rp_ext_call({ extension: "dice", action: "roll", args: { expr: "1d10", reason: "推开门看到谁", options: ["1-3 青梅竹马", "4-6 神秘商人", "7-8 巡逻卫兵", "9 空房间", "10 大成功/大失败"] } })`',
@@ -156,7 +156,7 @@ const DICE_MANIFEST: AgyExtensionManifest = {
   name: '安科与跑团真随机骰子',
   version: '1.0.0',
   description:
-    '基于系统 CSPRNG 的真随机掷骰扩展，原生支持安科选项表（含大成功/大失败补掷）、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、玩家 /r 斜杠掷骰，以及楼层自动骰点核验面板。',
+    '真随机掷骰，支持安科选项表（含大成功/大失败补掷）、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、/r 手动掷骰，并在楼层中附上骰点记录。',
   icon: '🎲',
   builtin: true,
   slashCommands: [
@@ -164,24 +164,24 @@ const DICE_MANIFEST: AgyExtensionManifest = {
       name: 'r',
       aliases: ['roll'],
       usage: '/r 1d100 | /r 1d100<=65 撬锁 | /r anko 选项A | 选项B | 选项C',
-      description: '玩家真随机掷骰（纯骰式本地 0 token 秒出；附带行动文字则携真实点数直接推进剧情）',
+      description: '掷骰；附上行动描述时按点数推进剧情',
     },
   ],
   actions: [
     {
       name: 'roll',
-      description: '执行单次或批量真随机掷骰（支持安科 options 选项表、COC 奖惩骰、D&D 优劣势与暗骰）',
+      description: '单次或批量掷骰（支持安科选项表、COC 奖惩骰、D&D 优劣势与暗骰）',
       parameters:
         '{ expr?: string, reason?: string, ruleset?: "auto"|"anko"|"coc"|"dnd"|"plain", target?: number, bonusDice?: 1|2, penaltyDice?: 1|2, advantage?: boolean, disadvantage?: boolean, options?: string[], secret?: boolean, rolls?: RollRequest[] }',
     },
     {
       name: 'history',
-      description: '查看当前分支最近记录的真实骰点历史',
+      description: '查看当前分支最近的骰点记录',
       parameters: '{ limit?: number }',
     },
     {
       name: 'clear_history',
-      description: '清空当前分支的骰点历史缓存',
+      description: '清空当前分支的骰点记录',
       parameters: '{}',
     },
   ],
@@ -250,7 +250,7 @@ const DICE_MODULE: AgyExtensionModule = {
       return {
         terminate: false,
         userMarkdown: `> 🎲 ${res.summaryLine}`,
-        systemMessage: `[本轮玩家真随机骰点结果（crypto.randomInt）]\n${res.summaryLine}\n请严格依据上述真实骰点与判定等级推进本轮剧情，不要重新掷同一个检定，也不要篡改点数。`,
+        systemMessage: `[本轮玩家真随机骰点结果]\n${res.summaryLine}\n请严格依据上述真实骰点与判定等级推进本轮剧情，不要重新掷同一个检定，也不要篡改点数。`,
         varsPatch,
       };
     } catch (err) {
@@ -282,7 +282,7 @@ const DICE_MODULE: AgyExtensionModule = {
         const results = requests.map((req) => rollDice(req));
         const varsPatch = appendPendingRolls(ctx.vars, results);
         const textLines = [
-          `🎲 **真随机掷骰结果（${results.length} 项 · crypto.randomInt）**：`,
+          `🎲 **掷骰结果（${results.length} 项）**：`,
           ...results.map((r, i) => `${results.length > 1 ? `${i + 1}. ` : ''}${r.summaryLine}`),
         ];
 
@@ -741,7 +741,7 @@ export async function invokeExtensionAction(params: {
   if (!extensionId || extensionId === 'list') {
     if (exts.length === 0) {
       return {
-        text: '当前剧目尚未挂载任何扩展（可在右侧 AgyTavern → 设定 & 导入 → 扩展 中为本剧目勾选启用，例如 `dice` 骰子扩展）。',
+        text: '当前剧目尚未挂载任何扩展（可在右侧 AgyTavern → 设置 → 扩展与变量 中为本剧目勾选启用，例如 `dice` 骰子扩展）。',
         data: [],
       };
     }
@@ -765,7 +765,7 @@ export async function invokeExtensionAction(params: {
     return {
       isError: true,
       text: exists
-        ? `扩展「${extensionId}」尚未挂载到当前剧目「${campaign.name}」。请先在右侧 AgyTavern → 设定 & 导入 → 扩展 中为当前剧目勾选启用。`
+        ? `扩展「${extensionId}」尚未挂载到当前剧目「${campaign.name}」。请先在右侧 AgyTavern → 设置 → 扩展与变量 中为当前剧目勾选启用。`
         : `未找到扩展「${extensionId}」。当前可用扩展：${allAvail.map((e) => `\`${e.id}\``).join('、') || '无'}。`,
     };
   }

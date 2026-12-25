@@ -516,7 +516,7 @@ export function saveImportedPreset(
   if (rawProcFile) {
     if (!safeProcFile) {
       droppedProcessorFile = rawProcFile;
-      warnings.push(`已忽略非法伴生脚本路径 "${rawProcFile}"（仅允许单层 .mjs/.js 文件名）`);
+      warnings.push(`已忽略无效的伴生脚本路径 "${rawProcFile}"（只支持 .mjs/.js 文件名）`);
     } else if (rawProcCode.trim().length > 0) {
       if (Buffer.byteLength(rawProcCode, 'utf8') > MAX_PROCESSOR_CODE_BYTES) {
         droppedProcessorFile = safeProcFile;
@@ -534,7 +534,7 @@ export function saveImportedPreset(
       } else {
         droppedProcessorFile = safeProcFile;
         warnings.push(
-          `已自动忽略缺失的伴生脚本 "${safeProcFile}"（该导出文件未内嵌脚本源码，请用最新版重新导出以包含脚本）`,
+          `已跳过缺失的伴生脚本 "${safeProcFile}"（导出文件不含脚本，请用最新版重新导出）`,
         );
       }
     }
@@ -848,7 +848,7 @@ export function importParsedStChatIntoStore(
     card = store.saveCard({
       id: store.ensureUniqueCardId(cardName),
       name: cardName,
-      description: `由 SillyTavern 聊天记录自动创建的占位角色卡（共 ${parsed.turns.length} 楼）。你随时可以上传原 PNG 角色卡或在「设定」中补全人设。`,
+      description: `由 SillyTavern 聊天记录自动创建的占位角色卡（共 ${parsed.turns.length} 楼）。你随时可以上传原 PNG 角色卡或在「设置」中补全人设。`,
       personality: '',
       scenario: '',
       firstMessage: parsed.greeting || '',
@@ -1103,7 +1103,7 @@ export function importCampaignBundle(
             store.saveCardAvatar(savedCard.id, avatarBuf);
           }
         } catch {
-          warnings.push('角色卡立绘解码失败，已跳过立绘恢复');
+          warnings.push('角色卡立绘无法读取，已跳过');
         }
       }
     } else if (
@@ -1429,7 +1429,7 @@ export function normalizeNativePreset(
     const { rules, droppedCount } = sanitizePostRegexList(raw.postRegex);
     if (rules.length > 0) normalized.postRegex = rules;
     if (droppedCount > 0) {
-      warnings.push(`已跳过 ${droppedCount} 条无效的 postRegex 正则规则`);
+      warnings.push(`已跳过 ${droppedCount} 条无效的正则规则`);
     }
   }
   let processorCode: string | undefined;
@@ -1441,7 +1441,7 @@ export function normalizeNativePreset(
         processorCode = raw.processorCode;
       }
     } else {
-      warnings.push(`已忽略非法伴生脚本文件名 "${raw.processorFile.trim()}"`);
+      warnings.push(`已忽略无效的伴生脚本文件名 "${raw.processorFile.trim()}"`);
     }
   }
   if (raw.customCss && typeof raw.customCss === 'object' && !Array.isArray(raw.customCss)) {
@@ -1570,7 +1570,7 @@ export function parseUploadedBase64Asset(params: {
 
   const buf = Buffer.from(cleanB64, 'base64');
   if (buf.length === 0) {
-    throw new Error('文件解码后为空');
+    throw new Error('文件内容无效或为空');
   }
   if (buf.length > MAX_UPLOAD_BYTES) {
     throw new Error('文件超过 16MB 大小上限');
@@ -1697,7 +1697,7 @@ export function parseUploadedBase64Asset(params: {
   }
 
   throw new Error(
-    `无法自动识别「${safeFilename}」的资产类型，请在上方手动选择具体类型（角色卡 / 世界书 / 预设 / 聊天记录）后重试。`,
+    `无法识别「${safeFilename}」的类型，请在上方手动选择（角色卡 / 世界书 / 预设 / 聊天记录）后重试。`,
   );
 }
 
