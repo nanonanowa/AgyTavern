@@ -480,4 +480,64 @@ describe('/continue quota & network interruption recovery', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('skips host-blocked/errored PLANNER_RESPONSE drafts while keeping manual-canceled partial prose for /continue', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-safety-retry-'));
+    try {
+      const transcriptPath = path.join(root, 'transcript.jsonl');
+      const fullPath = path.join(root, 'transcript_full.jsonl');
+
+      const retryRecords = [
+        { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n开局建卡\n</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'ERROR',
+          error: 'response was blocked by content safety filters: prohibited content',
+          content: '【被外审中断的废稿】这段文字在流式输出一半时被安全过滤器拦截并抹除。',
+        },
+        {
+          step_index: 3,
+          type: 'ERROR_MESSAGE',
+          status: 'DONE',
+          error: 'A response attempt was blocked by content safety filters',
+          content: 'Error: A response attempt was blocked by content safety filters',
+        },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '【重试后的成稿】这是模型自动更换措辞后顺利输出的完整正文。',
+        },
+      ];
+      writeJsonl(transcriptPath, retryRecords);
+      writeJsonl(fullPath, retryRecords);
+
+      const captured = extractLatestTurnFromTranscript(transcriptPath, 'conv-safety-1');
+      expect(captured?.streamedProse).toBe('【重试后的成稿】这是模型自动更换措辞后顺利输出的完整正文。');
+      expect(captured?.streamedProse).not.toContain('被外审中断的废稿');
+
+      // Manual stop (CANCELED without error) must still be captured by inspectUncommittedTurnForContinue
+      const manualCancelRecords = [
+        { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n推门进入\n</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'CANCELED',
+          content: '门轴发出低沉的吱呀声，走廊里的油灯还在摇晃。',
+        },
+      ];
+      writeJsonl(transcriptPath, manualCancelRecords);
+      writeJsonl(fullPath, manualCancelRecords);
+
+      const inspected = inspectUncommittedTurnForContinue({
+        transcriptPath,
+        conversationId: 'conv-cancel-1',
+        lastTurnExpectCommit: true,
+      });
+      expect(inspected?.accumulatedProse).toBe('门轴发出低沉的吱呀声，走廊里的油灯还在摇晃。');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

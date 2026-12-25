@@ -752,6 +752,20 @@ export function stripLeakedCotBlocks(raw: string): string {
 }
 
 /**
+ * Returns true when a `PLANNER_RESPONSE` step failed or was blocked by the host
+ * (e.g. content safety filter mid-stream block, `status: "ERROR"` / `"INVALID"` / `"FAILED"`,
+ * or a non-empty `error` field) and was discarded before the host auto-retried.
+ * Deliberately does NOT treat error-free user cancellation (`CANCELED`) as errored
+ * so `/continue` can still resume manually interrupted partial prose.
+ */
+export function isErroredPlannerResponseStep(rec: Record<string, unknown>): boolean {
+  const status = typeof rec.status === 'string' ? rec.status.trim().toUpperCase() : '';
+  if (status === 'ERROR' || status === 'INVALID' || status === 'FAILED') return true;
+  if (typeof rec.error === 'string' && rec.error.trim().length > 0) return true;
+  return false;
+}
+
+/**
  * Returns true when a `PLANNER_RESPONSE` step called only pre-prose utility tools
  * (e.g. `rp_ext_call(dice.roll)`, `rp_recall_floors`, `rp_search_lore`) without
  * `rp_commit_turn` AND its visible text is purely a meta-planning scratchpad.
@@ -939,7 +953,11 @@ export function extractLatestTurnFromTranscript(
       rec.content.includes('[系统自动补录]')
     ) {
       hasAutoCommitRetry = true;
-    } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+    } else if (
+      rec.type === 'PLANNER_RESPONSE' &&
+      typeof rec.content === 'string' &&
+      !isErroredPlannerResponseStep(rec)
+    ) {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) hadTransitionNote = true;
       if (
@@ -1021,7 +1039,11 @@ export function inspectUncommittedTurnForContinue(params: {
     if (!cur) continue;
     if (rec.type === 'CHECKPOINT') {
       cur.hasCheckpoint = true;
-    } else if (rec.type === 'PLANNER_RESPONSE' && typeof rec.content === 'string') {
+    } else if (
+      rec.type === 'PLANNER_RESPONSE' &&
+      typeof rec.content === 'string' &&
+      !isErroredPlannerResponseStep(rec)
+    ) {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) cur.hadTransitionNote = true;
       if (
@@ -1281,7 +1303,11 @@ export function extractOocExcerptsFromTranscript(
     for (let j = i + 1; j < loaded.activeSteps.length; j++) {
       const next = loaded.activeSteps[j];
       if (next.type === 'USER_INPUT') break;
-      if (next.type === 'PLANNER_RESPONSE' && typeof next.content === 'string') {
+      if (
+        next.type === 'PLANNER_RESPONSE' &&
+        typeof next.content === 'string' &&
+        !isErroredPlannerResponseStep(next)
+      ) {
         const txt = next.content.trim();
         if (txt && !isBareTurnStub(txt)) replyParts.push(txt);
       }
