@@ -6,6 +6,7 @@ import { HighlightText, RichPanelContent, RpMarkdown } from './markdown';
 import { applyLayeredCustomCssToDocument } from './html-panel';
 import { collectRenderedSearchHits, type ReaderSearchHitInfo } from './reader-search';
 import { SetupTab } from './SetupTab';
+import { HelpModal } from './HelpModal';
 import {
   canUseDirectHttpMedia,
   CgComposerModal,
@@ -99,6 +100,7 @@ function AgyTavernApp() {
   const [cgComposer, setCgComposer] = useState<CgComposerDraft | null>(null);
   const [cgLightbox, setCgLightbox] = useState<CgLightboxTarget | null>(null);
   const [cgGalleryOpen, setCgGalleryOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [dismissedCgCueFloors, setDismissedCgCueFloors] = useState<Record<number, boolean>>({});
   const [cgMediaCache, setCgMediaCache] = useState<Record<string, string>>({});
   const cgMediaInFlightRef = useRef<Set<string>>(new Set());
@@ -1955,6 +1957,14 @@ function AgyTavernApp() {
             title="刷新状态与 SillyTavern 目录"
           >
             ↻
+          </button>
+          <button
+            type="button"
+            className={`icon-btn ${helpOpen ? 'on' : ''}`}
+            onClick={() => setHelpOpen((v) => !v)}
+            title="隐藏玩法与斜杠命令速查"
+          >
+            ?
           </button>
         </div>
       </div>
@@ -4578,6 +4588,13 @@ function AgyTavernApp() {
             void runCgAction({ action: 'save_campaign_cg', visualNotes: notes })
           }
           onUnpinRef={() => void runCgAction({ action: 'unpin_ref' })}
+        />
+      )}
+
+      {helpOpen && (
+        <HelpModal
+          onClose={() => setHelpOpen(false)}
+          onCopy={(text, msg) => void copyText(text, msg)}
         />
       )}
     </div>
