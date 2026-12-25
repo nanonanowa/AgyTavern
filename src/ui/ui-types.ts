@@ -295,6 +295,7 @@ export interface ActiveBranchInfo {
 
 export interface StudioState {
   codexReader?: boolean;
+  agySidecar?: boolean;
   config: {
     activeCampaignId: string;
     activePresetId: string;
@@ -362,34 +363,10 @@ export interface StudioState {
     conversationId?: string;
     updatedAt: string;
   } | null;
-  freshForkEvent?: {
-    campaignId: string;
-    branchId: string;
-    label?: string;
-    updatedAt: string;
-  } | null;
-  turnBeaconEvent?: {
-    campaignId: string;
-    branchId: string;
-    turnId?: string;
-    floor?: number;
-    updatedAt: string;
-    inCurrentArc?: boolean;
-  } | null;
-  turnBlurEvent?: {
-    campaignId: string;
-    branchId?: string;
-    updatedAt: string;
-  } | null;
-  foregroundPresence?: {
-    campaignId: string;
-    branchId?: string;
-    source: 'lease' | 'live_turn';
-    updatedAt: string;
-  } | null;
   foregroundConversation?: {
     conversationId: string;
     campaignId: string;
+    branchId?: string;
     bindable: boolean;
     sessionInjected: boolean;
   } | null;

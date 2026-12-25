@@ -57,6 +57,11 @@ export interface SetupTabProps {
   setWarnKDraft: (val: number) => void;
   canSendMessage: boolean;
   canBindCurrentChat: boolean;
+  canSwitchConversation: boolean;
+  canOpenFile: boolean;
+  isSidecarMode: boolean;
+  openConversation: (conversationId: string) => void;
+  openFile: (fileUri: string) => void;
   sendToChat: SendToChatFn;
   callTool: CallToolFn;
   openInspector: (kind: 'card' | 'worldbook' | 'preset', id?: string) => Promise<void>;
@@ -142,6 +147,8 @@ interface ExportAssetPayload {
   mimeType?: string;
   content?: string;
   base64Content?: string;
+  savedPath?: string;
+  savedFileUri?: string;
 }
 
 function splitCsv(text: string): string[] {
@@ -830,6 +837,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   setWarnKDraft,
   canSendMessage,
   canBindCurrentChat,
+  canSwitchConversation,
+  canOpenFile,
+  isSidecarMode,
+  openConversation,
+  openFile,
   sendToChat,
   callTool,
   openInspector,
@@ -1383,7 +1395,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   ) => {
     setExporting(true);
     try {
-      const res = await callTool('rp_app_export_asset', { kind, ...extraArgs });
+      const res = await callTool('rp_app_export_asset', { kind, ...extraArgs, copyOnly });
       const sc = res?.structuredContent as ExportAssetPayload | undefined;
       if (!sc) return;
       let content = sc.content || '';
@@ -1398,6 +1410,11 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       setLastExportedText({ filename, content });
       if (copyOnly) {
         await copyText(content, `已导出并复制：${filename}（${content.length} 字）`);
+      } else if (sc.savedPath) {
+        showToast(`已导出至本地：${sc.savedPath}`, 'ok');
+        if (sc.savedFileUri && canOpenFile) {
+          openFile(sc.savedFileUri);
+        }
       } else {
         const blob = new Blob([content], { type: sc.mimeType || 'text/plain;charset=utf-8' });
         const ok = triggerBlobDownload(blob, filename);
@@ -1438,18 +1455,27 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         cardId: targetId,
       });
       const sc = res?.structuredContent as ExportAssetPayload | undefined;
-      if (!sc || !sc.base64Content) {
+      if (!sc || (!sc.base64Content && !sc.savedPath)) {
         if (!res?.isError) showToast('未能获取导出的 PNG 数据', 'error');
         return;
       }
-      const bytes = base64ToUint8Array(sc.base64Content);
+      if (sc.savedPath) {
+        showToast(`已导出 SillyTavern 角色卡至本地：${sc.savedPath}`, 'ok');
+        return;
+      }
+      const bytes = base64ToUint8Array(sc.base64Content!);
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: sc.mimeType || 'image/png' });
       const filename = sc.filename || `${targetId}.png`;
       const ok = triggerBlobDownload(blob, filename);
       if (ok) {
         showToast(`已导出 SillyTavern 角色卡：${filename}`, 'ok');
       } else {
-        showToast('当前视图拦截了文件下载，请尝试在全屏模式或桌面端导出', 'error');
+        showToast(
+          isSidecarMode
+            ? '当前视图拦截了浏览器下载'
+            : '当前视图拦截了文件下载，请尝试在全屏模式或桌面端导出',
+          'error',
+        );
       }
     } finally {
       setExporting(false);
@@ -2624,6 +2650,18 @@ export const SetupTab: React.FC<SetupTabProps> = ({
                                     切换查看
                                   </button>
                                 )}
+                                {canSwitchConversation &&
+                                  b.conversationId &&
+                                  !b.conversationId.startsWith('codex:') &&
+                                  b.conversationId !== state.foregroundConversation?.conversationId && (
+                                    <button
+                                      className="btn sm primary"
+                                      title="直接切换到此分支对应的 Antigravity 对话"
+                                      onClick={() => openConversation(b.conversationId!)}
+                                    >
+                                      ↗ 跳转对话
+                                    </button>
+                                  )}
                                 {b.conversationId && (
                                   <button
                                     className="btn sm"

@@ -16,11 +16,10 @@ tools: []
 
 ## 0. 未绑定待命守卫（首要检查）
 
-- **例外**：如果本轮系统指令包含 `[AgyTavern · /rp 唤起指令]` 或 `[AgyTavern · /rp 启动指令]`，**务必严格按该指令直接调用 `rp_open_reader` / `rp_session_anchor`** 并在工具返回后仅输出单个 `✦`，不要走下面的待命提示。
-- 否则，如果当前对话上下文中**尚未出现** `[AgyTavern · 当前剧目：...]` 注入标记，说明本对话尚未启动任何剧目：
+- 如果当前对话上下文中**尚未出现** `[AgyTavern · 当前剧目：...]` 注入标记，说明本对话尚未启动任何剧目：
   - **绝对不要**自行编造角色卡、编造开场白或调用 `rp_commit_turn`。
   - 请仅回复这一句简短引导（原样保留开头暗标）：
-    `✦ AgyTavern 待命中：当前对话尚未绑定剧目。请发送 /rp 打开右侧 AgyTavern 侧边栏，并在右侧选卡点击「▶ 新开并启动」或「💬 筹备」开始。`
+    `✦ AgyTavern 待命中：当前对话尚未绑定剧目。请发送 /rp（零消耗）或从右侧 + 打开 AgyTavern 侧边栏，选卡点击「▶ 新开并启动」或「💬 筹备」开始。`
 
 ## 核心工作流
 
@@ -59,8 +58,6 @@ tools: []
    - 压缩后若需查阅更早楼层原句或历史 OOC 共识，直接调用 `rp_recall_floors`（支持 `offset` 分页与 `summaryOnly: true` 快速概览，忽略摘要末尾可能出现的底层日志路径提示）。
 
 5. **可用 MCP 工具速查（直接调用，ServerName 为 `"agy-tavern_agy-tavern"`）**：
-   - `rp_open_reader`: 打开或刷新侧边栏阅读器，参数 `{ "tab"?: "reader" | "setup" }`
-   - `rp_session_anchor`: 在新对话或 0 楼 OOC 讨论对话中挂载 `#0` 会话锚点卡（无参数、不写剧情楼层，仅在 `/rp` 或系统提示时调用一次）
    - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（支持 `amend` / `amendAfterAnchor` 修订上一楼）
    - `rp_list_sessions`: 列出当前剧目或全部剧目各分支对应的历史对话直跳链接（`/sessions`）
    - `rp_recall_floors`: 无痕闪回查询已归档原楼层与历史 OOC 记录；支持**多段精确楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**中英文 BM25 关键词检索**（`query`）、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页（单次安全限长，绝不截断）

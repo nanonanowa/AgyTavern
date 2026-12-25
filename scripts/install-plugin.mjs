@@ -33,19 +33,23 @@ fs.rmSync(legacyWorkspaceDir, { recursive: true, force: true });
 fs.rmSync(legacyThemesTargetDir, { recursive: true, force: true });
 fs.rmSync(targetDir, { recursive: true, force: true });
 
-// 1. Copy plugin manifests, agents, skills, hooks.json, mcp_config.json, assets
+// 1. Copy plugin manifests, agents, skills, hooks.json, mcp_config.json, sidecars/, assets
 copyRecursive(pluginSrc, targetDir);
 
-// 2. Copy compiled UI single-file HTMLs + pure-Node hooks & shared ESM modules
-for (const sub of ['ui', 'hooks', 'shared']) {
+// 2. Copy compiled UI single-file HTMLs + pure-Node hooks, core, and shared ESM modules
+for (const sub of ['ui', 'hooks', 'shared', 'core']) {
   const s = path.join(distSrc, sub);
   if (fs.existsSync(s)) {
     copyRecursive(s, path.join(targetDir, 'dist', sub));
   }
 }
 
-// 3. Bundle MCP Server (the ONLY entry with npm deps: @modelcontextprotocol/sdk + zod)
-//    into a readable, unobfuscated standalone ESM file so `.plugin-dist/` needs ZERO node_modules!
+const commonBanner = [
+  "import { createRequire as __agyCreateRequire } from 'node:module';",
+  'const require = __agyCreateRequire(import.meta.url);',
+].join('\n');
+
+// 3. Bundle MCP Server into a standalone ESM file so `.plugin-dist/` needs ZERO node_modules
 const bundledServerOut = path.join(targetDir, 'dist', 'server', 'index.js');
 fs.mkdirSync(path.dirname(bundledServerOut), { recursive: true });
 
@@ -58,16 +62,30 @@ await esbuild.build({
   format: 'esm',
   minify: false,
   keepNames: true,
-  banner: {
-    js: [
-      "import { createRequire as __agyCreateRequire } from 'node:module';",
-      'const require = __agyCreateRequire(import.meta.url);',
-    ].join('\n'),
-  },
+  banner: { js: commonBanner },
   logLevel: 'warning',
 });
 
-// 4. Write minimal ESM marker (intentionally omits "name" so storage.ts finds outer AgyTavern/package.json)
+// 4. Bundle Antigravity UI Sidecar into `sidecars/reader/main.mjs`
+//    (`sidecar_sdk` is injected at runtime by the Antigravity Language Server loader)
+const bundledSidecarOut = path.join(targetDir, 'sidecars', 'reader', 'main.mjs');
+fs.mkdirSync(path.dirname(bundledSidecarOut), { recursive: true });
+
+await esbuild.build({
+  entryPoints: [path.join(repoRoot, 'src', 'server', 'sidecar-reader.ts')],
+  outfile: bundledSidecarOut,
+  bundle: true,
+  external: ['sidecar_sdk'],
+  platform: 'node',
+  target: 'node20',
+  format: 'esm',
+  minify: false,
+  keepNames: true,
+  banner: { js: commonBanner },
+  logLevel: 'warning',
+});
+
+// 5. Write minimal ESM marker (intentionally omits "name" so storage.ts finds outer AgyTavern/package.json)
 fs.writeFileSync(
   path.join(targetDir, 'dist', 'package.json'),
   JSON.stringify({ type: 'module' }, null, 2) + '\n',
@@ -75,6 +93,7 @@ fs.writeFileSync(
 );
 
 const serverSizeKb = Math.round(fs.statSync(bundledServerOut).size / 1024);
+const sidecarSizeKb = Math.round(fs.statSync(bundledSidecarOut).size / 1024);
 console.log(
-  `Built self-contained AgyTavern plugin bundle -> ${targetDir} (server bundle: ${serverSizeKb} KB, zero runtime node_modules)`,
+  `Built self-contained AgyTavern plugin bundle -> ${targetDir} (MCP server: ${serverSizeKb} KB, UI sidecar: ${sidecarSizeKb} KB, zero runtime node_modules)`,
 );

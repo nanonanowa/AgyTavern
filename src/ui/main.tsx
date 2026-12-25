@@ -1,9 +1,9 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LiteMcpApp as App } from './lite-mcp-app';
+import { createHostTransport, type HostTransport } from './host-transport';
 import './styles.css';
 import { HighlightText, RichPanelContent, RpMarkdown } from './markdown';
-import { applyLayeredCustomCssToDocument, syncHostThemeContext } from './html-panel';
+import { applyLayeredCustomCssToDocument } from './html-panel';
 import { collectRenderedSearchHits, type ReaderSearchHitInfo } from './reader-search';
 import { SetupTab } from './SetupTab';
 import {
@@ -39,7 +39,7 @@ function isMcpToolMismatchError(err: unknown): boolean {
 }
 
 function AgyTavernApp() {
-  const appRef = useRef<App | null>(null);
+  const transportRef = useRef<HostTransport | null>(null);
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const floorElsRef = useRef<Record<string, HTMLDivElement | null>>({});
   const railDotElsRef = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -59,9 +59,11 @@ function AgyTavernApp() {
 
   const [connected, setConnected] = useState(false);
   const [loadPhase, setLoadPhase] = useState<'connecting' | 'syncing' | 'ready' | 'error'>('connecting');
+  const [hostMode, setHostMode] = useState<'agy-sidecar' | 'mcp-app'>('mcp-app');
   const [canSendMessage, setCanSendMessage] = useState(false);
+  const [canSwitchConversation, setCanSwitchConversation] = useState(false);
+  const [canOpenFile, setCanOpenFile] = useState(false);
   const wantsCodexTargetRef = useRef(false);
-  const hasNativeMessageCapRef = useRef(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
   const [busy, setBusy] = useState(false);
@@ -140,22 +142,13 @@ function AgyTavernApp() {
     userPersona: '',
     authorsNote: '',
   });
-  // Per-iframe isolated view context (prevents cross-tab branch clobbering across Antigravity's LRU aux_pane frames)
+  // Per-iframe isolated view context (prevents cross-tab branch clobbering across host frames)
   const viewCtxRef = useRef<{ campaignId: string; branchId: string }>({
     campaignId: '',
     branchId: '',
   });
-  const mountedAtRef = useRef<number>(Date.now());
-  const becameVisibleAtRef = useRef<number>(Date.now());
-  const userPinnedBranchRef = useRef<boolean>(false);
+  const sidecarConvIdRef = useRef<string>('');
   const manualStandbyRef = useRef<boolean>(false);
-  const manualStandbyAtRef = useRef<number>(0);
-  const leaseBoundCampIdRef = useRef<string>('');
-  const lastSeenTurnAtRef = useRef<string>('');
-  const lastSeenForkAtRef = useRef<string>('');
-  const lastSeenBeaconAtRef = useRef<string>('');
-  const lastSeenBlurAtRef = useRef<string>('');
-  const snappingRef = useRef<boolean>(false);
   const pollInFlightRef = useRef<boolean>(false);
   const toolInFlightRef = useRef<number>(0);
   const mutationSeqRef = useRef<number>(0);
@@ -296,13 +289,10 @@ function AgyTavernApp() {
         activeCard: mergedActiveCard,
       };
 
-      if (missingAvatarCardIds.length > 0 && appRef.current && !avatarFetchInFlightRef.current) {
+      if (missingAvatarCardIds.length > 0 && transportRef.current && !avatarFetchInFlightRef.current) {
         avatarFetchInFlightRef.current = true;
-        appRef.current
-          .callServerTool({
-            name: 'rp_app_dispatch',
-            arguments: { action: 'get_avatars', payload: { cardIds: missingAvatarCardIds } },
-          })
+        transportRef.current
+          .dispatch('get_avatars', { cardIds: missingAvatarCardIds })
           .then((res) => {
             const avs = (res as McpToolResult)?.structuredContent?.avatars as
               | Record<string, string | null>
@@ -345,232 +335,19 @@ function AgyTavernApp() {
       const nextCampId = hydratedNext.activeCampaign?.id || '';
       const nextBranchId = hydratedNext.activeBranch?.id || '';
 
-      // Helper to snap ONLY this currently visible iframe to a newly focused branch
-      const snapThisIframeTo = (
-        targetCampId: string,
-        targetBranchId: string,
-        toastMsg?: string,
-      ) => {
-        const app = appRef.current;
-        if (!app || snappingRef.current) return;
-        snappingRef.current = true;
-        viewCtxRef.current = { campaignId: targetCampId, branchId: targetBranchId };
-        app
-          .callServerTool({
-            name: 'rp_app_dispatch',
-            arguments: {
-              action: 'get_state',
-              payload: {
-                ...(targetCampId ? { campaignId: targetCampId } : {}),
-                ...(targetBranchId ? { branchId: targetBranchId } : {}),
-              },
-            },
-          })
-          .then((res) => {
-            const sc = (res as McpToolResult)?.structuredContent;
-            if (isStudioState(sc)) {
-              applyIncomingState(sc, false);
-              if (toastMsg) showToast(toastMsg, 'info');
-            }
-          })
-          .catch(() => {
-            // ignore transient snap errors
-          })
-          .finally(() => {
-            snappingRef.current = false;
-          });
-      };
-
       if (!isPoll) {
         if (nextCampId) {
           manualStandbyRef.current = false;
           viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
-          leaseBoundCampIdRef.current =
-            next.foregroundPresence?.source === 'lease' &&
-            next.foregroundPresence.campaignId === nextCampId
-              ? nextCampId
-              : '';
         } else {
-          leaseBoundCampIdRef.current = '';
           viewCtxRef.current = {
             campaignId: manualStandbyRef.current ? '__none__' : '',
             branchId: '',
           };
         }
-        if (next.turnBlurEvent?.updatedAt) {
-          lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
-        }
-        if (nextCampId) {
-          if (next.liveTurnEvent?.updatedAt) {
-            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
-          }
-          if (next.freshForkEvent?.updatedAt) {
-            lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
-          }
-          if (next.turnBeaconEvent?.updatedAt) {
-            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
-          }
-        }
-      } else if (document.visibilityState === 'visible') {
-        const curView = viewCtxRef.current;
-        const becameVisAt = becameVisibleAtRef.current;
-        const inStandby = !curView.campaignId || curView.campaignId === '__none__';
-        const isFreshMount = Date.now() - mountedAtRef.current < 15_000;
-        if (!curView.campaignId && nextCampId) {
-          manualStandbyRef.current = false;
-          viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
-          leaseBoundCampIdRef.current =
-            next.foregroundPresence?.source === 'lease' &&
-            next.foregroundPresence.campaignId === nextCampId
-              ? nextCampId
-              : '';
-          if (next.turnBeaconEvent?.updatedAt) {
-            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
-          }
-          if (next.liveTurnEvent?.updatedAt) {
-            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
-          }
-          if (next.turnBlurEvent?.updatedAt) {
-            lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
-          }
-        } else {
-          if (
-            !inStandby &&
-            next.foregroundPresence?.source === 'lease' &&
-            next.foregroundPresence.campaignId === curView.campaignId
-          ) {
-            leaseBoundCampIdRef.current = curView.campaignId;
-          }
-
-          // On cold app startup / freshly opened side pane (<15s), allow a wider window for sibling turn-bar mount/resize beacons;
-          // once an unbound standby tab sits idle, only react to events occurring after visibility.
-          const liveWindowMs = inStandby ? (isFreshMount ? 20_000 : 1_500) : 15_000;
-          const beaconWindowMs = inStandby ? (isFreshMount ? 15_000 : 2_500) : 15_000;
-          const minAllowedMs = manualStandbyRef.current ? manualStandbyAtRef.current : 0;
-
-          // Keep current view pinned whenever THIS conversation's inline turn-bar iframe holds an
-          // active foreground lease, so a concurrent background RP conversation NEVER hijacks the sidebar!
-          const hasPinnedForegroundLease = Boolean(
-            !inStandby &&
-              next.foregroundPresence?.source === 'lease' &&
-              next.foregroundPresence.campaignId === curView.campaignId &&
-              (!next.foregroundPresence.branchId ||
-                next.foregroundPresence.branchId === curView.branchId),
-          );
-
-          // Layer 3a: Live PreInvocation turn sent inside THIS currently visible conversation
-          if (
-            next.liveTurnEvent?.updatedAt &&
-            next.liveTurnEvent.updatedAt !== lastSeenTurnAtRef.current
-          ) {
-            lastSeenTurnAtRef.current = next.liveTurnEvent.updatedAt;
-            const evMs = Date.parse(next.liveTurnEvent.updatedAt);
-            if (
-              !hasPinnedForegroundLease &&
-              Number.isFinite(evMs) &&
-              evMs >= Math.max(becameVisAt - liveWindowMs, minAllowedMs) &&
-              (next.liveTurnEvent.branchId !== curView.branchId ||
-                next.liveTurnEvent.campaignId !== curView.campaignId)
-            ) {
-              snapThisIframeTo(next.liveTurnEvent.campaignId, next.liveTurnEvent.branchId);
-              return;
-            }
-          }
-
-          // Layer 3b: Brand-new Fork discovered right after clicking Fork
-          if (
-            next.freshForkEvent?.updatedAt &&
-            next.freshForkEvent.updatedAt !== lastSeenForkAtRef.current
-          ) {
-            lastSeenForkAtRef.current = next.freshForkEvent.updatedAt;
-            const evMs = Date.parse(next.freshForkEvent.updatedAt);
-            const isFreshFrame =
-              !inStandby && Date.now() - mountedAtRef.current < 30_000 && !userPinnedBranchRef.current;
-            const happenedWhileVisible =
-              Number.isFinite(evMs) && evMs >= Math.max(becameVisAt - 1_000, minAllowedMs);
-            if (
-              !(hasPinnedForegroundLease && next.freshForkEvent.campaignId !== curView.campaignId) &&
-              (isFreshFrame || happenedWhileVisible) &&
-              (next.freshForkEvent.branchId !== curView.branchId ||
-                next.freshForkEvent.campaignId !== curView.campaignId)
-            ) {
-              const lbl = next.freshForkEvent.label
-                ? `「${formatBranchLabel(next.freshForkEvent.label)}」`
-                : '';
-              snapThisIframeTo(
-                next.freshForkEvent.campaignId,
-                next.freshForkEvent.branchId,
-                `🌿 已自动切至新分支${lbl}`,
-              );
-              return;
-            }
-          }
-
-          // Layer 2: Trajectory turn-bar mount/reveal/resize beacon
-          // Cross-campaign beacons ALWAYS switch card/campaign; same-campaign inCurrentArc guards against scroll-up snaps.
-          if (
-            next.turnBeaconEvent?.updatedAt &&
-            next.turnBeaconEvent.updatedAt !== lastSeenBeaconAtRef.current
-          ) {
-            lastSeenBeaconAtRef.current = next.turnBeaconEvent.updatedAt;
-            const evMs = Date.parse(next.turnBeaconEvent.updatedAt);
-            const isDifferentCampaign = next.turnBeaconEvent.campaignId !== curView.campaignId;
-            const isDifferentBranch = next.turnBeaconEvent.branchId !== curView.branchId;
-            const blockedBySameArcScrollUp =
-              !isDifferentCampaign && Boolean(next.turnBeaconEvent.inCurrentArc);
-            if (
-              Number.isFinite(evMs) &&
-              evMs >= Math.max(becameVisAt - beaconWindowMs, minAllowedMs) &&
-              !blockedBySameArcScrollUp &&
-              (isDifferentCampaign || isDifferentBranch)
-            ) {
-              snapThisIframeTo(next.turnBeaconEvent.campaignId, next.turnBeaconEvent.branchId);
-              return;
-            }
-          }
-
-          // Layer 2b: Foreground RP conversation left screen (`+ New Conversation` or non-RP coding chat)
-          // Covers both instant `blur`/`onteardown` AND unmounted-iframe lease TTL expiration while never
-          // kicking out manual `浏览` previews (where `leaseBoundCampIdRef` is empty)!
-          if (
-            !inStandby &&
-            leaseBoundCampIdRef.current === curView.campaignId &&
-            !next.foregroundPresence &&
-            !snappingRef.current
-          ) {
-            if (next.turnBlurEvent?.updatedAt) {
-              lastSeenBlurAtRef.current = next.turnBlurEvent.updatedAt;
-            }
-            snappingRef.current = true;
-            window.setTimeout(() => {
-              const app = appRef.current;
-              if (!app) {
-                snappingRef.current = false;
-                return;
-              }
-              app
-                .callServerTool({
-                  name: 'rp_app_dispatch',
-                  arguments: { action: 'get_state', payload: { standby: true } },
-                })
-                .then((res) => {
-                  const sc = (res as McpToolResult)?.structuredContent;
-                  if (isStudioState(sc)) {
-                    if (!sc.activeCampaign) {
-                      leaseBoundCampIdRef.current = '';
-                      viewCtxRef.current = { campaignId: '', branchId: '' };
-                    }
-                    applyIncomingState(sc, false);
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  snappingRef.current = false;
-                });
-            }, 280);
-            return;
-          }
-        }
+      } else if (!viewCtxRef.current.campaignId && nextCampId) {
+        manualStandbyRef.current = false;
+        viewCtxRef.current = { campaignId: nextCampId, branchId: nextBranchId };
       }
 
       const turns = next.currentArcTurns || [];
@@ -701,8 +478,8 @@ function AgyTavernApp() {
 
   const callTool = useCallback(
     async (name: string, args: Record<string, unknown> = {}): Promise<McpToolResult | null> => {
-      const app = appRef.current;
-      if (!app) return null;
+      const transport = transportRef.current;
+      if (!transport) return null;
       const action = typeof args.action === 'string' ? args.action : '';
       const isCampaignChange =
         name === 'rp_app_update_campaign' &&
@@ -710,11 +487,6 @@ function AgyTavernApp() {
           action === 'create' ||
           action === 'new_run' ||
           action === 'delete_campaign');
-      if (name === 'rp_app_update_campaign' && action === 'switch_branch') {
-        userPinnedBranchRef.current = true;
-      } else if (isCampaignChange) {
-        userPinnedBranchRef.current = false;
-      }
 
       // Automatically inject THIS iframe's isolated campaignId/branchId into rp_app_* calls
       const scopedArgs: Record<string, unknown> = { ...args };
@@ -745,15 +517,12 @@ function AgyTavernApp() {
       setBusy(true);
       try {
         const dispatchAction = toDispatchAction(name, scopedArgs);
-        const res = (await app.callServerTool({
-          name: 'rp_app_dispatch',
-          arguments: { action: dispatchAction, payload: scopedArgs },
-        })) as McpToolResult;
+        const res = await transport.dispatch(dispatchAction, scopedArgs);
         if (res?.isError) {
           const msg = res.content?.[0]?.text || '服务器返回错误';
           if (isMcpToolMismatchError(msg)) {
             setMcpMismatchNotice(
-              '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
+              '检测到插件已升级但后台服务尚未重启。请在 Plugins → Installed 中重开 agy-tavern（或重启 Antigravity）。',
             );
           }
           showToast(msg.replace(/^Error:\s*/i, ''), 'error');
@@ -768,7 +537,7 @@ function AgyTavernApp() {
       } catch (err) {
         if (isMcpToolMismatchError(err)) {
           setMcpMismatchNotice(
-            '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
+            '检测到插件已升级但后台服务尚未重启。请在 Plugins → Installed 中重开 agy-tavern（或重启 Antigravity）。',
           );
         }
         showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -782,93 +551,116 @@ function AgyTavernApp() {
   );
 
   useEffect(() => {
-    const app = new App({ name: 'AgyTavern', version: '0.2.0' }, {}, { autoResize: false });
-    appRef.current = app;
+    const transport = createHostTransport();
+    transportRef.current = transport;
 
-    app.ontoolresult = (result) => {
-      const sc = (result as McpToolResult)?.structuredContent;
+    const unsubResult = transport.onToolResult((result) => {
+      const sc = result?.structuredContent;
       if (isStudioState(sc)) {
         applyIncomingState(sc);
       } else if (sc && typeof sc === 'object' && (sc as { tab?: unknown }).tab === 'setup') {
         setTab('setup');
       }
-    };
-
-    app.onhostcontextchanged = (ctx) => {
-      syncHostThemeContext(document, ctx);
-    };
+    });
 
     let fallbackTimer: number | undefined;
+    let disposed = false;
 
-    app
+    const hydrateInitialState = async () => {
+      if (disposed || hasStateRef.current) return;
+      try {
+        const res = await transport.dispatch('get_state', {
+          standby: true,
+          omitCardListAvatars: true,
+        });
+        if (disposed) return;
+        const sc = res?.structuredContent;
+        if (isStudioState(sc)) applyIncomingState(sc);
+      } catch (err) {
+        if (disposed) return;
+        setLoadPhase('error');
+        if (isMcpToolMismatchError(err)) {
+          setMcpMismatchNotice(
+            '检测到插件已升级但后台服务尚未重启。请在 Plugins → Installed 中重开 agy-tavern（或重启 Antigravity）。',
+          );
+        }
+        showToast(`读取状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    };
+
+    transport
       .connect()
-      .then(async () => {
+      .then((caps) => {
+        if (disposed) return;
         setConnected(true);
-        syncHostThemeContext(document, app.getHostContext());
-        const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
-        const hasNativeMsg = Boolean(caps?.message);
-        const hasOpenAiFollowUp =
-          typeof (window as unknown as { openai?: { sendFollowUpMessage?: unknown } }).openai
-            ?.sendFollowUpMessage === 'function';
-        hasNativeMessageCapRef.current = hasNativeMsg;
-        wantsCodexTargetRef.current = Boolean(caps?.codexTarget);
-        setCanSendMessage(hasNativeMsg || hasOpenAiFollowUp);
+        setHostMode(caps.mode);
+        setCanSendMessage(caps.canSendMessage);
+        setCanSwitchConversation(caps.canSwitchConversation);
+        setCanOpenFile(caps.canOpenFile);
+        wantsCodexTargetRef.current = caps.wantsCodexTarget;
+        sidecarConvIdRef.current = transport.getConversationId();
         if (!hasStateRef.current) {
           setLoadPhase('syncing');
-          fallbackTimer = window.setTimeout(async () => {
-            if (hasStateRef.current) return;
-            try {
-              const res = (await app.callServerTool({
-                name: 'rp_app_dispatch',
-                arguments: { action: 'get_state', payload: { standby: true, omitCardListAvatars: true } },
-              })) as McpToolResult;
-              const sc = res?.structuredContent;
-              if (isStudioState(sc)) applyIncomingState(sc);
-            } catch (err) {
-              setLoadPhase('error');
-              if (isMcpToolMismatchError(err)) {
-                setMcpMismatchNotice(
-                  '检测到插件已升级但后台 MCP 服务尚未重启。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart（或重启 Antigravity）。',
-                );
-              }
-              showToast(`读取状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-            }
-          }, 120);
+          if (caps.mode === 'agy-sidecar') {
+            void hydrateInitialState();
+          } else {
+            fallbackTimer = window.setTimeout(() => {
+              void hydrateInitialState();
+            }, 120);
+          }
         }
       })
       .catch((err) => {
+        if (disposed) return;
         setLoadPhase('error');
         showToast(`连接宿主失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       });
+
     return () => {
+      disposed = true;
+      unsubResult();
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      transport.dispose();
     };
   }, [applyIncomingState, showToast]);
 
   useEffect(() => {
     if (!connected) return;
-    let visTimer: number | undefined;
+    const isFrameHidden = () =>
+      document.hidden || window.innerWidth === 0 || window.innerHeight === 0;
+    let wasHidden = isFrameHidden();
+
     const pollOnce = async () => {
-      if (document.visibilityState === 'hidden') return;
-      if (pollInFlightRef.current || snappingRef.current || toolInFlightRef.current > 0) return;
-      const app = appRef.current;
-      if (!app) return;
+      if (isFrameHidden()) {
+        wasHidden = true;
+        return;
+      }
+      if (pollInFlightRef.current || toolInFlightRef.current > 0) return;
+      const transport = transportRef.current;
+      if (!transport) return;
+
+      const curConv = transport.getConversationId();
+      if (transport.mode === 'agy-sidecar' && curConv !== sidecarConvIdRef.current) {
+        sidecarConvIdRef.current = curConv;
+        manualStandbyRef.current = false;
+        viewCtxRef.current = { campaignId: '', branchId: '' };
+        stateVersionRef.current = '';
+      }
+
       const seqAtStart = mutationSeqRef.current;
       pollInFlightRef.current = true;
       try {
         const curView = viewCtxRef.current;
-        const res = (await app.callServerTool({
-          name: 'rp_app_dispatch',
-          arguments: {
-            action: 'get_state',
-            payload: {
-              ...(curView.campaignId ? { campaignId: curView.campaignId } : { standby: true }),
-              ...(curView.branchId ? { branchId: curView.branchId } : {}),
-              ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
-              omitCardListAvatars: true,
-            },
+        const res = await transport.dispatch(
+          'get_state',
+          {
+            ...(curView.campaignId ? { campaignId: curView.campaignId } : { standby: true }),
+            ...(curView.branchId ? { branchId: curView.branchId } : {}),
+            ...(stateVersionRef.current ? { sinceVersion: stateVersionRef.current } : {}),
+            omitCardListAvatars: true,
           },
-        })) as McpToolResult;
+          { backgroundPoll: true },
+        );
         if (mutationSeqRef.current !== seqAtStart || toolInFlightRef.current > 0) return;
         const sc = res?.structuredContent;
         if (sc && (sc as { unchanged?: boolean }).unchanged === true) return;
@@ -880,37 +672,24 @@ function AgyTavernApp() {
       }
     };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        becameVisibleAtRef.current = Date.now();
-        if (visTimer !== undefined) window.clearTimeout(visTimer);
-        // Short 260ms delay so any sibling inline turn-bar mount beacon lands first
-        visTimer = window.setTimeout(() => {
-          void pollOnce();
-        }, 260);
+    const wakeIfVisible = () => {
+      if (isFrameHidden()) {
+        wasHidden = true;
+        return;
       }
+      if (!wasHidden) return;
+      wasHidden = false;
+      void pollOnce();
     };
 
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    // Rapid post-mount checks (180ms, 600ms, 1400ms) so a sibling turn-bar lease/mount/resize beacon snaps immediately
-    const fastTimer1 = window.setTimeout(() => {
-      if (!viewCtxRef.current.campaignId) void pollOnce();
-    }, 180);
-    const fastTimer2 = window.setTimeout(() => {
-      if (!viewCtxRef.current.campaignId) void pollOnce();
-    }, 600);
-    const fastTimer3 = window.setTimeout(() => {
-      if (!viewCtxRef.current.campaignId) void pollOnce();
-    }, 1400);
+    document.addEventListener('visibilitychange', wakeIfVisible);
+    window.addEventListener('resize', wakeIfVisible);
     const timer = window.setInterval(() => {
       void pollOnce();
     }, 2500);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (visTimer !== undefined) window.clearTimeout(visTimer);
-      window.clearTimeout(fastTimer1);
-      window.clearTimeout(fastTimer2);
-      window.clearTimeout(fastTimer3);
+      document.removeEventListener('visibilitychange', wakeIfVisible);
+      window.removeEventListener('resize', wakeIfVisible);
       window.clearInterval(timer);
     };
   }, [connected, applyIncomingState]);
@@ -1031,16 +810,13 @@ function AgyTavernApp() {
 
   const openInspector = useCallback(
     async (kind: 'card' | 'worldbook' | 'preset', id?: string) => {
-      const app = appRef.current;
-      if (!app) return;
+      const transport = transportRef.current;
+      if (!transport) return;
       setInspectorLoading(true);
       setInspectorSearch('');
       setCollapsedBlocks({});
       try {
-        const res = (await app.callServerTool({
-          name: 'rp_app_dispatch',
-          arguments: { action: 'inspect_asset', payload: id ? { kind, id } : { kind } },
-        })) as McpToolResult;
+        const res = await transport.dispatch('inspect_asset', id ? { kind, id } : { kind });
         const sc = res?.structuredContent as { assetKind?: string; asset?: unknown } | undefined;
         if (sc?.assetKind === 'card' && sc.asset) {
           const card = sc.asset as FullCardAsset;
@@ -1203,14 +979,11 @@ function AgyTavernApp() {
 
   const runUpdateCheck = useCallback(
     async (force = false) => {
-      const app = appRef.current;
-      if (!app) return;
+      const transport = transportRef.current;
+      if (!transport) return;
       if (force) setCheckingUpdate(true);
       try {
-        const res = (await app.callServerTool({
-          name: 'rp_app_dispatch',
-          arguments: { action: 'check_update', payload: { force } },
-        })) as McpToolResult;
+        const res = await transport.dispatch('check_update', { force });
         const info = res?.structuredContent?.updateInfo as UpdateCheckInfo | undefined;
         if (info) {
           setUpdateInfo(info);
@@ -1235,19 +1008,13 @@ function AgyTavernApp() {
   );
 
   const runApplyUpdate = useCallback(async () => {
-    const app = appRef.current;
-    if (!app || applyingUpdate) return;
+    const transport = transportRef.current;
+    if (!transport || applyingUpdate) return;
     setApplyingUpdate(true);
     try {
-      const res = (await app.callServerTool({
-        name: 'rp_app_dispatch',
-        arguments: {
-          action: 'apply_update',
-          payload: {
-            ...(updateInfo?.downloadZipUrl ? { downloadZipUrl: updateInfo.downloadZipUrl } : {}),
-          },
-        },
-      })) as McpToolResult;
+      const res = await transport.dispatch('apply_update', {
+        ...(updateInfo?.downloadZipUrl ? { downloadZipUrl: updateInfo.downloadZipUrl } : {}),
+      });
       const upd = res?.structuredContent?.updateResult as
         | { ok?: boolean; message?: string; restartRequired?: boolean }
         | undefined;
@@ -1280,68 +1047,76 @@ function AgyTavernApp() {
     return () => window.clearTimeout(t);
   }, [connected, Boolean(state), state?.config.autoCheckUpdates, runUpdateCheck]);
 
+  const openConversation = useCallback((conversationId: string) => {
+    const ok = transportRef.current?.openConversation(conversationId);
+    if (!ok) {
+      showToast('当前视图不支持直接切换对话，请使用复制链接或 /sessions', 'info');
+    }
+  }, [showToast]);
+
+  const openFile = useCallback((fileUri: string) => {
+    transportRef.current?.openFile(fileUri);
+  }, []);
+
   const sendToChat = useCallback(
     async (text: string) => {
-      const app = appRef.current;
+      const transport = transportRef.current;
       const inCodexGlobalView = Boolean(state?.codexReader && !state.foregroundConversation);
-      if (!app || !canSendMessage || inCodexGlobalView) {
-        await copyText(text, '当前全屏视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话');
+      if (!transport || !canSendMessage || inCodexGlobalView) {
+        await copyText(
+          text,
+          hostMode === 'agy-sidecar'
+            ? '已复制到剪贴板，粘贴到左侧对话发送即可'
+            : '当前全屏视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话',
+        );
         return;
       }
       if (sendingChat) return;
       setSendingChat(true);
       try {
-        if (hasNativeMessageCapRef.current) {
-          await app.sendMessage({
-            role: 'user',
-            content: [{ type: 'text', text }],
-            ...(state?.codexReader && wantsCodexTargetRef.current
-              ? {
-                  codexTarget: {
-                    campaignId: state.activeCampaign?.id || '',
-                    branchId: state.activeBranch?.id || '',
-                    head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
-                  },
-                }
-              : {}),
-          });
-        } else {
-          const openAiBridge = (
-            window as unknown as {
-              openai?: { sendFollowUpMessage?: (opts: { prompt: string }) => Promise<unknown> };
-            }
-          ).openai;
-          if (typeof openAiBridge?.sendFollowUpMessage === 'function') {
-            await openAiBridge.sendFollowUpMessage({ prompt: text });
-          } else {
-            await copyText(text, '当前视图暂不支持直发，已复制到剪贴板，可粘贴至左侧对话');
-          }
-        }
+        await transport.sendMessage(text, {
+          ...(state?.codexReader && wantsCodexTargetRef.current
+            ? {
+                codexTarget: {
+                  campaignId: state.activeCampaign?.id || '',
+                  branchId: state.activeBranch?.id || '',
+                  head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
+                },
+              }
+            : {}),
+        });
       } catch (err) {
         showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       } finally {
         window.setTimeout(() => setSendingChat(false), 600);
       }
     },
-    [canSendMessage, copyText, sendingChat, showToast, state],
+    [canSendMessage, copyText, hostMode, sendingChat, showToast, state],
   );
 
   const camp = state?.activeCampaign || null;
+  const isAgySidecar = hostMode === 'agy-sidecar' || Boolean(state?.agySidecar);
   const hasCodexThread = Boolean(state?.codexReader && state?.foregroundConversation);
+  const hasBoundHostSurface = Boolean(canSendMessage || hasCodexThread || isAgySidecar);
   const canBindCurrentChat = Boolean(
-    (canSendMessage || hasCodexThread) && state?.foregroundConversation?.bindable,
+    hasBoundHostSurface && state?.foregroundConversation?.bindable,
   );
-  const fgCampId =
-    state?.foregroundConversation?.campaignId || state?.foregroundPresence?.campaignId || '';
-  const fgBranchId = state?.foregroundPresence?.branchId || '';
+  const fgCampId = state?.foregroundConversation?.campaignId || '';
+  const fgBranchId = state?.foregroundConversation?.branchId || '';
   const isViewingBoundChat = Boolean(
-    (canSendMessage || hasCodexThread) &&
+    hasBoundHostSurface &&
       camp &&
       fgCampId &&
       fgCampId === camp.id &&
       (!fgBranchId || !state?.activeBranch || fgBranchId === state.activeBranch.id),
   );
   const canDirectSendToBoundChat = Boolean(canSendMessage && isViewingBoundChat);
+
+  // Dynamically sync Antigravity side-pane tab title with the active campaign name
+  useEffect(() => {
+    if (!connected || hostMode !== 'agy-sidecar') return;
+    transportRef.current?.setTabTitle(camp ? camp.name : null);
+  }, [connected, hostMode, camp?.id, camp?.name]);
   const viewedCampaignMeta = camp ? state?.campaigns.find((c) => c.id === camp.id) || null : null;
   const viewedCampaignHasBoundConv = Boolean(
     viewedCampaignMeta?.hasBoundConversation ||
@@ -1958,8 +1733,6 @@ function AgyTavernApp() {
                   callTool('rp_app_update_campaign', { action: 'switch', campaignId: e.target.value });
                 } else {
                   manualStandbyRef.current = true;
-                  manualStandbyAtRef.current = Date.now();
-                  leaseBoundCampIdRef.current = '';
                   viewCtxRef.current = { campaignId: '__none__', branchId: '' };
                   callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
                 }
@@ -2131,7 +1904,10 @@ function AgyTavernApp() {
               {!camp ? (
                 state.cards.length > 0 || state.campaigns.length > 0 ? (() => {
                   const isCodex = Boolean(state.codexReader);
-                  const isGlobalView = isCodex ? !state.foregroundConversation : !canSendMessage;
+                  const isGlobalView = isCodex
+                    ? !state.foregroundConversation
+                    : !isAgySidecar && !canSendMessage;
+                  const isBlankSidecarDraft = Boolean(isAgySidecar && !state.foregroundConversation);
                   const fgBoundCampId =
                     !canBindCurrentChat && state.foregroundConversation?.campaignId
                       ? state.foregroundConversation.campaignId
@@ -2140,12 +1916,12 @@ function AgyTavernApp() {
                     ? state.campaigns.find((c) => c.id === fgBoundCampId) || null
                     : null;
                   const isExistingNonRpChat = Boolean(
-                    (canSendMessage || isCodex) &&
+                    hasBoundHostSurface &&
                       state.foregroundConversation &&
                       !state.foregroundConversation.campaignId &&
                       !state.foregroundConversation.bindable,
                   );
-                  const needsRpMount = Boolean(!isCodex && canSendMessage && !state.foregroundConversation);
+                  const needsRpMount = Boolean(!isCodex && !isAgySidecar && canSendMessage && !state.foregroundConversation);
                   const lobbyTitle = isGlobalView
                     ? '✦ AgyTavern 资产库 & 存档浏览'
                     : canBindCurrentChat
@@ -2154,18 +1930,22 @@ function AgyTavernApp() {
                         ? '✦ 当前对话已绑定剧目'
                         : isExistingNonRpChat
                           ? '✦ 当前对话已有其他聊天记录'
-                          : '✦ 当前对话未启用 AgyTavern';
+                          : isBlankSidecarDraft
+                            ? '✦ 新对话尚未分配会话 ID'
+                            : '✦ 当前对话未启用 AgyTavern';
                   const lobbyTag = isGlobalView
                     ? '全局视图 · 仅浏览'
                     : canBindCurrentChat
                       ? isCodex
                         ? '✦ Codex 线程已就绪'
-                        : '✦ #0 锚点已就绪'
+                        : '✦ 会话已同步'
                       : fgBoundCampId
                         ? '仅浏览其他存档'
                         : isExistingNonRpChat
                           ? '只读浏览'
-                          : '静默待机中';
+                          : isBlankSidecarDraft
+                            ? '空白草稿 · 待机'
+                            : '静默待机中';
                   const lobbyDesc = isGlobalView
                     ? isCodex
                       ? '当前处于全局视图，可管理角色卡、世界书、预设与 CSS，或点击下方「浏览」阅读历史存档。要开启新局，请在 Codex 游玩项目新建空白线程并发送 /rp。'
@@ -2173,14 +1953,16 @@ function AgyTavernApp() {
                     : canBindCurrentChat
                       ? isCodex
                         ? '当前 Codex 线程已就绪：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
-                        : '左侧全新对话已通过 /rp 挂载 #0 锚点：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
+                        : '当前对话已原生同步：点选下方任意角色卡的「▶ 新开并启动」或「💬 筹备」（先 OOC 讨论再开演）即可静音绑定，发首句消息前可随时换卡或改设定。'
                       : fgBoundCampId
                         ? `当前${isCodex ? ' Codex 线程' : '左侧对话'}正在进行「${fgBoundCamp?.name || fgBoundCampId}」，不允许在同一条对话内另开新局或切换到其他剧目；你可以点击下方「浏览」查看其他存档，或一键回到当前剧目。`
                         : isExistingNonRpChat
                           ? isCodex
                             ? '当前 Codex 线程已有其他对话记录。你可以继续在此浏览历史存档或管理设定；要开新局请先新建空白线程并发送 /rp。'
                             : '为防止串台或污染日常对话，仅支持在全新空白对话中开新局。你可以继续在此浏览历史存档或管理设定；要开新局请先点左侧 + New Conversation 新建空白对话并发送 /rp。'
-                          : '当前对话尚未挂载会话锚点，所有 RP 钩子 100% 静默（日常编程完全无干扰）。若左侧是全新空白对话（Agent 选 rp-director），点击下方按钮即可挂载 #0 锚点并解锁选卡开局：';
+                          : isBlankSidecarDraft
+                            ? '当前为 0 消息空白草稿（发送首句后 Antigravity 才会分配会话 ID）。请在左侧发送 /rp（零模型消耗），侧边栏将自动同步并解锁下方选卡开局；也可以先管理角色卡或直跳旧存档。'
+                            : '当前对话尚未启用 AgyTavern，所有 RP 钩子 100% 静默（日常编程完全无干扰）。若左侧是全新空白对话（Agent 选 rp-director），发送 /rp 即可解锁选卡开局：';
 
                   return (
                   <div className="panel-section onboarding-card">
@@ -2191,6 +1973,20 @@ function AgyTavernApp() {
                     <p style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 0, lineHeight: 1.65 }}>
                       {lobbyDesc}
                     </p>
+
+                    {isBlankSidecarDraft && (
+                      <div className="row" style={{ marginBottom: 10 }}>
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          onClick={() =>
+                            void copyText('/rp', '已复制 /rp，粘贴到左侧对话发送即可同步并选卡开局')
+                          }
+                        >
+                          复制 /rp 命令
+                        </button>
+                      </div>
+                    )}
 
                     {needsRpMount && (
                       <div className="row" style={{ marginBottom: 10 }}>
@@ -2359,6 +2155,19 @@ function AgyTavernApp() {
                                   >
                                     浏览
                                   </button>
+                                  {canSwitchConversation &&
+                                    r.boundConversationId &&
+                                    !r.boundConversationId.startsWith('codex:') &&
+                                    r.boundConversationId !== state.foregroundConversation?.conversationId && (
+                                      <button
+                                        type="button"
+                                        className="btn sm"
+                                        title="直接跳转到此剧目绑定的对话"
+                                        onClick={() => openConversation(r.boundConversationId!)}
+                                      >
+                                        ↗ 前往对话
+                                      </button>
+                                    )}
                                   {canBindCurrentChat && !r.hasBoundConversation && (
                                     <button
                                       type="button"
@@ -3273,7 +3082,7 @@ function AgyTavernApp() {
                   {(allReaderTurns.length === 0 || !viewedCampaignHasBoundConv) && (
                     <div className="panel-section" style={{ marginTop: 12 }}>
                       {state.foregroundConversation?.campaignId === camp.id &&
-                      (canSendMessage || state.codexReader) ? (
+                      hasBoundHostSurface ? (
                         <>
                           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
                             <h3 style={{ margin: 0 }}>
@@ -3288,8 +3097,6 @@ function AgyTavernApp() {
                                   title="发出首句消息前可随时返回换一张角色卡"
                                   onClick={() => {
                                     manualStandbyRef.current = true;
-                                    manualStandbyAtRef.current = Date.now();
-                                    leaseBoundCampIdRef.current = '';
                                     viewCtxRef.current = { campaignId: '__none__', branchId: '' };
                                     void callTool('rp_app_get_state', { campaignId: '__none__', standby: true });
                                   }}
@@ -3345,7 +3152,7 @@ function AgyTavernApp() {
                             {canBindCurrentChat
                               ? state.codexReader
                                 ? '当前 Codex 线程尚未发言，点击上方按钮即可将此导入存档静默续接到当前线程。'
-                                : '当前左侧全新对话已挂载 #0 锚点，点击上方按钮即可将此导入存档静默续接到当前对话。'
+                                : '当前对话已原生同步，点击上方按钮即可将此导入存档静默续接到当前对话。'
                               : state.codexReader
                                 ? '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请在游玩项目新建空白 Codex 线程发送 /rp，再点击「续接此档」。'
                                 : '此存档尚未绑定对话（例如导入的 SillyTavern 聊天记录或备份包）。如需续玩，请先在左侧新建空白对话（Agent 选 rp-director）发送 /rp，再点击「续接此档」。'}
@@ -3355,7 +3162,20 @@ function AgyTavernApp() {
                         <>
                           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
                             <h3 style={{ margin: 0 }}>👀 只读浏览模式</h3>
-                            <span className="tag">已绑定其他对话</span>
+                            <div className="row" style={{ gap: 6 }}>
+                              {canSwitchConversation &&
+                                viewedCampaignMeta?.boundConversationId &&
+                                !viewedCampaignMeta.boundConversationId.startsWith('codex:') && (
+                                  <button
+                                    type="button"
+                                    className="btn sm primary"
+                                    onClick={() => openConversation(viewedCampaignMeta.boundConversationId!)}
+                                  >
+                                    ↗ 前往原对话
+                                  </button>
+                                )}
+                              <span className="tag">已绑定其他对话</span>
+                            </div>
                           </div>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.65 }}>
                             {state.codexReader ? (
@@ -3993,7 +3813,9 @@ function AgyTavernApp() {
                                                 opt,
                                                 isFreshForkZeroTurns
                                                   ? '已复制选项文本，请粘贴到左侧新分支发送'
-                                                  : '当前为浏览模式，已复制选项文本到剪贴板',
+                                                  : isAgySidecar
+                                                    ? '已复制选项文本，粘贴到左侧对话发送即可'
+                                                    : '当前为浏览模式，已复制选项文本到剪贴板',
                                               )
                                         }
                                         title={
@@ -4095,6 +3917,11 @@ function AgyTavernApp() {
               setWarnKDraft={setWarnKDraft}
               canSendMessage={canSendMessage}
               canBindCurrentChat={canBindCurrentChat}
+              canSwitchConversation={canSwitchConversation}
+              canOpenFile={canOpenFile}
+              isSidecarMode={isAgySidecar}
+              openConversation={openConversation}
+              openFile={openFile}
               sendToChat={sendToChat}
               callTool={callTool}
               openInspector={openInspector}

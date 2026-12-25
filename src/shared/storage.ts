@@ -76,9 +76,18 @@ export const DEFAULT_CONFIG: GlobalConfig = {
 };
 
 function findInstalledRepoRoot(): string | null {
-  try {
-    let dir = path.dirname(fileURLToPath(import.meta.url));
+  const walkFrom = (startFile: string): string | null => {
+    let dir = path.dirname(startFile);
     for (let i = 0; i < 6; i++) {
+      const pointerPath = path.join(dir, '.agy-tavern-workspace');
+      if (fs.existsSync(pointerPath)) {
+        try {
+          const pointed = fs.readFileSync(pointerPath, 'utf8').trim();
+          if (pointed && fs.existsSync(pointed)) return path.resolve(pointed);
+        } catch {
+          // ignore malformed workspace pointer
+        }
+      }
       const pkgPath = path.join(dir, 'package.json');
       if (fs.existsSync(pkgPath)) {
         try {
@@ -91,6 +100,17 @@ function findInstalledRepoRoot(): string | null {
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
+    }
+    return null;
+  };
+
+  try {
+    const rawFile = fileURLToPath(import.meta.url);
+    const direct = walkFrom(rawFile);
+    if (direct) return direct;
+    const realFile = fs.realpathSync(rawFile);
+    if (realFile !== rawFile) {
+      return walkFrom(realFile);
     }
   } catch {
     // ignore

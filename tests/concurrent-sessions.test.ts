@@ -190,27 +190,28 @@ describe('Concurrent multi-conversation isolation (zero cross-talk)', () => {
       expect(claimedB?.branchId).toBe(brB.id);
       expect(claimedB?.transcriptPath).toBe(tpB);
 
-      // 3. FIFO claim for concurrent empty-args calls (`rp_session_anchor({})`)
+      // 3. FIFO claim for concurrent empty-args calls (`rp_open_reader({})`)
       await runPreToolUse(
         {
           conversationId: convA,
           transcriptPath: tpA,
-          toolCall: { name: 'mcp_agy-tavern_agy-tavern_rp_session_anchor', args: {} },
+          toolCall: { name: 'mcp_agy-tavern_agy-tavern_rp_open_reader', args: {} },
         },
         tmpRoot,
       );
+      await new Promise((r) => setTimeout(r, 5));
       await runPreToolUse(
         {
           conversationId: convB,
           transcriptPath: tpB,
-          toolCall: { name: 'mcp_agy-tavern_agy-tavern_rp_session_anchor', args: {} },
+          toolCall: { name: 'mcp_agy-tavern_agy-tavern_rp_open_reader', args: {} },
         },
         tmpRoot,
       );
-      const anchor1 = claimToolRoutingTicket(store.dataDir, 'rp_session_anchor', {});
-      const anchor2 = claimToolRoutingTicket(store.dataDir, 'rp_session_anchor', {});
-      expect(anchor1?.conversationId).toBe(convA);
-      expect(anchor2?.conversationId).toBe(convB);
+      const open1 = claimToolRoutingTicket(store.dataDir, 'rp_open_reader', {});
+      const open2 = claimToolRoutingTicket(store.dataDir, 'rp_open_reader', {});
+      expect(open1?.conversationId).toBe(convA);
+      expect(open2?.conversationId).toBe(convB);
 
       // 4. Stop on Conv A marks ONLY Conv A finished while Conv B stays inFlight
       await runStop({ conversationId: convA, transcriptPath: tpA, terminationReason: 'NO_TOOL_CALL' }, tmpRoot);

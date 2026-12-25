@@ -11,6 +11,6 @@
     "resolveJsonModule": true,
     "declaration": false
   },
-  "include": ["src/shared/**/*.ts", "src/server/**/*.ts", "src/hooks/**/*.ts"],
+  "include": ["src/shared/**/*.ts", "src/core/**/*.ts", "src/server/**/*.ts", "src/hooks/**/*.ts"],
   "exclude": ["src/ui/**/*", "node_modules", "dist"]
 }

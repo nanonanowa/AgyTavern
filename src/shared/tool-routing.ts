@@ -4,7 +4,6 @@ import path from 'node:path';
 
 export const AGY_TAVERN_ROUTED_TOOLS = new Set([
   'rp_open_reader',
-  'rp_session_anchor',
   'rp_commit_turn',
   'rp_recall_floors',
   'rp_search_lore',

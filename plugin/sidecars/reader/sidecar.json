@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AgyTavern",
+  "description": "Native Antigravity RP Studio & Reader side panel synchronized directly to the current conversation.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "AgyTavern",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "AgyTavern"
+      }
+    ]
+  }
+}

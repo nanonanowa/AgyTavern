@@ -101,15 +101,15 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
     try {
       const { store, camp } = seedCampaign(tmpRoot);
 
-      // 1. `/rp` opens sidebar + instructs model to mount `#0` session anchor card on brand-new chat
+      // 1. `/rp` executes locally (zero LLM tokens) and emits clickable `sidecar://` open pill
       const wake = await runPreInvocation(
         { conversationId: 'conv-wake', invocationNum: 0, lastUserInput: '/rp' },
         tmpRoot,
       );
-      expect(wake.terminationBehavior).toBe('');
-      const wakeSys = String(wake.injectSteps?.[0]?.systemMessage.systemMessage || '');
-      expect(wakeSys).toContain('rp_open_reader');
-      expect(wakeSys).toContain('rp_session_anchor');
+      expect(wake.terminationBehavior).toBe('terminate');
+      const wakeMd = String(wake.injectSteps?.[0]?.systemMessage.metadata?.user_markdown || '');
+      expect(wakeMd).toContain('sidecar://agy-tavern/reader/');
+      expect(wakeMd).toContain('AgyTavern 会话已就绪');
       const wakeCtx = store.getActiveTurnContext();
       expect(wakeCtx?.conversationId).toBe('conv-wake');
       expect(wakeCtx?.campaignId).toBe('');
