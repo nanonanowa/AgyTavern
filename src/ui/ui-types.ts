@@ -5,7 +5,8 @@ export interface ToastMsg {
 
 export const UI_CLIENT_VERSION = '0.2.0';
 
-export type TabKey = 'reader' | 'setup';
+export type TabKey = 'reader' | 'campaigns' | 'worldbooks' | 'persona' | 'presets' | 'settings';
+export type SettingsSubTab = 'extensions' | 'cg' | 'appearance' | 'io';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 

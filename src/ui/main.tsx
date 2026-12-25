@@ -31,6 +31,7 @@ import {
   type FullWorldbookAsset,
   type InspectorState,
   type McpToolResult,
+  type SettingsSubTab,
   type StudioState,
   type TabKey,
   type ToastMsg,
@@ -75,6 +76,7 @@ function AgyTavernApp() {
   const wantsCodexTargetRef = useRef(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('extensions');
   const [busy, setBusy] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
@@ -464,7 +466,20 @@ function AgyTavernApp() {
       if (!isPoll) {
         if (hydratedNext.focusTab) {
           const ft = hydratedNext.focusTab as string;
-          setTab(ft === 'setup' ? 'setup' : 'reader');
+          if (
+            ft === 'reader' ||
+            ft === 'campaigns' ||
+            ft === 'worldbooks' ||
+            ft === 'persona' ||
+            ft === 'presets' ||
+            ft === 'settings'
+          ) {
+            setTab(ft);
+          } else if (ft === 'setup') {
+            setTab('campaigns');
+          } else {
+            setTab('reader');
+          }
         }
         if (hydratedNext.toast) showToast(hydratedNext.toast, 'ok');
         if (hydratedNext.activeCampaign) {
@@ -581,7 +596,7 @@ function AgyTavernApp() {
       if (isStudioState(sc)) {
         applyIncomingState(sc);
       } else if (sc && typeof sc === 'object' && (sc as { tab?: unknown }).tab === 'setup') {
-        setTab('setup');
+        setTab('campaigns');
       }
     });
 
@@ -1826,7 +1841,7 @@ function AgyTavernApp() {
               disabled={inspectorLoading}
               title={`当前角色卡：${state?.activeCard?.name || camp.name}（点击查看/编辑角色卡）`}
               onClick={() => {
-                setTab('setup');
+                setTab('campaigns');
                 void openInspector('card', camp.cardId);
               }}
             >
@@ -1942,16 +1957,34 @@ function AgyTavernApp() {
         </div>
       </div>
 
-      <div className="tabs">
-        <button className={`tab-btn ${tab === 'reader' ? 'active' : ''}`} onClick={() => setTab('reader')}>
-          阅读
-        </button>
-        <button className={`tab-btn ${tab === 'setup' ? 'active' : ''}`} onClick={() => setTab('setup')}>
-          设定 & 导入
-          {(state?.dataWarnings?.length || 0) > 0 ? (
-            <span className="tab-dot" title={`检测到 ${state?.dataWarnings?.length} 条数据校验告警`} />
-          ) : null}
-        </button>
+      <div className="tabs" role="tablist" aria-label="主导航">
+        {(
+          [
+            ['reader', '阅读'],
+            ['campaigns', '剧目与卡'],
+            ['worldbooks', '世界书'],
+            ['persona', '玩家与口味'],
+            ['presets', '预设'],
+            ['settings', '设置'],
+          ] as Array<[TabKey, string]>
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={`tab-btn ${tab === key ? 'active' : ''}`}
+            onClick={() => {
+              if (key !== tab) setInspector(null);
+              setTab(key);
+            }}
+          >
+            {label}
+            {key === 'settings' && (state?.dataWarnings?.length || 0) > 0 ? (
+              <span className="tab-dot" title={`检测到 ${state?.dataWarnings?.length} 条数据校验告警`} />
+            ) : null}
+          </button>
+        ))}
       </div>
 
       {state?.isArtStudioConversation && camp && (
@@ -2259,7 +2292,7 @@ function AgyTavernApp() {
                                       className="btn sm"
                                       disabled={inspectorLoading}
                                       onClick={() => {
-                                        setTab('setup');
+                                        setTab('campaigns');
                                         void openInspector('card', c.id);
                                       }}
                                     >
@@ -2363,7 +2396,14 @@ function AgyTavernApp() {
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         提示：已有存档请切回其原对话继续游玩（侧边栏会自动对齐）；开新局请新建空白对话发 /rp。
                       </span>
-                      <button type="button" className="btn sm" onClick={() => setTab('setup')}>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => {
+                          setSettingsSubTab('io');
+                          setTab('settings');
+                        }}
+                      >
                         导入新卡 / 管理设定 →
                       </button>
                     </div>
@@ -2474,7 +2514,13 @@ function AgyTavernApp() {
                   </div>
 
                   <div className="row" style={{ marginTop: 10, justifyContent: 'flex-end', gap: 8 }}>
-                    <button className="btn sm" onClick={() => setTab('setup')}>
+                    <button
+                      className="btn sm"
+                      onClick={() => {
+                        setSettingsSubTab('io');
+                        setTab('settings');
+                      }}
+                    >
                       手动新建角色卡 / 更多导入选项 →
                     </button>
                   </div>
@@ -4129,9 +4175,12 @@ function AgyTavernApp() {
             </div>
           )}
 
-          {state && tab === 'setup' && (
+          {state && tab !== 'reader' && (
             <SetupTab
               state={state}
+              activeTab={tab}
+              settingsSubTab={settingsSubTab}
+              setSettingsSubTab={setSettingsSubTab}
               busy={busy}
               confirmKey={confirmKey}
               inspector={inspector}

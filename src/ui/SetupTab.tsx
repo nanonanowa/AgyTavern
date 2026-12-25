@@ -18,6 +18,7 @@ import {
   type RequestConfirmFn,
   type SelectiveLogic,
   type SendToChatFn,
+  type SettingsSubTab,
   type ShowToastFn,
   type StudioState,
   type TabKey,
@@ -25,18 +26,11 @@ import {
   type UserPersonaProfile,
 } from './ui-types';
 
-type SetupSubTab =
-  | 'campaigns'
-  | 'persona'
-  | 'worldbooks'
-  | 'extensions'
-  | 'presets'
-  | 'cg'
-  | 'appearance'
-  | 'io';
-
 export interface SetupTabProps {
   state: StudioState;
+  activeTab: Exclude<TabKey, 'reader'>;
+  settingsSubTab: SettingsSubTab;
+  setSettingsSubTab: (val: SettingsSubTab) => void;
   busy: boolean;
   confirmKey: string | null;
   inspector: InspectorState | null;
@@ -818,6 +812,9 @@ const ModuleEditorForm: React.FC<ModuleEditorFormProps> = ({
 
 export const SetupTab: React.FC<SetupTabProps> = ({
   state,
+  activeTab,
+  settingsSubTab,
+  setSettingsSubTab,
   busy,
   confirmKey,
   inspector,
@@ -863,7 +860,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   runCgAction,
 }) => {
   const camp = state.activeCampaign;
-  const [subTab, setSubTab] = useState<SetupSubTab>('campaigns');
+  const effectiveSection = activeTab === 'settings' ? settingsSubTab : activeTab;
 
   // Inline create/edit form states
   const [creatingCard, setCreatingCard] = useState<CardFormDraft | null>(null);
@@ -2340,35 +2337,33 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     <div className="reader-column" style={{ maxWidth: readerWidthPx }}>
       {renderWarningsBanner()}
 
-      {/* Crisp Sub-tab Pills */}
-      <div className="subtab-pills" role="tablist" aria-label="设定分类">
-        {(
-          [
-            ['campaigns', '剧目与卡'],
-            ['persona', '玩家与口味'],
-            ['worldbooks', '世界书'],
-            ['extensions', '扩展与变量'],
-            ['presets', '预设模块'],
-            ['cg', '🎨 CG 美术室'],
-            ['appearance', '外观与 CSS'],
-            ['io', '导入与导出'],
-          ] as Array<[SetupSubTab, string]>
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={subTab === key}
-            className={`subtab-pill ${subTab === key ? 'active' : ''}`}
-            onClick={() => setSubTab(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      {/* Compact secondary pills ONLY inside the "设置" tab */}
+      {activeTab === 'settings' && (
+        <div className="subtab-pills" role="tablist" aria-label="设置分类">
+          {(
+            [
+              ['extensions', '扩展与变量'],
+              ['cg', '🎨 CG 美术室'],
+              ['appearance', '外观与 CSS'],
+              ['io', '导入与导出'],
+            ] as Array<[SettingsSubTab, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={settingsSubTab === key}
+              className={`subtab-pill ${settingsSubTab === key ? 'active' : ''}`}
+              onClick={() => setSettingsSubTab(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
-      {/* SUB-TAB 1: 剧目与卡 */}
-      {subTab === 'campaigns' && (
+      {/* SECTION 1: 剧目与卡 */}
+      {effectiveSection === 'campaigns' && (
         <>
           {camp && (
             <div className="panel-section">
@@ -3107,7 +3102,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 2: 玩家 Persona */}
-      {subTab === 'persona' && (
+      {effectiveSection === 'persona' && (
         <>
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
@@ -3510,7 +3505,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 3: 世界书 */}
-      {subTab === 'worldbooks' && (
+      {effectiveSection === 'worldbooks' && (
         <>
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
@@ -3684,7 +3679,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 3.5: 扩展与变量 */}
-      {subTab === 'extensions' && (
+      {effectiveSection === 'extensions' && (
         <>
           <div className="panel-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
@@ -3902,7 +3897,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 4: 预设模块 */}
-      {subTab === 'presets' && (
+      {effectiveSection === 'presets' && (
         <div className="panel-section">
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10 }}>
             <h3 style={{ margin: 0 }}>预设与可开关模块</h3>
@@ -4179,7 +4174,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 5: CG 与独立美术室 */}
-      {subTab === 'cg' && (
+      {effectiveSection === 'cg' && (
         <CgSettingsTab
           state={state}
           busy={busy}
@@ -4191,7 +4186,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 6: 外观与自定义 CSS */}
-      {subTab === 'appearance' && (
+      {effectiveSection === 'appearance' && (
         <AppearanceTab
           state={state}
           busy={busy}
@@ -4207,7 +4202,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
       )}
 
       {/* SUB-TAB 6: 导入与导出 */}
-      {subTab === 'io' && (
+      {effectiveSection === 'io' && (
         <>
           {/* Browser Drag-and-Drop Upload Zone */}
           <div className="panel-section">

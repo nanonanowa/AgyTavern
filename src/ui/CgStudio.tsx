@@ -478,7 +478,7 @@ export const CgComposerModal: React.FC<{
 
           {externalKeyMissing && (
             <div className="fork-safe-tip">
-              当前所选外部接口尚未配置 API Key，请先到「设定 & 导入 → 场景 CG 与美术室」填写，或切回「宿主原生 · 独立美术室」。
+              当前所选外部接口尚未配置 API Key，请先到「设置 → 🎨 CG 美术室」填写，或切回「宿主原生 · 独立美术室」。
             </div>
           )}
 
