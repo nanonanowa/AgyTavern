@@ -67,7 +67,7 @@ interface TurnBarPayload {
 }
 
 const root = document.getElementById('root')!;
-const app = new App({ name: 'AgyTavern-TurnBar', version: '0.3.3' }, {});
+const app = new App({ name: 'AgyTavern-TurnBar', version: '0.3.4' }, {});
 
 let payload: TurnBarPayload | null = null;
 let canSendMessage = false;

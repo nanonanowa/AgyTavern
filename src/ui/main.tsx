@@ -1,4 +1,12 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import { createHostTransport, type HostTransport } from './host-transport';
 import './styles.css';
@@ -211,6 +219,53 @@ function AgyTavernApp() {
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onEsc);
+    };
+  }, [typographyOpen, lorePopoverOpen]);
+
+  // Clamp Aa / Lore popovers horizontally inside the visible pane so narrow wrapped toolbars never clip left/right
+  useLayoutEffect(() => {
+    if (!typographyOpen && !lorePopoverOpen) return;
+
+    const clampPopover = (anchorEl: HTMLDivElement | null, selector: string, idealWidth: number) => {
+      if (!anchorEl) return;
+      const pop = anchorEl.querySelector<HTMLElement>(selector);
+      if (!pop) return;
+      const margin = 10;
+      const scroller = mainScrollRef.current;
+      const scrollerRect = scroller?.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const boundLeft = (scrollerRect ? Math.max(0, scrollerRect.left) : 0) + margin;
+      const visibleRightEdge = scrollerRect
+        ? scrollerRect.left + (scroller!.clientWidth || scrollerRect.width)
+        : vw;
+      const boundRight = Math.max(boundLeft + 160, visibleRightEdge - margin);
+      const effectiveWidth = Math.min(idealWidth, boundRight - boundLeft);
+      const anchorRect = anchorEl.getBoundingClientRect();
+      // Prefer right-aligning with the trigger button on wide panes, clamped inside [boundLeft, boundRight - effectiveWidth]
+      const targetViewportLeft = Math.min(
+        boundRight - effectiveWidth,
+        Math.max(boundLeft, anchorRect.right - effectiveWidth),
+      );
+      pop.style.width = `${Math.round(effectiveWidth)}px`;
+      pop.style.right = 'auto';
+      pop.style.left = `${Math.round(targetViewportLeft - anchorRect.left)}px`;
+    };
+
+    const updatePositions = () => {
+      if (lorePopoverOpen) clampPopover(lorePopoverRef.current, '.lore-vars-popover', 320);
+      if (typographyOpen) clampPopover(typographyPopoverRef.current, '.typography-popover', 268);
+    };
+
+    updatePositions();
+    window.addEventListener('resize', updatePositions);
+    const ro =
+      typeof ResizeObserver !== 'undefined' && mainScrollRef.current
+        ? new ResizeObserver(updatePositions)
+        : null;
+    if (ro && mainScrollRef.current) ro.observe(mainScrollRef.current);
+    return () => {
+      window.removeEventListener('resize', updatePositions);
+      ro?.disconnect();
     };
   }, [typographyOpen, lorePopoverOpen]);
 

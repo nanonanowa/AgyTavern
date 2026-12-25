@@ -1,6 +1,6 @@
 {
   "name": "agy-tavern",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Native Antigravity RP Studio & Reader Plugin (Custom Agent + MCP App + Guided /compact Rehydration + ST Importer/Exporter)",
   "type": "module",
   "scripts": {
