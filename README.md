@@ -6,6 +6,10 @@
 
 在 Antigravity Desktop 里像 SillyTavern 一样管理角色卡、世界书、预设、HTML 状态栏、场景 CG、跑团骰子和多分支剧情；长局可用 `/compact` 压缩上下文，未启动 RP 的普通对话不受影响。
 
+<p align="center">
+  <img src="docs/assets/showcase.webp" alt="AgyTavern 界面与工作流总览" width="100%" />
+</p>
+
 ---
 
 ## 一、最快安装（3 选 1）

@@ -40,10 +40,17 @@ function copyRec(src, dst) {
   }
 }
 
-// Copy self-contained .plugin-dist and user docs
+// Copy self-contained .plugin-dist and user docs (excluding README showcase images to keep ZIP lean)
 copyRec(path.join(repoRoot, '.plugin-dist'), path.join(stageApp, '.plugin-dist'));
 if (fs.existsSync(path.join(repoRoot, 'docs'))) {
-  copyRec(path.join(repoRoot, 'docs'), path.join(stageApp, 'docs'));
+  fs.mkdirSync(path.join(stageApp, 'docs'), { recursive: true });
+  for (const entry of fs.readdirSync(path.join(repoRoot, 'docs'), { withFileTypes: true })) {
+    if (entry.name === 'assets') continue;
+    const s = path.join(repoRoot, 'docs', entry.name);
+    const d = path.join(stageApp, 'docs', entry.name);
+    if (entry.isDirectory()) copyRec(s, d);
+    else fs.copyFileSync(s, d);
+  }
 }
 
 // Copy runtime scripts & double-click installers
