@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  applySafeUpdate,
   checkForUpdates,
   compareSemver,
   detectInstallMode,
@@ -102,6 +104,67 @@ describe('Phase 4: Non-Blocking Auto-Update Checker', () => {
       expect(resOffline.hasUpdate).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves data/ and resyncs global plugin directory on prebuilt zip update', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-apply-upd-'));
+    const prevGeminiDir = process.env.ANTIGRAVITY_GEMINI_DIR;
+    try {
+      const appDir = path.join(tmpRoot, 'app');
+      const stageDir = path.join(tmpRoot, 'stage');
+      const geminiDir = path.join(tmpRoot, 'gemini');
+      process.env.ANTIGRAVITY_GEMINI_DIR = geminiDir;
+
+      // Seed existing prebuilt install with user data/ and a copied global plugin directory
+      fs.mkdirSync(path.join(appDir, 'data', 'cards', 'my_card'), { recursive: true });
+      fs.writeFileSync(path.join(appDir, 'data', 'cards', 'my_card', 'meta.json'), '{"name":"KeepMe"}');
+      const globalPluginDir = path.join(geminiDir, 'config', 'plugins', 'agy-tavern');
+      fs.mkdirSync(globalPluginDir, { recursive: true });
+      fs.writeFileSync(path.join(globalPluginDir, 'plugin.json'), '{"name":"agy-tavern","version":"0.2.0"}');
+
+      // Build a minimal valid release zip payload
+      const nextBundle = path.join(stageDir, 'AgyTavern');
+      fs.mkdirSync(path.join(nextBundle, '.plugin-dist', 'agy-tavern', 'sidecars', 'reader'), {
+        recursive: true,
+      });
+      fs.mkdirSync(path.join(nextBundle, 'scripts'), { recursive: true });
+      fs.writeFileSync(
+        path.join(nextBundle, '.plugin-dist', 'agy-tavern', 'plugin.json'),
+        '{"name":"agy-tavern","version":"0.3.0"}\n',
+      );
+      fs.writeFileSync(
+        path.join(nextBundle, '.plugin-dist', 'agy-tavern', 'sidecars', 'reader', 'sidecar.json'),
+        '{"display_name":"AgyTavern"}\n',
+      );
+      fs.writeFileSync(path.join(nextBundle, 'package.json'), '{"name":"agy-tavern","version":"0.3.0","type":"module"}\n');
+      fs.copyFileSync(
+        path.resolve('scripts/setup.mjs'),
+        path.join(nextBundle, 'scripts', 'setup.mjs'),
+      );
+
+      const zipPath = path.join(tmpRoot, 'release.zip');
+      execFileSync('zip', ['-r', '-q', zipPath, 'AgyTavern'], { cwd: stageDir });
+      const zipBuf = fs.readFileSync(zipPath);
+
+      const res = await applySafeUpdate({
+        rootDir: appDir,
+        releaseZipUrl: 'https://github.com/nanonanowa/AgyTavern/releases/download/v0.3.0/AgyTavern-v0.3.0.zip',
+        fetchImpl: (async () => new Response(zipBuf, { status: 200 })) as typeof fetch,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(
+        fs.readFileSync(path.join(appDir, 'data', 'cards', 'my_card', 'meta.json'), 'utf8'),
+      ).toBe('{"name":"KeepMe"}');
+      const syncedManifest = JSON.parse(
+        fs.readFileSync(path.join(globalPluginDir, 'plugin.json'), 'utf8'),
+      ) as { version?: string };
+      expect(syncedManifest.version).toBe('0.3.0');
+    } finally {
+      if (prevGeminiDir === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+      else process.env.ANTIGRAVITY_GEMINI_DIR = prevGeminiDir;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

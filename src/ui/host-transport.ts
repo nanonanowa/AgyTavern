@@ -103,8 +103,16 @@ function clearPreloadBodyOverrides(doc: Document): void {
 export function syncSidecarHostTheme(doc: Document): void {
   clearPreloadBodyOverrides(doc);
   const root = doc.documentElement;
-  const cs = window.getComputedStyle(root);
-  const get = (name: string) => cs.getPropertyValue(name).trim();
+  const inlineGet = (name: string) => root.style.getPropertyValue(name).trim();
+  const cs =
+    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(root)
+      : null;
+  // Never read `--accent` via getComputedStyle: AgyTavern's own styles.css defines
+  // `:root { --accent: ... }` as the bright highlight color, which collides with
+  // shadcn's muted surface `--accent` when the host theme omits `--accent`.
+  const get = (name: string) =>
+    inlineGet(name) || (name === '--accent' ? '' : cs?.getPropertyValue(name).trim() || '');
 
   const bg = get('--background');
   const fg = get('--foreground');
@@ -150,7 +158,7 @@ export function syncSidecarHostTheme(doc: Document): void {
   const variables: Record<string, string | undefined> = {
     '--color-background-primary': bg || undefined,
     '--color-background-secondary': card || popover || muted || bg || undefined,
-    '--color-background-tertiary': secondary || accent || muted || undefined,
+    '--color-background-tertiary': secondary || muted || accent || undefined,
     '--color-text-primary': fg || undefined,
     '--color-text-secondary': mutedFg || secondaryFg || undefined,
     '--color-border-primary': border || input || undefined,
@@ -289,7 +297,7 @@ class SidecarTransport implements HostTransport {
 
 class McpAppTransport implements HostTransport {
   readonly mode = 'mcp-app' as const;
-  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: '0.2.0' }, {}, { autoResize: false });
+  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: '0.3.0' }, {}, { autoResize: false });
   private readonly listeners = new Set<(res: McpToolResult) => void>();
   private hasNativeMessageCap = false;
 

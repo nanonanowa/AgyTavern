@@ -668,7 +668,7 @@ export async function generateWithExternalCgProvider(
       .replace(/\/+$/, '');
     const model = (config.cgOpenAiModel || DEFAULT_OPENAI_IMAGE_MODEL).trim();
     if (!apiKey) {
-      throw new Error('未配置 OpenAI 兼容绘图 API Key，请先在「设置 → 场景 CG」中填写');
+      throw new Error('未配置 OpenAI 兼容绘图 API Key，请先在「设置 → 🎨 CG 美术室」中填写');
     }
 
     const size = mapAspectRatioToOpenAiSize(aspect);
@@ -754,7 +754,7 @@ export async function generateWithExternalCgProvider(
     .replace(/\/+$/, '');
   const model = (config.cgGeminiModel || DEFAULT_GEMINI_IMAGE_MODEL).trim();
   if (!apiKey) {
-    throw new Error('未配置 Gemini 绘图 API Key，请先在「设置 → 场景 CG」中填写');
+    throw new Error('未配置 Gemini 绘图 API Key，请先在「设置 → 🎨 CG 美术室」中填写');
   }
 
   const parts: Array<Record<string, unknown>> = [];

@@ -1,6 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import type { CgMode, CgProviderKind, McpToolResult, StudioState } from './ui-types';
 
+const CG_MODE_SHORT_LABEL: Record<CgMode, string> = {
+  off: '关闭',
+  suggest: '推荐',
+  auto: '自动',
+};
+
+const CG_PROVIDER_SHORT_LABEL: Record<CgProviderKind, string> = {
+  'host-native': '宿主原生',
+  'openai-compat': 'OpenAI 兼容',
+  'gemini-api': 'Gemini API',
+};
+
 export const CgSettingsTab: React.FC<{
   state: StudioState;
   busy: boolean;
@@ -134,7 +146,9 @@ export const CgSettingsTab: React.FC<{
                   value={campMode}
                   onChange={(e) => setCampMode(e.target.value as CgMode | '')}
                 >
-                  <option value="">跟随全局默认（当前：{cgStatus?.defaultMode || 'off'}）</option>
+                  <option value="">
+                    跟随全局默认（当前：{CG_MODE_SHORT_LABEL[cgStatus?.defaultMode || 'off']}）
+                  </option>
                   <option value="off">关闭（仍可手动选中文字画图）</option>
                   <option value="suggest">推荐（名场面出现按钮，点击后才画）</option>
                   <option value="auto">自动（名场面自动出图）</option>
@@ -147,7 +161,9 @@ export const CgSettingsTab: React.FC<{
                   value={campProvider}
                   onChange={(e) => setCampProvider(e.target.value as CgProviderKind | '')}
                 >
-                  <option value="">跟随全局默认（当前：{cgStatus?.defaultProvider || 'host-native'}）</option>
+                  <option value="">
+                    跟随全局默认（当前：{CG_PROVIDER_SHORT_LABEL[cgStatus?.defaultProvider || 'host-native']}）
+                  </option>
                   <option value="host-native">宿主原生 · 独立美术室（AGY Nano Banana / Codex GPT Image 2）</option>
                   <option value="openai-compat">外部接口 · OpenAI Images 兼容</option>
                   <option value="gemini-api">外部接口 · Gemini Nano Banana API</option>
@@ -235,8 +251,8 @@ export const CgSettingsTab: React.FC<{
                 value={defaultMode}
                 onChange={(e) => setDefaultMode(e.target.value as CgMode)}
               >
-                <option value="off">关闭（仅手动生成）</option>
-                <option value="suggest">推荐（默认）</option>
+                <option value="off">关闭（默认，仅手动生成）</option>
+                <option value="suggest">推荐（名场面出现按钮，点击后才画）</option>
                 <option value="auto">自动（名场面自动出图）</option>
               </select>
             </label>

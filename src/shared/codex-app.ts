@@ -41,7 +41,7 @@ export class CodexApp {
         socket.once('open', resolve);
         socket.once('error', reject);
       });
-      await app.request('initialize', { clientInfo: {name: 'agy_tavern_reader', version:'0.2.0'} });
+      await app.request('initialize', { clientInfo: {name: 'agy_tavern_reader', version:'0.3.0'} });
       socket.send(JSON.stringify({method:'initialized'}));
       return app;
     } catch (err) {

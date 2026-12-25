@@ -25,6 +25,7 @@ import {
   syncHostThemeContext,
 } from '../src/ui/html-panel.js';
 import { splitTextByQuery } from '../src/ui/reader-search.js';
+import { syncSidecarHostTheme } from '../src/ui/host-transport.js';
 import { DEFAULT_CONFIG } from '../src/shared/storage.js';
 import type { CharacterCardData, PresetProfile } from '../src/shared/types.js';
 
@@ -265,7 +266,7 @@ describe('Phase 2: CSS Engine, Image CDN Allowlist & HTML Panel Sanitizer', () =
   });
 
   it('builds WCAG-AA compliant companion Antigravity theme plugin files and installs/uninstalls cleanly', () => {
-    const files = buildHostThemePluginFiles('0.2.0');
+    const files = buildHostThemePluginFiles('0.3.0');
     const reservedLabels = new Set([
       'Default',
       'Catppuccin',
@@ -344,7 +345,7 @@ describe('Phase 2: CSS Engine, Image CDN Allowlist & HTML Panel Sanitizer', () =
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-theme-test-'));
     try {
       expect(getHostThemePluginStatus({ pluginsRootDir: tmpRoot }).installed).toBe(false);
-      const installed = installOrSyncHostThemePlugin({ pluginsRootDir: tmpRoot, bundleVersion: '0.2.0' });
+      const installed = installOrSyncHostThemePlugin({ pluginsRootDir: tmpRoot, bundleVersion: '0.3.0' });
       expect(installed.installed).toBe(true);
       expect(installed.upToDate).toBe(true);
       expect(fs.existsSync(path.join(installed.targetDir, 'plugin.json'))).toBe(true);
@@ -373,5 +374,71 @@ describe('Phase 2: CSS Engine, Image CDN Allowlist & HTML Panel Sanitizer', () =
     ]);
 
     expect(splitTextByQuery('没有任何匹配文本', '')).toEqual([{ text: '没有任何匹配文本', hit: false }]);
+  });
+
+  it('prevents styles.css :root --accent from colliding with shadcn --accent in syncSidecarHostTheme', () => {
+    const inlineProps = new Map<string, string>([
+      ['--background', '#16161e'],
+      ['--foreground', '#c0caf5'],
+      ['--card', '#1a1b26'],
+      ['--muted', '#24283b'],
+      ['--primary', '#7aa2f7'],
+      ['--primary-foreground', '#15161e'],
+    ]);
+    // Simulate styles.css defining `:root { --accent: #d9a86c }` while host theme omitted `--secondary` & `--accent`
+    const computedProps = new Map<string, string>([
+      ...inlineProps.entries(),
+      ['--accent', '#d9a86c'],
+    ]);
+    const attrs = new Map<string, string>();
+
+    const origWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      getComputedStyle: (el: { __isProbe?: boolean }) => {
+        if (el && el.__isProbe) return { color: 'rgb(22, 22, 30)' };
+        return {
+          getPropertyValue: (k: string) => computedProps.get(k) || '',
+        };
+      },
+    };
+
+    try {
+      const mockDoc = {
+        body: {
+          style: { removeProperty: () => {} },
+        },
+        documentElement: {
+          appendChild: () => {},
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+          getAttribute: (k: string) => attrs.get(k) ?? null,
+          style: {
+            colorScheme: 'dark',
+            getPropertyValue: (k: string) => inlineProps.get(k) || '',
+            setProperty: (k: string, v: string) => inlineProps.set(k, v),
+            removeProperty: (k: string) => inlineProps.delete(k),
+          },
+        },
+        getElementById: () => null,
+        createElement: () => ({
+          __isProbe: true,
+          style: { cssText: '' },
+          remove: () => {},
+        }),
+        head: { appendChild: () => {} },
+      } as unknown as Document;
+
+      syncSidecarHostTheme(mockDoc);
+
+      // Must use `--muted` (#24283b), NEVER AgyTavern's bright gold `--accent` (#d9a86c)!
+      expect(inlineProps.get('--color-background-tertiary')).toBe('#24283b');
+      expect(inlineProps.get('--color-background-primary')).toBe('#16161e');
+      expect(inlineProps.get('--color-ring-primary')).toBe('#7aa2f7');
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = origWindow;
+      }
+    }
   });
 });

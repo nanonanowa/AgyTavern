@@ -35,21 +35,21 @@ afterEach(() => {
 });
 
 const SAMPLE_LEDGER = [
-  '### 🪪 主角建卡档案：艾琳娜（20岁 · 野生共鸣者）',
+  '### 🪪 主角建卡档案：林澈（20岁 · 雾钟学徒）',
   '- **基础硬属性**：',
-  '  - 外貌颜值：**82**',
-  '  - 共鸣频段出力：**96**',
+  '  - 外貌气质：**82**',
+  '  - 钟表亲和出力：**96**',
   '  - 初始经济状况：**仅剩 3 天口粮钱**',
-  '- **武器状态**：天工试作护手甲',
+  '- **武器状态**：黄铜试作护手甲',
   '',
   '### 🤝 人物关系网（防通胀好感基准：50）',
-  '- **女漂泊者**：`50`（初遇好奇与关切）',
-  '- **白芷**：`50`（职业警觉与学术震惊）',
-  '- **秧秧**：`50`（在旁关切观察中）',
+  '- **守钟人**：`50`（初遇好奇与关切）',
+  '- **医官**：`50`（职业警觉与学术审视）',
+  '- **信使**：`50`（在旁关切观察中）',
   '',
-  '### 📺 维度外实机与社区风评追踪',
-  '- **当前版本进度：** 《鸣潮》1.0 公测开服初期',
-  '- **社区初印象**：搞笑财迷四星吉祥物',
+  '### 📺 街区风闻与论坛口碑追踪',
+  '- **当前版本进度：** 第一卷·潮汐钟塔开篇',
+  '- **街坊初印象**：抠门但靠谱的修表学徒',
 ].join('\n');
 
 describe('panel-ledger: persisted panels and incremental panelPatches', () => {
@@ -59,57 +59,57 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
       upsertItems: {
         // Fuzzy match: no emoji, no parenthetical suffix
         '人物关系网': {
-          '女漂泊者': '`81` *(↑8 · 1.0终章生死质变)* —— 守床两天修好拉链',
-          '阿布': '`68` *(初见救命傲娇绑定)* —— 承担长期清灰售后',
-          '秧秧': null, // delete an item
+          '守钟人': '`81` *(↑8 · 终章并肩质变)* —— 守夜两天修好怀表簧片',
+          '机械猫头鹰': '`68` *(初见救场绑定)* —— 承担钟楼巡夜预警',
+          '信使': null, // delete an item
         },
         // Fuzzy substring match on section + nested 2-space indented item + top-level item
         '主角建卡档案': {
-          '初始经济状况': '**12,760 贝币** + 餐补券 500',
-          '武器状态': '护手甲已崩碎（待重配黑石臂铠）',
+          '初始经济状况': '**12,760 银克朗** + 餐补券 500',
+          '武器状态': '护手甲已崩裂（待重配黑铁臂铠）',
         },
         // Colon inside bold (`**当前版本进度：**`)
-        '维度外实机与社区风评追踪': {
-          '当前版本进度': '**《鸣潮》1.0 主线圆满完结！**',
+        '街区风闻与论坛口碑追踪': {
+          '当前版本进度': '**第一卷·潮汐钟塔圆满完结！**',
         },
       },
       appendToSections: {
-        '维度外实机与社区风评追踪': '- **社区名场面**：欸嘿酱哭崩、贴吧清算串子',
+        '街区风闻与论坛口碑追踪': '- **街坊名场面**：钟塔夜鸣、茶馆澄清流言',
       },
     });
 
     // Preserved untouched static attributes & NPCs
-    expect(patched).toContain('  - 外貌颜值：**82**');
-    expect(patched).toContain('  - 共鸣频段出力：**96**');
-    expect(patched).toContain('- **白芷**：`50`（职业警觉与学术震惊）');
+    expect(patched).toContain('  - 外貌气质：**82**');
+    expect(patched).toContain('  - 钟表亲和出力：**96**');
+    expect(patched).toContain('- **医官**：`50`（职业警觉与学术审视）');
 
     // Updated nested item kept exact 2-space indent
-    expect(patched).toContain('  - 初始经济状况：**12,760 贝币** + 餐补券 500');
-    expect(patched).toContain('- **武器状态**：护手甲已崩碎（待重配黑石臂铠）');
+    expect(patched).toContain('  - 初始经济状况：**12,760 银克朗** + 餐补券 500');
+    expect(patched).toContain('- **武器状态**：护手甲已崩裂（待重配黑铁臂铠）');
 
     // Updated, inserted, and deleted NPCs inside fuzzy-matched section
     expect(patched).toContain('### 🤝 人物关系网（防通胀好感基准：50）');
-    expect(patched).toContain('- **女漂泊者**：`81` *(↑8 · 1.0终章生死质变)* —— 守床两天修好拉链');
-    expect(patched).toContain('- **阿布**：`68` *(初见救命傲娇绑定)* —— 承担长期清灰售后');
-    expect(patched).not.toContain('秧秧');
+    expect(patched).toContain('- **守钟人**：`81` *(↑8 · 终章并肩质变)* —— 守夜两天修好怀表簧片');
+    expect(patched).toContain('- **机械猫头鹰**：`68` *(初见救场绑定)* —— 承担钟楼巡夜预警');
+    expect(patched).not.toContain('信使');
 
     // Updated colon-inside-bold item + appended line
-    expect(patched).toContain('- **当前版本进度**：**《鸣潮》1.0 主线圆满完结！**');
-    expect(patched).toContain('- **社区初印象**：搞笑财迷四星吉祥物');
-    expect(patched).toContain('- **社区名场面**：欸嘿酱哭崩、贴吧清算串子');
+    expect(patched).toContain('- **当前版本进度**：**第一卷·潮汐钟塔圆满完结！**');
+    expect(patched).toContain('- **街坊初印象**：抠门但靠谱的修表学徒');
+    expect(patched).toContain('- **街坊名场面**：钟塔夜鸣、茶馆澄清流言');
   });
 
   it('supports upsertSections, removeSections, and upsertRootItems for flat panels', () => {
     const withSecOps = applyPanelPatchToContent(SAMPLE_LEDGER, {
       key: 'character_ledger',
-      removeSections: ['维度外实机与社区风评追踪'],
+      removeSections: ['街区风闻与论坛口碑追踪'],
       upsertSections: {
-        '🎒 背包与关键道具': '- **旧军服**：修好了拉链\n- **餐补券**：500 贝币',
+        '🎒 背包与关键道具': '- **旧风衣**：修好了搭扣\n- **餐补券**：500 银克朗',
       },
     });
-    expect(withSecOps).not.toContain('维度外实机与社区风评追踪');
+    expect(withSecOps).not.toContain('街区风闻与论坛口碑追踪');
     expect(withSecOps).toContain('### 🎒 背包与关键道具');
-    expect(withSecOps).toContain('- **旧军服**：修好了拉链');
+    expect(withSecOps).toContain('- **旧风衣**：修好了搭扣');
 
     const flat = applyPanelPatchToContent('- **HP**：100/100\n- **SAN**：65/65', {
       key: 'status_flat',
@@ -220,8 +220,8 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
     const store = new TavernStore(root);
     const card: CharacterCardData = {
       id: 'card_anko',
-      name: '骰娘',
-      description: '安科导游',
+      name: '安科导游',
+      description: '故事向导',
       personality: '',
       scenario: '',
       firstMessage: '开场白',
@@ -279,7 +279,7 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
       1,
     );
 
-    // Floor 2 patches 女漂泊者 -> 81
+    // Floor 2 patches 守钟人 -> 81
     const t2Panels = resolveCommitPanelsAndPersistedState({
       basePersisted: readPersistedPanelsFromVars(vars1),
       ancestryTurns: [turn1],
@@ -287,7 +287,7 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
       panelPatches: [
         {
           key: 'character_ledger',
-          upsertItems: { 人物关系网: { 女漂泊者: '`81`', 阿布: '`68`' } },
+          upsertItems: { 人物关系网: { 守钟人: '`81`', 机械猫头鹰: '`68`' } },
         },
       ],
       commitFloor: 2,
@@ -337,8 +337,8 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
     const rehydratedText = rehydration.sections.join('\n\n');
     expect(rehydratedText).toContain('## 当前持久化状态面板快照');
     expect(rehydratedText).toContain('key: "character_ledger"');
-    expect(rehydratedText).toContain('- **女漂泊者**：`81`');
-    expect(rehydratedText).toContain('- **阿布**：`68`');
+    expect(rehydratedText).toContain('- **守钟人**：`81`');
+    expect(rehydratedText).toContain('- **机械猫头鹰**：`68`');
     expect(rehydratedText).not.toContain('"_persistedPanels"');
 
     // Also verify SessionStart helper formats cleanly
@@ -379,7 +379,7 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
       store.getCampaignVars(camp.id, syncedBranch.id),
     );
     expect(afterRevertPanels).toHaveLength(1);
-    expect(afterRevertPanels[0].content).toContain('- **女漂泊者**：`50`');
-    expect(afterRevertPanels[0].content).not.toContain('阿布');
+    expect(afterRevertPanels[0].content).toContain('- **守钟人**：`50`');
+    expect(afterRevertPanels[0].content).not.toContain('机械猫头鹰');
   });
 });

@@ -470,14 +470,20 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
               className={scope === 'preset' ? 'active' : ''}
               onClick={() => setScope('preset')}
             >
-              当前预设{state.activePreset ? ` (${state.activePreset.name.slice(0, 8)})` : ''}
+              当前预设
+              {state.activePreset
+                ? ` (${state.activePreset.name.length > 10 ? `${state.activePreset.name.slice(0, 9)}…` : state.activePreset.name})`
+                : ''}
             </button>
             <button
               type="button"
               className={scope === 'card' ? 'active' : ''}
               onClick={() => setScope('card')}
             >
-              当前角色卡{state.activeCard ? ` (${state.activeCard.name.slice(0, 8)})` : ''}
+              当前角色卡
+              {state.activeCard
+                ? ` (${state.activeCard.name.length > 10 ? `${state.activeCard.name.slice(0, 9)}…` : state.activeCard.name})`
+                : ''}
             </button>
           </div>
 

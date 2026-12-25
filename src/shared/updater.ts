@@ -255,6 +255,30 @@ function copyDirClean(src: string, dst: string): void {
   }
 }
 
+function resolveGlobalPluginsDir(): string {
+  const geminiDir = process.env.ANTIGRAVITY_GEMINI_DIR?.trim()
+    ? path.resolve(process.env.ANTIGRAVITY_GEMINI_DIR.trim())
+    : path.join(os.homedir(), '.gemini');
+  const configRel = process.env.ANTIGRAVITY_CONFIG_REL_DIR?.trim() || 'config';
+  return path.join(geminiDir, configRel, 'plugins');
+}
+
+async function resyncGlobalInstallIfPresent(rootDir: string): Promise<void> {
+  const setupScript = path.join(rootDir, 'scripts', 'setup.mjs');
+  if (!fs.existsSync(setupScript)) return;
+  const pluginsDir = resolveGlobalPluginsDir();
+  const globalMainDir = path.join(pluginsDir, 'agy-tavern');
+  const st = fs.lstatSync(globalMainDir, { throwIfNoEntry: false });
+  if (!st) return;
+  const hasThemes = fs.existsSync(path.join(pluginsDir, 'agy-tavern-themes', 'plugin.json'));
+  const args = [setupScript, 'install', ...(hasThemes ? [] : ['--no-themes'])];
+  try {
+    await execFileAsync(process.execPath, args, { cwd: rootDir, timeout: 30_000 });
+  } catch {
+    // non-fatal: updated files are already in rootDir/.plugin-dist
+  }
+}
+
 /**
  * Safely update AgyTavern while strictly preserving `data/` (cards, campaigns, branches, archives).
  */
@@ -283,13 +307,14 @@ export async function applySafeUpdate(params: {
       await execFileAsync('git', ['pull', '--ff-only'], { cwd: rootDir, timeout: 60_000 });
       const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
       await execFileAsync(npmBin, ['run', 'build'], { cwd: rootDir, timeout: 120_000 });
+      await resyncGlobalInstallIfPresent(rootDir);
       inMemoryCache = null;
       return {
         ok: true,
         installMode,
         restartRequired: true,
         message:
-          '已完成更新并重新构建（data/ 存档完好保留）。请在 Plugins → Installed → MCP Servers 对 agy-tavern 点一次 Restart 即可生效！',
+          '已完成更新并重新构建（data/ 存档完好保留）。请重启 Antigravity（或在 Plugins 页面重载 agy-tavern）使新版侧边栏与服务生效！',
       };
     } catch (err) {
       return {
@@ -369,13 +394,14 @@ export async function applySafeUpdate(params: {
       }
     }
 
+    await resyncGlobalInstallIfPresent(rootDir);
     inMemoryCache = null;
     return {
       ok: true,
       installMode,
       restartRequired: true,
       message:
-        '已完成新版本更新（data/ 内所有角色卡、存档与分支均完好保留）。请重启 Antigravity（或重启 agy-tavern MCP 服务）生效！',
+        '已完成新版本更新（data/ 内所有角色卡、存档与分支均完好保留）。请重启 Antigravity（或在 Plugins 页面重载 agy-tavern）生效！',
     };
   } catch (err) {
     return {

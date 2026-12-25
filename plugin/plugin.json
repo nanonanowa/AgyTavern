@@ -1,8 +1,8 @@
 {
   "name": "agy-tavern",
   "displayName": "AgyTavern",
-  "version": "0.2.0",
-  "description": "Native Antigravity RP Studio & Reader: zero-pollution per-chat opt-in, 97%+ prefix cache, guided /compact with lossless auto-rehydration, HTML status panels, custom CSS, and SillyTavern asset/chat codecs.",
+  "version": "0.3.0",
+  "description": "Native Antigravity RP Studio & Reader: UI Sidecar conversation sync, guided /compact rehydration, Scene CG Art Studio, dice & extensions, HTML status panels, 3-layer CSS, 4-layer Taste Anchors, and SillyTavern codecs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/rp 打开 AgyTavern 侧边栏并准备开局",

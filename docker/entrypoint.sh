@@ -25,19 +25,11 @@ if [[ ! -f /workspace/AgyTavern/.plugin-dist/agy-tavern/plugin.json ]] && [[ -f 
   (cd /workspace/AgyTavern && npm install && npm run build) || true
 fi
 
-# Register AgyTavern as a container-global plugin (strictly inside Docker volume,
-# zero impact on host ~/.gemini/config/) so its global sidebar view & MCP server
-# load immediately upon SSH connect without waiting for a conversation to start.
-if [[ ! -f /home/rp/.gemini/config/plugins.json ]]; then
-  cat > /home/rp/.gemini/config/plugins.json <<'EOF'
-{
-  "entries": [
-    {
-      "path": "/workspace/AgyTavern/.plugin-dist"
-    }
-  ]
-}
-EOF
+# Register AgyTavern globally inside the isolated container home (/home/rp/.gemini/config/plugins/)
+# so Antigravity discovers the native UI Sidecar, MCP server, hooks, and companion themes immediately
+# upon SSH connect (with zero impact on host ~/.gemini/config/).
+if [[ -f /workspace/AgyTavern/scripts/setup.mjs ]] && [[ -f /workspace/AgyTavern/.plugin-dist/agy-tavern/plugin.json ]]; then
+  (cd /workspace/AgyTavern && HOME=/home/rp ANTIGRAVITY_GEMINI_DIR=/home/rp/.gemini node scripts/setup.mjs install) || true
 fi
 
 # 3. Copy authorized_keys from host read-only mount with strict 0600 permissions
