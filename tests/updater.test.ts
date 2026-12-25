@@ -167,4 +167,40 @@ describe('Phase 4: Non-Blocking Auto-Update Checker', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('derives AGY_TAVERN_VERSION, UI_CLIENT_VERSION, and plugin.json strictly from package.json with zero hardcoded version strings in src/ or scripts/', async () => {
+    const { AGY_TAVERN_VERSION } = await import('../src/shared/types.js');
+    const { UI_CLIENT_VERSION } = await import('../src/ui/ui-types.js');
+    const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
+      version: string;
+    };
+    const pluginManifest = JSON.parse(
+      fs.readFileSync(path.resolve('plugin/plugin.json'), 'utf8'),
+    ) as { version: string };
+
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(AGY_TAVERN_VERSION).toBe(pkg.version);
+    expect(UI_CLIENT_VERSION).toBe(pkg.version);
+    expect(pluginManifest.version).toBe(pkg.version);
+
+    const walkFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...walkFiles(full));
+        else if (/\.(ts|tsx|mjs|js)$/.test(entry.name)) out.push(full);
+      }
+      return out;
+    };
+
+    for (const fp of [...walkFiles(path.resolve('src')), ...walkFiles(path.resolve('scripts'))]) {
+      const content = fs.readFileSync(fp, 'utf8');
+      expect(content, `${path.relative(process.cwd(), fp)} should not hardcode ${pkg.version}`).not.toContain(
+        `'${pkg.version}'`,
+      );
+      expect(content, `${path.relative(process.cwd(), fp)} should not hardcode "${pkg.version}"`).not.toContain(
+        `"${pkg.version}"`,
+      );
+    }
+  });
 });

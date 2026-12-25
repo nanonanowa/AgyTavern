@@ -5,7 +5,19 @@ import * as esbuild from 'esbuild';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
 const pluginSrc = path.join(repoRoot, 'plugin');
+const pluginManifestPath = path.join(pluginSrc, 'plugin.json');
+if (fs.existsSync(pluginManifestPath) && typeof pkg.version === 'string' && pkg.version.trim()) {
+  const manifest = JSON.parse(fs.readFileSync(pluginManifestPath, 'utf8'));
+  if (manifest.version !== pkg.version.trim()) {
+    manifest.version = pkg.version.trim();
+    fs.writeFileSync(pluginManifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  }
+}
+if (process.argv.includes('--sync-version')) {
+  process.exit(0);
+}
 const distSrc = path.join(repoRoot, 'dist');
 const targetDir = path.join(repoRoot, '.plugin-dist', 'agy-tavern');
 const legacyThemesTargetDir = path.join(repoRoot, '.plugin-dist', 'agy-tavern-themes');
@@ -70,6 +82,7 @@ await esbuild.build({
   format: 'esm',
   minify: false,
   keepNames: true,
+  define: { __AGY_TAVERN_VERSION__: JSON.stringify(pkg.version) },
   banner: { js: commonBanner },
   logLevel: 'warning',
 });
@@ -89,6 +102,7 @@ await esbuild.build({
   format: 'esm',
   minify: false,
   keepNames: true,
+  define: { __AGY_TAVERN_VERSION__: JSON.stringify(pkg.version) },
   banner: { js: commonBanner },
   logLevel: 'warning',
 });

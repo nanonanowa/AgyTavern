@@ -1,6 +1,6 @@
 import { LiteMcpApp } from './lite-mcp-app';
 import { syncDocumentColorScheme, syncHostThemeContext } from './html-panel';
-import type { McpToolResult } from './ui-types';
+import { UI_CLIENT_VERSION, type McpToolResult } from './ui-types';
 
 export interface SidecarWindowBridge {
   conversationId?: string | null;
@@ -297,7 +297,7 @@ class SidecarTransport implements HostTransport {
 
 class McpAppTransport implements HostTransport {
   readonly mode = 'mcp-app' as const;
-  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: '0.3.4' }, {}, { autoResize: false });
+  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: UI_CLIENT_VERSION }, {}, { autoResize: false });
   private readonly listeners = new Set<(res: McpToolResult) => void>();
   private hasNativeMessageCap = false;
 

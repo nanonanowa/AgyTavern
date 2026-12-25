@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { z } from 'zod';
+import { AGY_TAVERN_VERSION } from './types.js';
 
 const turnPage = z.object({
   data: z.array(z.object({id: z.string()})),
@@ -41,7 +42,7 @@ export class CodexApp {
         socket.once('open', resolve);
         socket.once('error', reject);
       });
-      await app.request('initialize', { clientInfo: {name: 'agy_tavern_reader', version:'0.3.4'} });
+      await app.request('initialize', { clientInfo: {name: 'agy_tavern_reader', version: AGY_TAVERN_VERSION} });
       socket.send(JSON.stringify({method:'initialized'}));
       return app;
     } catch (err) {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { AGY_TAVERN_VERSION } from './types.js';
 
 export const HOST_THEME_PLUGIN_DIR_NAME = 'agy-tavern-themes';
 export const HOST_THEME_PLUGIN_MANIFEST_NAME = 'agy-tavern-themes';
@@ -310,7 +311,7 @@ const CLEAN_LIGHT_SYNTAX = {
  * Deterministically build all files for the zero-code `agy-tavern-themes` Antigravity Theme Plugin.
  * Contains zero hooks, zero skills, zero rules, and zero MCP servers so it adds zero prompt tokens.
  */
-export function buildHostThemePluginFiles(version = '0.3.4'): Record<string, string> {
+export function buildHostThemePluginFiles(version = AGY_TAVERN_VERSION): Record<string, string> {
   const manifest = {
     name: HOST_THEME_PLUGIN_MANIFEST_NAME,
     displayName: 'AgyTavern Themes',
@@ -432,7 +433,7 @@ export function buildHostThemePluginFiles(version = '0.3.4'): Record<string, str
 /**
  * Write the complete `agy-tavern-themes` bundle cleanly to a target plugin directory.
  */
-export function writeHostThemePluginDir(targetDir: string, version = '0.3.4'): void {
+export function writeHostThemePluginDir(targetDir: string, version = AGY_TAVERN_VERSION): void {
   const files = buildHostThemePluginFiles(version);
   fs.rmSync(targetDir, { recursive: true, force: true });
   fs.mkdirSync(targetDir, { recursive: true });
@@ -447,7 +448,7 @@ export function getHostThemePluginStatus(opts?: {
   pluginsRootDir?: string;
   bundleVersion?: string;
 }): HostThemePluginStatus {
-  const bundleVersion = opts?.bundleVersion || '0.3.4';
+  const bundleVersion = opts?.bundleVersion || AGY_TAVERN_VERSION;
   const pluginsRoot = opts?.pluginsRootDir || getDefaultGlobalPluginsRoot();
   const targetDir = path.join(pluginsRoot, HOST_THEME_PLUGIN_DIR_NAME);
   const manifestPath = path.join(targetDir, 'plugin.json');
@@ -490,7 +491,7 @@ export function installOrSyncHostThemePlugin(opts?: {
   pluginsRootDir?: string;
   bundleVersion?: string;
 }): HostThemePluginStatus {
-  const bundleVersion = opts?.bundleVersion || '0.3.4';
+  const bundleVersion = opts?.bundleVersion || AGY_TAVERN_VERSION;
   const pluginsRoot = opts?.pluginsRootDir || getDefaultGlobalPluginsRoot();
   const targetDir = path.join(pluginsRoot, HOST_THEME_PLUGIN_DIR_NAME);
   writeHostThemePluginDir(targetDir, bundleVersion);

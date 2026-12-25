@@ -11,6 +11,7 @@
     "setup": "node scripts/setup.mjs install",
     "uninstall:plugin": "node scripts/setup.mjs uninstall",
     "pack:release": "node scripts/pack-release.mjs",
+    "version": "node scripts/install-plugin.mjs --sync-version && npm run build && git add plugin/plugin.json",
     "import:preset": "node scripts/import-preset.mjs",
     "test": "vitest run"
   },

@@ -1,6 +1,6 @@
 import { LiteMcpApp as App } from './lite-mcp-app';
 import { applyLayeredCustomCssToDocument, renderRichContentInto, syncHostThemeContext } from './html-panel';
-import { formatBranchLabel } from './ui-types';
+import { formatBranchLabel, UI_CLIENT_VERSION } from './ui-types';
 
 interface ResolvedCustomCssPayload {
   themePreset: string;
@@ -67,7 +67,7 @@ interface TurnBarPayload {
 }
 
 const root = document.getElementById('root')!;
-const app = new App({ name: 'AgyTavern-TurnBar', version: '0.3.4' }, {});
+const app = new App({ name: 'AgyTavern-TurnBar', version: UI_CLIENT_VERSION }, {});
 
 let payload: TurnBarPayload | null = null;
 let canSendMessage = false;

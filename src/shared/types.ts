@@ -1,4 +1,37 @@
-export const AGY_TAVERN_VERSION = '0.3.4';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+declare const __AGY_TAVERN_VERSION__: string | undefined;
+
+function resolveRuntimeVersion(): string {
+  if (typeof __AGY_TAVERN_VERSION__ === 'string' && __AGY_TAVERN_VERSION__.trim()) {
+    return __AGY_TAVERN_VERSION__.trim();
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['../../package.json', '../../plugin.json', '../../../package.json']) {
+      const fp = path.resolve(here, rel);
+      if (!fs.existsSync(fp)) continue;
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
+      if (
+        parsed?.name === 'agy-tavern' &&
+        typeof parsed.version === 'string' &&
+        parsed.version.trim()
+      ) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '0.0.0';
+}
+
+export const AGY_TAVERN_VERSION: string = resolveRuntimeVersion();
 
 export type RpMode = 'theater' | 'chat';
 
