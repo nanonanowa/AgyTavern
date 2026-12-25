@@ -983,8 +983,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
   })();
   const contextParamsDirty = Boolean(
     camp &&
-      (parsedKeepTail !== (camp.keepTailTurns ?? 15) ||
-        parsedWarnK !== (camp.warnTokenK ?? 110)),
+      (parsedKeepTail !== (camp.keepTailTurns ?? 5) ||
+        parsedWarnK !== (camp.warnTokenK ?? 300)),
   );
 
   const commitContextParams = async (nextKeepTail = parsedKeepTail, nextWarnK = parsedWarnK) => {
@@ -994,8 +994,8 @@ export const SetupTab: React.FC<SetupTabProps> = ({
     setWarnKInput(String(nextWarnK));
     if (!camp) return;
     if (
-      nextKeepTail === (camp.keepTailTurns ?? 15) &&
-      nextWarnK === (camp.warnTokenK ?? 110)
+      nextKeepTail === (camp.keepTailTurns ?? 5) &&
+      nextWarnK === (camp.warnTokenK ?? 300)
     ) {
       return;
     }
@@ -2360,6 +2360,7 @@ export const SetupTab: React.FC<SetupTabProps> = ({
         <div className="subtab-pills" role="tablist" aria-label="设置分类">
           {(
             [
+              ['general', '常规与压缩'],
               ['extensions', '扩展与变量'],
               ['cg', '🎨 CG 美术室'],
               ['appearance', '外观与 CSS'],
@@ -3033,89 +3034,6 @@ export const SetupTab: React.FC<SetupTabProps> = ({
               </div>
             )}
           </div>
-
-          <div className="panel-section">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>上下文压缩参数 & 导演注释</h3>
-              <button
-                className="btn sm primary"
-                disabled={busy || !camp}
-                onClick={() =>
-                  callTool('rp_app_update_campaign', {
-                    action: 'update',
-                    authorsNote: authorsNoteDraft,
-                    keepTailTurns: parsedKeepTail,
-                    warnTokenK: parsedWarnK,
-                  })
-                }
-              >
-                保存注释与参数
-              </button>
-            </div>
-            <div className="row" style={{ marginBottom: 10, gap: 10 }}>
-              <label style={{ fontSize: 12 }}>
-                压缩后重注最近轮数：
-                <input
-                  type="number"
-                  min={0}
-                  max={50}
-                  value={keepTailInput}
-                  onChange={(e) => {
-                    setKeepTailInput(e.target.value);
-                    const n = Number(e.target.value);
-                    if (e.target.value.trim() !== '' && Number.isFinite(n)) {
-                      setKeepTailDraft(Math.max(0, Math.min(50, Math.round(n))));
-                    }
-                  }}
-                  onBlur={() => void commitContextParams()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  style={{ width: 62, marginLeft: 4 }}
-                />
-              </label>
-              <label style={{ fontSize: 12 }}>
-                提醒阈值(k)：
-                <input
-                  type="number"
-                  min={10}
-                  max={2000}
-                  value={warnKInput}
-                  onChange={(e) => {
-                    setWarnKInput(e.target.value);
-                    const n = Number(e.target.value);
-                    if (e.target.value.trim() !== '' && Number.isFinite(n)) {
-                      setWarnKDraft(Math.max(10, Math.min(2000, Math.round(n))));
-                    }
-                  }}
-                  onBlur={() => void commitContextParams()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  style={{ width: 72, marginLeft: 4 }}
-                />
-              </label>
-              {camp && (
-                <button
-                  type="button"
-                  className={`btn sm ${contextParamsDirty ? 'primary' : ''}`}
-                  disabled={busy || !contextParamsDirty}
-                  onClick={() => void commitContextParams()}
-                >
-                  {contextParamsDirty ? '保存参数' : '已生效'}
-                </button>
-              )}
-            </div>
-            <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
-              发送 <code>/compact</code> 压缩后，会自动重新载入角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
-            </p>
-            <textarea
-              rows={3}
-              value={authorsNoteDraft}
-              onChange={(e) => setAuthorsNoteDraft(e.target.value)}
-              placeholder="导演注释（Author's Note）：每轮附加，用于临时调整气氛、走向或禁忌…"
-            />
-          </div>
         </>
       )}
 
@@ -3694,6 +3612,100 @@ export const SetupTab: React.FC<SetupTabProps> = ({
             </div>
           </div>
         </>
+      )}
+
+      {/* SUB-TAB 3.4: 常规与压缩 */}
+      {effectiveSection === 'general' && (
+        <div className="panel-section">
+          <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+            <h3 style={{ margin: 0 }}>上下文压缩参数 &amp; 导演注释</h3>
+            <button
+              className="btn sm primary"
+              disabled={busy || !camp}
+              onClick={() =>
+                callTool('rp_app_update_campaign', {
+                  action: 'update',
+                  authorsNote: authorsNoteDraft,
+                  keepTailTurns: parsedKeepTail,
+                  warnTokenK: parsedWarnK,
+                })
+              }
+            >
+              保存注释与参数
+            </button>
+          </div>
+          {!camp && (
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+              以下参数按剧目保存（新开剧目默认重注最近 5 轮、提醒阈值 300k）；激活或开启一局剧目后即可针对该局单独修改。
+            </p>
+          )}
+          <div className="row" style={{ marginBottom: 10, gap: 10 }}>
+            <label style={{ fontSize: 12 }}>
+              压缩后重注最近轮数：
+              <input
+                type="number"
+                min={0}
+                max={50}
+                disabled={!camp}
+                value={keepTailInput}
+                onChange={(e) => {
+                  setKeepTailInput(e.target.value);
+                  const n = Number(e.target.value);
+                  if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                    setKeepTailDraft(Math.max(0, Math.min(50, Math.round(n))));
+                  }
+                }}
+                onBlur={() => void commitContextParams()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+                style={{ width: 62, marginLeft: 4 }}
+              />
+            </label>
+            <label style={{ fontSize: 12 }}>
+              提醒阈值(k)：
+              <input
+                type="number"
+                min={10}
+                max={2000}
+                disabled={!camp}
+                value={warnKInput}
+                onChange={(e) => {
+                  setWarnKInput(e.target.value);
+                  const n = Number(e.target.value);
+                  if (e.target.value.trim() !== '' && Number.isFinite(n)) {
+                    setWarnKDraft(Math.max(10, Math.min(2000, Math.round(n))));
+                  }
+                }}
+                onBlur={() => void commitContextParams()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+                style={{ width: 72, marginLeft: 4 }}
+              />
+            </label>
+            {camp && (
+              <button
+                type="button"
+                className={`btn sm ${contextParamsDirty ? 'primary' : ''}`}
+                disabled={busy || !contextParamsDirty}
+                onClick={() => void commitContextParams()}
+              >
+                {contextParamsDirty ? '保存参数' : '已生效'}
+              </button>
+            )}
+          </div>
+          <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+            发送 <code>/compact</code> 压缩后，会自动重新载入角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
+          </p>
+          <textarea
+            rows={3}
+            disabled={!camp}
+            value={authorsNoteDraft}
+            onChange={(e) => setAuthorsNoteDraft(e.target.value)}
+            placeholder="导演注释（Author's Note）：每轮附加，用于临时调整气氛、走向或禁忌…"
+          />
+        </div>
       )}
 
       {/* SUB-TAB 3.5: 扩展与变量 */}

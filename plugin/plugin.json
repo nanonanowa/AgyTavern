@@ -1,7 +1,7 @@
 {
   "name": "agy-tavern",
   "displayName": "AgyTavern",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Native Antigravity RP Studio & Reader: UI Sidecar conversation sync, guided /compact rehydration, Scene CG Art Studio, dice & extensions, HTML status panels, 3-layer CSS, 4-layer Taste Anchors, and SillyTavern codecs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

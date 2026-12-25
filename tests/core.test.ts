@@ -188,10 +188,12 @@ describe('AgyTavern Core & Hooks', () => {
         options: ['😏 凑近看看', '🥺 轻声打招呼', '😂 开个玩笑'],
         comment: '氛围不错喵',
       });
+      expect(camp.keepTailTurns).toBe(5);
+      expect(camp.warnTokenK).toBe(300);
       store.saveArchiveDraft(camp.id, SIX_DIM_ARCHIVE_TEMPLATE);
       const committed = store.commitArchiveAndAdvanceArc(camp.id, SIX_DIM_ARCHIVE_TEMPLATE, {
         advanceArc: true,
-        keepTailTurns: 15,
+        keepTailTurns: 5,
       });
       expect(committed.meta.arcNumber).toBe(2);
       expect(committed.tailCount).toBe(1);
@@ -218,7 +220,7 @@ describe('AgyTavern Core & Hooks', () => {
         lastUserInput: '继续探索',
         recentTurns: [],
         alreadyInjectedKeys: new Set(),
-        estimatedArcTokens: 120000,
+        estimatedArcTokens: 320000,
       });
       expect(tail.text).toContain('/compact');
       expect(tail.text).not.toContain('/rp-compact');

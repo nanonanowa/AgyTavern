@@ -1,8 +1,24 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { TavernStore } from '../shared/storage.js';
 import { buildEditorPresetBundle } from '../shared/prompt-engine.js';
 import type { PresetProfile } from '../shared/types.js';
 import type { HookInjectStep } from '../shared/session-binder.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export function resolveStudioCliPath(store: TavernStore): string {
+  const candidates = [
+    path.join(store.rootDir, 'scripts', 'studio-cli.mjs'),
+    path.resolve(__dirname, '..', '..', 'scripts', 'studio-cli.mjs'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
 
 export interface EditorSessionStartPayload {
   host?: 'agy' | 'codex';
@@ -57,8 +73,21 @@ export async function runEditorSessionStart(
     tasteAnchors,
   });
 
+  const studioCliPath = resolveStudioCliPath(store);
+  const envStep: HookInjectStep = {
+    systemMessage: {
+      systemMessage: [
+        '## [AgyTavern 工坊运行环境]',
+        `- **Studio CLI 命令**：\`node ${JSON.stringify(studioCliPath)}\``,
+        `- **资产数据根目录 (dataDir)**：\`${store.dataDir}\``,
+        `- **安装根目录 (workspaceRoot)**：\`${store.rootDir}\``,
+        '- 当前对话的工作目录可能不是 AgyTavern 目录；调用 Studio CLI、修改资产文件或执行 Git 操作时，请一律使用上述绝对路径（或 `list` / `save` 输出中的 `absDir`），避免写入错误的相对 `data/` 目录。',
+      ].join('\n'),
+    },
+  };
+
   if (bundle.chunks.length === 0) {
-    return {};
+    return { injectSteps: [envStep] };
   }
 
   const label = preset
@@ -68,6 +97,7 @@ export async function runEditorSessionStart(
     : '**全局 Taste 锚点**';
 
   const injectSteps: HookInjectStep[] = [
+    envStep,
     ...bundle.chunks.map((chunk) => ({
       systemMessage: { systemMessage: chunk },
     })),

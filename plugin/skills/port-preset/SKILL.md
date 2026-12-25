@@ -1,40 +1,52 @@
 ---
 name: port-preset
 description: >-
-  将任意 SillyTavern OpenAI 预设（包括带 EJS 条件脚本、SPreset/catgodml 宏、regex_scripts、内置状态栏或专属 CSS 的复杂社区预设）精译移植为 AgyTavern 原生预设 JSON 与可选伴生 .processor.mjs 处理器。触发词：/port-preset、移植预设、魔改预设导入。
+  将任意 SillyTavern OpenAI 预设（包括带 EJS 条件脚本、SPreset/catgodml 宏、setvar/getvar 模块组装、regex_scripts、内置状态栏或专属 CSS 的复杂社区预设）精译移植为 AgyTavern 原生预设与可选伴生 processor.mjs。触发词：/port-preset、移植预设、魔改预设导入。
 ---
 
 # 预设精译移植 (`/port-preset`)
 
-本技能用于由 `rp-studio-editor` 将复杂的第三方 SillyTavern 预设**编译/翻译**为 AgyTavern 原生预设，剥离所有仅用于绕过 ST 局限的协议 hack，完整保留作者真正的写作规则、思考链、单选档位、结构化输出板块、HTML 状态栏、自定义 CSS 与预处理/后处理逻辑。
+本技能用于由 `rp-studio-editor` 将复杂的第三方 SillyTavern 预设**编译/翻译**为 AgyTavern 原生预设，剥离所有仅用于绕过 ST 局限的协议 hack，完整保留作者真正的写作规则、思考链、单选档位、结构化输出板块、自定义 CSS 与预处理/后处理逻辑。
+
+> **跨工作区路径提示**：以下 `<STUDIO_CLI>` 与 `<DATA_DIR>` 请一律使用开局注入的 `[AgyTavern 工坊运行环境]` 中的绝对路径（切勿假设当前工作目录是 AgyTavern 根目录）。
 
 ## 目标产物位置
 
-- 预设独立仓库：通过 `node scripts/studio-cli.mjs save preset <tmp.json> --activate`（修改已有预设时加 `--no-commit` 留待审阅 diff）拆包写入 `data/presets/<safe_id>/`（含 `.git/`、`meta.json`、`persona_role.md`、`output_theater.md`、`output_chat.md`、`modules/*.md`、`pre_rules/*.md`、`css/*.css`）。
-- 可选伴生处理器（仅当预设含无法用声明式规则表达的动态脚本/状态机时创建）：`data/presets/<safe_id>/processor.mjs`（与预设同仓追踪版本，在 `meta.json` 写 `"processorFile": "processor.mjs"`）。
-- 绝不修改只读挂载的 `/mnt/st-data/`。
+- 预设独立仓库：通过 `<STUDIO_CLI> save preset <tmp.json> --activate`（覆写已有预设时加 `--no-commit` 留待审阅 diff）拆包写入 `<DATA_DIR>/presets/<safe_id>/`（含 `.git/`、`meta.json`、`persona_role.md`、`output_theater.md`、`output_chat.md`、`modules/*.md`、`pre_rules/*.md`、`css/*.css`）。
+- 可选伴生处理器（仅当预设含无法用声明式规则表达的动态脚本或标签兜底清洗时创建）：`<DATA_DIR>/presets/<safe_id>/processor.mjs`（在 `meta.json` 写 `"processorFile": "processor.mjs"`）。
 
 ## 移植 5 条铁律
 
 1. **先用 CLI 切片检查 + 机械脚手架，不要把大体积 JSON 整个读进上下文**：
-   - 第一步跑 `node scripts/studio-cli.mjs inspect-st <presetPath>` 获取模块目录、EJS/宏标记和 `regex_scripts` 数量；
-   - 按需用 `--index N` / `--section regex` 精读关键模块；
-   - 用 `node scripts/studio-cli.mjs scaffold <presetPath> --kind preset --out /tmp/preset-draft.json` 生成干净骨架和“待人工精译清单”。
-2. **剥离 ST 专用 hack，保前缀缓存（Prefix Cache First）**：
-   - 丢弃 `ChatSquash`、`<|sep|>`/`<|merge|>`、伪造 `thoughtSignature`/`tool_calls`、动态 `{{time}}` 钟表宏、空排版占位符；
-   - 把显式 `<think_nya>` 等外显思考标签改写为引导模型使用 **原生内部思考块**；
-   - 静态文风/人设/思考步骤放 `placement: "system"`；动态每轮提醒放 `preRules` 或 `beforeTurn`。
+   - 第一步跑 `<STUDIO_CLI> inspect-st <presetPath>` 获取模块目录（注意 `afterChatHistory`、`role`、`hasEjs`、`hasSetGetVar`、`hasStMacros`）与 `regex_scripts` 数量；
+   - 按需用 `--index N` / `--section regex` / `--section extensions` 精读关键条目；
+   - 用 `<STUDIO_CLI> scaffold <presetPath> --kind preset --out /tmp/preset-draft.json` 生成干净初稿（已自动把 `chatHistory` 之后的模块标为 `placement: "tail"`）和告警清单。
+
+2. **剥离 ST 协议 hack，按三层架构死守前缀缓存（Prefix Cache First）**：
+   - **三层放置准则**：
+     - `placement: "system"`（`SessionStart` 前置常驻）：人设、文风、叙事纪律、内部思考步骤（100% 静态缓存）。
+     - `placement: "tail"`（`SessionStart` 底部常驻，位于角色卡与 `#0 开场白` 之后、Turn 1 之前）：原预设放在 `chatHistory` 之后的 `防抢话`、`底部破限`、`最终检查`——**既保留后置高注意力权重，又 100% 命中静态前缀缓存、绝不随轮次重复膨胀**！
+     - `preRules` / `beforeTurn`（每轮 `PreInvocation` 动态尾部）：**仅限**真正按轮次间隔（`every_n_turns`）或关键词动态触发的短提醒；切勿把长篇静态规则塞进 `trigger: "always"` 的 `preRules`。
+   - **必删 / 必改的社区预设常见陷阱**：
+     - 删除或停用：`ChatSquash`、`<|sep|>`/`<|merge|>`、`<｜Assistant｜>` 预填块、`role: "assistant"` / `role: "user"` 伪多轮拒绝道歉块（如“诱导拒绝 + 道歉形式”）、SPreset `soliumbra` / `game_content` 强制工具调用块（如“直接从工具调用开始，不要回复其它内容”——与主框流式直出正文完全冲突！）；
+     - 删除夹在 `worldInfo` / `charDescription` / `chatHistory` / `{{lastUserMessage}}` 两侧的成对空壳包裹模块（如 `资料开始/结束`、`砚台_始/终`），避免拍平后变成相邻空标签；
+     - 删除纯现实钟表模块（如仅含 `日期：{{isodate}} 时间：{{isotime}}` 的条目，避免剥离动态宏后留下空残骸）；
+     - **`{{setvar::X::规则正文}}` → `{{getvar::X}}` 组装型预设**（如灰魂系）：`PromptEngine` 不执行运行时 `setvar`/`getvar`，请将含实际写作/思维链规则的 `{{setvar::X::正文}}` 直接内联展开为独立可开关模块的正文，并移除 `变量清空` 与纯 `{{getvar::...}}` 空汇总壳；
+     - 把显式 `<think_nya>` 等外显思考标签改写为引导模型使用 **原生内部思考块**。
+
 3. **对齐流式 + 同轮提交输出契约（必须同步洗净顶层契约与全部 `modules/*.md` 子模块）**：
-   - `outputContractTheater`（`output_theater.md`）必须指示主对话框**逐字流式输出纯净正文**（严禁套 `<game>`/`<options>`/`<comment>` 外壳），正文写完后**必须在同一次响应内立即附带调用 `rp_commit_turn`** 仅提交元数据（`options`、`comment`、`tags`、`panels`、`status` 按原预设需求按需填写，绝不再写“把正文放进 `game` 参数”）；`outputContractChat`（`output_chat.md`）指示自然回复且不调用 `rp_commit_turn`。
-   - **逐个清查 `scaffold` 拆出的 `modules/*.md` 与 `pre_rules/*.md`**：机械脚手架不会自动改写子模块正文里的旧 XML 标签模板；凡是子模块中要求输出 `<game>`、`<options><option>...</option></options>`、`<comment>`、`<summary>` 等旧酒馆回合外壳标签的指令或格式示例，**必须逐一改写为填入同一次响应 `rp_commit_turn` 对应的 `options` / `comment` / `panels` / `summary` 参数**（纯 `<game>` 包裹模块保持 `enabled: false` 或移除），消除子模块与尾部流式锚点的指令打架。
-   - 原预设自带 HTML/Markdown 状态栏、折叠内心话、背景动态时，优先映射到 `rp_commit_turn.panels`（或确需内联穿插时配置 `postExtractTags`，支持在侧边栏与底栏隔离渲染 HTML + 局部 `<style>`），必要时写入 `customCss: { shared, sidebar, turnBar }`。
-4. **单选档位用 `radioGroup`，快捷控制用 `quickActions`**。
+   - `outputContractTheater`（`output_theater.md`）必须指示主对话框**逐字流式输出纯净 Markdown 正文**（严禁套 `<game>`/`<options>`/`<comment>` 外壳，严禁在正文中裸出 HTML `<div>`/`<style>`），正文写完后**在同一次响应内立即附带调用 `rp_commit_turn`** 仅提交元数据（`options`、`comment`、`summary`、`tags`、`panels`、`panelPatches`、`status`，绝不传 `game`）；`outputContractChat`（`output_chat.md`）指示自然回复且不调用 `rp_commit_turn`。
+   - **逐个清查 `modules/*.md` 与 `pre_rules/*.md`**：把所有要求输出 `<game>`、`<options>`、`<comment>`、`<summary>` 等旧 XML 标签的指令或示例，逐一改写为填入同轮 `rp_commit_turn` 对应参数（纯 `<game>` 包裹模块移除或停用）。
+   - **状态栏与持久化面板**：原预设自带状态栏、场记卡、人物面板时，优先映射到 `rp_commit_turn.panels`（长期维护的状态看板推荐引导使用 `persist: true` + 后续轮次 `panelPatches` 增量更新）。注意：`panels` 的 HTML 在隔离 Shadow DOM 中渲染（需自带内联 `<style>` 或用 Markdown），而 `customCss: { shared, sidebar, turnBar }` 用于定制外层阅读器与底栏外壳皮肤。
+
+4. **单选档位用 `radioGroup`（如多套文风/人称/NSFW 档位归并同一 `radioGroup`），快捷控制用 `quickActions`**。
+
 5. **落盘后必须冒烟测试 + 完整性校验 + Diff 审阅**：
-   - 新预设：`node scripts/studio-cli.mjs save preset <file> --activate`；改已有预设：直接 `edit_file` 对应 `modules/*.md` / `output_theater.md` / `css/*.css` / `processor.mjs`（或 `save preset <file> --no-commit`）；
-   - `node scripts/studio-cli.mjs test-preset <presetId>`（验证 `preRules`、`postRegex`、`postExtractTags` 及 `processor.mjs` 零报错）
-   - `node scripts/studio-cli.mjs validate`（确认零 error）
-   - 若修改了已有预设，运行 `git -C data/presets/<presetId> -c core.quotePath=false diff` 请用户审阅，确认后 `git commit` 或按需回滚。
+   - 新预设：`<STUDIO_CLI> save preset <file> --activate`；改已有预设：直接 `edit_file` `<absDir>` 下对应文件（或 `save preset <file> --no-commit`）；
+   - `<STUDIO_CLI> test-preset <presetId>`（验证 `preRules`、`postRegex`、`postExtractTags` 及 `processor.mjs` 零报错）；
+   - `<STUDIO_CLI> validate`（确认零 error）；
+   - 若修改了已有预设，运行 `<STUDIO_CLI> git-diff preset <presetId>` 请用户审阅，确认后 `<STUDIO_CLI> git-commit preset <presetId> -m "..."`（或 `git-rollback` 完整回滚）。
 
 ## 汇报与收尾
 
-完成后向用户简明汇报：拆出了哪些核心巧思、剥掉了哪些 ST hack、默认开启哪些模块与状态栏/CSS，并提醒用户在 AgyTavern 侧边栏点 `↻` 刷新后，新开空白对话切 `rp-director` 发送 `/rp` 并在右侧选卡启动生效。
+完成后向用户简明汇报：保留了哪些核心巧思、清理了哪些 ST hack、三层模块如何分布与默认开启项，并提醒用户在侧边栏点 `↻` 刷新后，新建空白对话切 `rp-director` 发 `/rp` 开玩。

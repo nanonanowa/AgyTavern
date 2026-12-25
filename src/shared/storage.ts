@@ -362,6 +362,9 @@ export class TavernStore {
     const normalized: PresetProfile = { ...preset, id: safeId };
     const dir = this.presetDir(safeId);
     const isNew = !fs.existsSync(path.join(dir, 'meta.json'));
+    if (!isNew && options?.autoCommit === false) {
+      ensureAssetGitRepo(dir, `init: preset "${normalized.name}"`);
+    }
     if (
       normalized.processorFile &&
       typeof options?.processorCode === 'string' &&
@@ -455,6 +458,9 @@ export class TavernStore {
     const normalized: CharacterCardData = { ...card, id: safeId };
     const dir = this.cardDir(safeId);
     const isNew = !fs.existsSync(path.join(dir, 'meta.json'));
+    if (!isNew && options?.autoCommit === false) {
+      ensureAssetGitRepo(dir, `init: card "${normalized.name}"`);
+    }
     writeCardDirectory(dir, normalized, (p, c) => this.writeFileAtomic(p, c));
     if (options?.autoCommit !== false) {
       const msg =
@@ -727,6 +733,9 @@ export class TavernStore {
     const normalized: WorldbookData = { ...wb, id: safeId };
     const dir = this.worldbookDir(safeId);
     const isNew = !fs.existsSync(path.join(dir, 'meta.json'));
+    if (!isNew && options?.autoCommit === false) {
+      ensureAssetGitRepo(dir, `init: worldbook "${normalized.name}"`);
+    }
     writeWorldbookDirectory(dir, normalized, (p, c) => this.writeFileAtomic(p, c));
     if (options?.autoCommit !== false) {
       const msg =
@@ -827,8 +836,8 @@ export class TavernStore {
       userPersona: input.userPersona || '',
       mode: 'theater',
       arcNumber: 1,
-      keepTailTurns: 15,
-      warnTokenK: 110,
+      keepTailTurns: 5,
+      warnTokenK: 300,
       createdAt: now,
       updatedAt: now,
       compactionCount: 0,

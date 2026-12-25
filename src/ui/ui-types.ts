@@ -3,10 +3,10 @@ export interface ToastMsg {
   kind: 'info' | 'ok' | 'error';
 }
 
-export const UI_CLIENT_VERSION = '0.3.1';
+export const UI_CLIENT_VERSION = '0.3.2';
 
 export type TabKey = 'reader' | 'campaigns' | 'worldbooks' | 'persona' | 'presets' | 'settings';
-export type SettingsSubTab = 'extensions' | 'cg' | 'appearance' | 'io';
+export type SettingsSubTab = 'general' | 'extensions' | 'cg' | 'appearance' | 'io';
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 

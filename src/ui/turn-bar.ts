@@ -67,7 +67,7 @@ interface TurnBarPayload {
 }
 
 const root = document.getElementById('root')!;
-const app = new App({ name: 'AgyTavern-TurnBar', version: '0.3.1' }, {});
+const app = new App({ name: 'AgyTavern-TurnBar', version: '0.3.2' }, {});
 
 let payload: TurnBarPayload | null = null;
 let canSendMessage = false;
@@ -252,7 +252,7 @@ function render() {
 
   const actions = el('div', 'tb-actions');
   const est = payload.estimatedArcTokens || 0;
-  const warnK = payload.warnTokenK || 110;
+  const warnK = payload.warnTokenK || 300;
   const estK = est >= 100000 ? String(Math.round(est / 1000)) : (est / 1000).toFixed(1);
   const pct = Math.round((est / Math.max(1, warnK * 1000)) * 100);
   const ctxCls = pct >= 100 ? 'tb-tag danger' : pct >= 75 ? 'tb-tag warn' : 'tb-tag';

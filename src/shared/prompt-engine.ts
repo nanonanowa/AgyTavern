@@ -558,10 +558,10 @@ export function buildPreInvocationTail(params: {
     );
   }
 
-  const warnThreshold = (campaign.warnTokenK || 110) * 1000;
+  const warnThreshold = (campaign.warnTokenK || 300) * 1000;
   if (warnThreshold > 0 && estimatedArcTokens >= warnThreshold) {
     ruleLines.push(
-      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
+      `[上下文提示] 当前会话估算上下文已达 ~${Math.round(estimatedArcTokens / 1000)}k tokens（超过建议阈值 ${campaign.warnTokenK || 300}k），本轮正常完成后可在末尾简短提醒用户从 \`/\` 菜单发送 \`/compact\` 进行原位压缩。`,
     );
   }
 

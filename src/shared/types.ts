@@ -1,4 +1,4 @@
-export const AGY_TAVERN_VERSION = '0.3.1';
+export const AGY_TAVERN_VERSION = '0.3.2';
 
 export type RpMode = 'theater' | 'chat';
 

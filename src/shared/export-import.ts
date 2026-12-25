@@ -889,7 +889,7 @@ export function importParsedStChatIntoStore(
     savedTurns.push(saved);
   }
 
-  const keepTail = Math.max(1, campaign.keepTailTurns || 15);
+  const keepTail = Math.max(1, campaign.keepTailTurns || 5);
   const tailTurns = savedTurns.slice(-keepTail).map((t) => ({
     floor: t.floor,
     arc: t.arc,

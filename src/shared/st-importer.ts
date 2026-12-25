@@ -415,7 +415,11 @@ export function buildCharacterCardFromRaw(
     ? (data.postRegex as PostRegexRule[])
     : Array.isArray(agyExt?.postRegex)
       ? (agyExt.postRegex as PostRegexRule[])
-      : extractSafeDisplayRegexScripts(extensions);
+      : extensions?.regex_scripts
+        ? extractSafeDisplayRegexScripts(extensions)
+        : Array.isArray(data.regex_scripts)
+          ? extractSafeDisplayRegexScripts({ regex_scripts: data.regex_scripts })
+          : [];
 
   // Preserve lossless ST V2/V3 metadata for round-trip export & Studio Agent inspection
   const stMeta: Record<string, unknown> =
@@ -572,6 +576,8 @@ export function cleanStPresetText(raw: string): string {
     // 4. Remove SPreset / transport markers
     .replace(/\{\{trim\}\}/gi, '')
     .replace(/<\|(?:sep|merge)\|>/gi, '')
+    .replace(/<｜(?:Assistant|User)｜>/gi, '')
+    .replace(/SPECIAL INSTRUCTION:\s*Do not think silently[^\n]*/gi, '')
     .replace(/<run_tool_replacement>/gi, '')
     // 5. Adapt legacy ST-only tool & explicit thinking tag mentions to AGY native flow
     .replace(/`?soliumbra_reply`?/gi, '`rp_commit_turn`')
@@ -594,9 +600,16 @@ function extractMacroCategory(rawContent: string): string | null {
   return m ? m[1].trim() : null;
 }
 
-function extractRadioGroup(rawContent: string): string | undefined {
+function extractRadioGroup(rawContent: string, name?: string): string | undefined {
   const m = String(rawContent || '').match(/<<<\|catgodml\|radio:([^:>]+):/i);
-  return m ? m[1].trim() : undefined;
+  if (m) return m[1].trim();
+  if (name) {
+    const nm = name.match(/^([^|｜]{2,20}?)(?:（选一）|\(选一\))?\s*[|｜]\s*.+$/);
+    if (nm && /选一|文风|风格|视角|人称|篇幅|字数|转述|破限|模式/i.test(nm[1])) {
+      return nm[1].replace(/(?:（选一）|\(选一\))$/g, '').trim();
+    }
+  }
+  return undefined;
 }
 
 function classifyModuleCategory(name: string, rawContent: string): string {
@@ -628,18 +641,23 @@ export function parseStPresetJson(
   }
 
   const promptOrders = Array.isArray(raw.prompt_order)
-    ? (raw.prompt_order as Array<{ character_id?: number; order?: Array<{ identifier: string; enabled?: boolean }> }>)
+    ? (raw.prompt_order as Array<{ character_id?: number | string; order?: Array<{ identifier: string; enabled?: boolean }> }>)
     : [];
   const activeOrder =
-    promptOrders.find((o) => o.character_id === 100001)?.order ??
+    promptOrders.find((o) => Number(o.character_id) === 100001)?.order ??
+    promptOrders.find((o) => Number(o.character_id) === 100000)?.order ??
     promptOrders[promptOrders.length - 1]?.order ??
     [];
 
   const modules: PresetModule[] = [];
   const usedIds = new Set<string>();
+  let seenChatHistory = false;
 
   for (const item of activeOrder) {
-    if (item.identifier === 'chatHistory') continue;
+    if (item.identifier === 'chatHistory') {
+      seenChatHistory = true;
+      continue;
+    }
     const p = promptMap.get(item.identifier);
     if (!p || p.marker === true) continue;
     const pName = String(p.name ?? item.identifier).trim();
@@ -658,7 +676,7 @@ export function parseStPresetJson(
     }
     usedIds.add(modId);
 
-    const radioGroup = extractRadioGroup(rawContent);
+    const radioGroup = extractRadioGroup(rawContent, pName);
 
     modules.push({
       id: modId,
@@ -666,7 +684,7 @@ export function parseStPresetJson(
       category: classifyModuleCategory(pName, rawContent),
       content: cleaned,
       enabled: Boolean(item.enabled),
-      placement: 'system',
+      placement: seenChatHistory ? 'tail' : 'system',
       ...(radioGroup ? { radioGroup } : {}),
     });
   }

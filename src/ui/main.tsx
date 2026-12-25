@@ -77,7 +77,7 @@ function AgyTavernApp() {
   const wantsCodexTargetRef = useRef(false);
   const [state, setState] = useState<StudioState | null>(null);
   const [tab, setTab] = useState<TabKey>('reader');
-  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('extensions');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('general');
   const [busy, setBusy] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
@@ -115,8 +115,8 @@ function AgyTavernApp() {
   const [userNameDraft, setUserNameDraft] = useState('User');
   const [userPersonaDraft, setUserPersonaDraft] = useState('');
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState('');
-  const [keepTailDraft, setKeepTailDraft] = useState(15);
-  const [warnKDraft, setWarnKDraft] = useState(110);
+  const [keepTailDraft, setKeepTailDraft] = useState(5);
+  const [warnKDraft, setWarnKDraft] = useState(300);
   const [unfoldedFloors, setUnfoldedFloors] = useState<Record<number, boolean>>({});
   const [floorRevIdx, setFloorRevIdx] = useState<Record<string, number>>({});
   const [collapsedPriorArcs, setCollapsedPriorArcs] = useState<Record<number, boolean>>({});
@@ -506,8 +506,8 @@ function AgyTavernApp() {
             userPersona: srvPersona,
             authorsNote: srvNote,
           };
-          setKeepTailDraft(ac.keepTailTurns ?? 15);
-          setWarnKDraft(ac.warnTokenK ?? 110);
+          setKeepTailDraft(ac.keepTailTurns ?? 5);
+          setWarnKDraft(ac.warnTokenK ?? 300);
         }
       }
     },
@@ -1269,7 +1269,7 @@ function AgyTavernApp() {
   const rawTokens = state?.estimatedArcTokens || 0;
   const estK = rawTokens >= 100000 ? String(Math.round(rawTokens / 1000)) : (rawTokens / 1000).toFixed(1);
   const liveTel = state?.liveTelemetry || null;
-  const warnK = camp?.warnTokenK || 110;
+  const warnK = camp?.warnTokenK || 300;
   const meterPct = Math.min(100, Math.round(((state?.estimatedArcTokens || 0) / Math.max(1, warnK * 1000)) * 100));
   const meterClass = meterPct >= 100 ? 'danger' : meterPct >= 75 ? 'warn' : '';
 

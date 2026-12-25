@@ -8,15 +8,15 @@ description: >-
 
 本技能供 `rp-studio-editor` 使用：通过分析剧目中**真实写得好的高光楼层**与**OOC 复盘/纠偏记录**，提炼出具体、可验证、可直接指导 `rp-director` 落笔的 **Taste 锚点（Taste Anchors）**，并写入静态配置文件，在后续新会话的 `SessionStart` 阶段自动注入。
 
-## 目标产物位置（4 层合并，由泛到专，冲突时后者优先）
+## 目标产物位置（4 层合并，由泛到专，冲突时后者优先；路径均基于开局注入的 `<DATA_DIR>` 绝对路径）
 
-1. **全局通用锚点**：`<workspace>/data/taste-anchors.md`
+1. **全局通用锚点**：`<DATA_DIR>/taste-anchors.md`
    - 仅存放用户跨所有角色卡与预设始终坚持的通用写作底线与绝对雷区（例如禁止二选一反问句收尾）。
-2. **角色卡级锚点（跨局复用，推荐优先用于卡题材偏好）**：`<workspace>/data/cards/<card_id>/taste-anchors.md`
+2. **角色卡级锚点（跨局复用，推荐优先用于卡题材偏好）**：`<DATA_DIR>/cards/<card_id>/taste-anchors.md`
    - 存放与该角色卡题材、镜头纪律、核心人物口吻强相关的长期偏好，随角色卡独立 Git 仓库追踪，新开同张卡自动生效。
-3. **角色卡 × 预设特调锚点（模型/预设定向校准）**：`<workspace>/data/cards/<card_id>/taste-by-preset/<preset_id>.md`
+3. **角色卡 × 预设特调锚点（模型/预设定向校准）**：`<DATA_DIR>/cards/<card_id>/taste-by-preset/<preset_id>.md`
    - 存放“同一张角色卡搭配某套特定预设/模型”时的定向纠偏（例如同一张卡用 Gemini 要压煽情、用 Astra 6.3 要放开情绪与直白度），同样随角色卡独立 Git 仓库追踪。
-4. **单剧目专属锚点**：`<workspace>/data/campaigns/<campaign_id>/taste-anchors.md`
+4. **单剧目专属锚点**：`<DATA_DIR>/campaigns/<campaign_id>/taste-anchors.md`
    - 存放仅限当前这一局的临时剧情共识、阶段性节奏约定或特化偏好。
 
 > 当剧目的 `injectTasteAnchors` 开启（默认开启）时，`SessionStart` 与压缩重注会自动按 `全局 → 角色卡 → 角色卡×预设 → 本剧目` 顺序合并加载。
@@ -31,7 +31,7 @@ description: >-
 ## 标准执行步骤
 
 1. **定位目标剧目并摸底（`studio-cli.mjs list` + `rp_inspect_campaign_index`）**：
-   - 若用户未明确指定剧目名/ID，先运行 `node scripts/studio-cli.mjs list`；存在多个剧目时先请用户确认目标剧目，再调用 `rp_inspect_campaign_index({ campaignId })` 获取分段结构、楼层总数、所有带 ⭐ 书签的楼层号与 `starNote` 批注，以及 OOC（`mode: "chat"`）讨论楼层的分布。
+   - 若用户未明确指定剧目名/ID，先运行 `<STUDIO_CLI> list`；存在多个剧目时先请用户确认目标剧目，再调用 `rp_inspect_campaign_index({ campaignId })` 获取分段结构、楼层总数、所有带 ⭐ 书签的楼层号与 `starNote` 批注，以及 OOC（`mode: "chat"`）讨论楼层的分布。
    - 若工作区已有旧版 `taste-anchors.md`，先用 `read_file` 读取，以便增量合并而不是覆盖丢失既有共识。
 
 2. **精准抽样回溯（`rp_recall_floors`）**：
@@ -47,7 +47,7 @@ description: >-
    - **人物与信息差护栏（Character Voice & Boundaries）**：具体描述关键角色的说话节奏、防御反应与不可越界的信息差红线。
 
 4. **确认、落盘与校验**：
-   - 若用户未指定作用域，先展示精炼草案并建议最合适的层级（题材通用建议写入角色卡级 `data/cards/<card_id>/taste-anchors.md`，模型/预设特调建议写入 `data/cards/<card_id>/taste-by-preset/<preset_id>.md`，仅本局有效写入 `data/campaigns/<id>/taste-anchors.md`，跨题材绝对底线写入全局 `data/taste-anchors.md`），确认后再落盘；若写入角色卡目录下，提醒保留 `git -C data/cards/<card_id> diff` 供审阅。
+   - 若用户未指定作用域，先展示精炼草案并建议最合适的层级（题材通用建议写入角色卡级 `<DATA_DIR>/cards/<card_id>/taste-anchors.md`，模型/预设特调建议写入 `<DATA_DIR>/cards/<card_id>/taste-by-preset/<preset_id>.md`，仅本局有效写入 `<DATA_DIR>/campaigns/<id>/taste-anchors.md`，跨题材绝对底线写入全局 `<DATA_DIR>/taste-anchors.md`），确认后再落盘；若写入角色卡目录下，运行 `<STUDIO_CLI> git-diff card <card_id>` 供审阅。
    - 使用 `write_file` / `edit_file` 写入目标路径，完成后调用 `rp_validate_data` 检查工作区数据完整性。
    - 告知用户：新开一条对话后，`SessionStart` 将自动注入最新版 `taste-anchors.md`。
 

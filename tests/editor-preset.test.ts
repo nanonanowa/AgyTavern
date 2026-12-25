@@ -254,4 +254,18 @@ describe('rp-studio-editor Preset Injection & /rp-preset Hook', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('always injects [AgyTavern 工坊运行环境] with resolved studio-cli.mjs and dataDir even on an empty fresh store', async () => {
+    const { tmpRoot, store } = createTempStore();
+    try {
+      const startRes = await runEditorSessionStart({ conversationId: 'conv-fresh-empty' }, tmpRoot);
+      expect(startRes.injectSteps?.length).toBe(1);
+      const envMsg = startRes.injectSteps![0].systemMessage.systemMessage;
+      expect(envMsg).toContain('[AgyTavern 工坊运行环境]');
+      expect(envMsg).toContain('studio-cli.mjs');
+      expect(envMsg).toContain(store.dataDir);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -66,6 +66,7 @@ const { collectAllLoreEntriesAnnotated, scanTriggeredLoreAdvanced } = await impo
 const { getBranchAncestryTurns } = await importDist('branch-engine.js');
 const { validateDataDirectory } = await importDist('data-guard.js');
 const { listAvailableExtensions } = await importDist('extensions.js');
+const { commitAssetRepo, ensureAssetGitRepo, runAssetGit } = await importDist('asset-git.js');
 
 function parseFlags(argv) {
   const positional = [];
@@ -107,6 +108,7 @@ switch (cmd) {
   case 'list': {
     const st = scanStCatalog();
     printJson({
+      studioCliPath: path.resolve(fileURLToPath(import.meta.url)),
       workspaceRoot: store.rootDir,
       dataDir: store.dataDir,
       config: {
@@ -117,6 +119,7 @@ switch (cmd) {
         id: c.id,
         name: c.name,
         dir: path.relative(store.rootDir, store.cardDir(c.id)).split(path.sep).join('/'),
+        absDir: store.cardDir(c.id),
         embeddedLoreCount: c.embeddedLorebook?.length || 0,
         greetingsCount: 1 + (c.alternateGreetings?.length || 0),
         hasCustomCss: Boolean(c.customCss),
@@ -126,12 +129,14 @@ switch (cmd) {
         id: w.id,
         name: w.name,
         dir: path.relative(store.rootDir, store.worldbookDir(w.id)).split(path.sep).join('/'),
+        absDir: store.worldbookDir(w.id),
         entryCount: w.entries.length,
       })),
       presets: store.listPresets().map((p) => ({
         id: p.id,
         name: p.name,
         dir: path.relative(store.rootDir, store.presetDir(p.id)).split(path.sep).join('/'),
+        absDir: store.presetDir(p.id),
         moduleCount: p.modules.length,
         enabledCount: p.modules.filter((m) => m.enabled).length,
         processorFile: p.processorFile || null,
@@ -208,10 +213,21 @@ switch (cmd) {
     // ST OpenAI Preset TOC / Slice
     if (Array.isArray(raw.prompts) && Array.isArray(raw.prompt_order)) {
       const orderEntry =
-        raw.prompt_order.find((o) => o.character_id === 100001) ||
+        raw.prompt_order.find((o) => Number(o.character_id) === 100001) ||
+        raw.prompt_order.find((o) => Number(o.character_id) === 100000) ||
         raw.prompt_order[raw.prompt_order.length - 1];
+      const chatHistoryOrdIdx = (orderEntry?.order || []).findIndex(
+        (o) => o.identifier === 'chatHistory',
+      );
       const orderMap = new Map(
-        (orderEntry?.order || []).map((o, idx) => [o.identifier, { idx, enabled: Boolean(o.enabled) }]),
+        (orderEntry?.order || []).map((o, idx) => [
+          o.identifier,
+          {
+            idx,
+            enabled: Boolean(o.enabled),
+            afterChatHistory: chatHistoryOrdIdx >= 0 && idx > chatHistoryOrdIdx,
+          },
+        ]),
       );
       const regexScripts = Array.isArray(raw.extensions?.regex_scripts)
         ? raw.extensions.regex_scripts
@@ -255,10 +271,12 @@ switch (cmd) {
           marker: Boolean(p.marker),
           inOrder: Boolean(ord),
           orderIdx: ord ? ord.idx : null,
+          afterChatHistory: ord ? ord.afterChatHistory : false,
           enabled: ord ? ord.enabled : false,
           chars: content.length,
           hasEjs: /<%[\s\S]*?%>/.test(content),
           hasStMacros: /\{\{(?!user\}\}|char\}\})[^}]+\}\}/i.test(content),
+          hasSetGetVar: /\{\{(?:setvar|getvar|addvar)::/i.test(content),
           hasCatgodml: /<<<\|catgodml\|/i.test(content),
         };
       });
@@ -273,16 +291,54 @@ switch (cmd) {
       break;
     }
 
+    // Standalone Worldbook JSON inspection
+    const cardData = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.data && typeof raw.data === 'object' ? raw.data : raw;
+    if (
+      ext !== '.png' &&
+      (Array.isArray(raw) ||
+        (raw &&
+          typeof raw === 'object' &&
+          'entries' in raw &&
+          !('first_mes' in cardData) &&
+          !('firstMessage' in cardData) &&
+          !(typeof cardData.description === 'string' && typeof cardData.personality === 'string')))
+    ) {
+      const wb = parseWorldbookFile(filePath);
+      printJson({
+        kind: 'st_worldbook_json',
+        name: wb.name,
+        entryCount: wb.entries.length,
+        constantCount: wb.entries.filter((e) => e.constant).length,
+        enabledCount: wb.entries.filter((e) => e.enabled).length,
+        entries: wb.entries.map((e, index) => ({
+          index,
+          uid: e.uid,
+          comment: e.comment,
+          constant: e.constant,
+          enabled: e.enabled,
+          keys: e.keys,
+          position: e.position,
+          depth: e.depth,
+          chars: e.content.length,
+        })),
+      });
+      break;
+    }
+
     // Character card inspection
-    const cardData = raw.data && typeof raw.data === 'object' ? raw.data : raw;
     const extObj = cardData.extensions && typeof cardData.extensions === 'object' ? cardData.extensions : {};
+    const cardRegexScripts = Array.isArray(extObj.regex_scripts)
+      ? extObj.regex_scripts
+      : Array.isArray(cardData.regex_scripts)
+        ? cardData.regex_scripts
+        : [];
     const bookEntries = Array.isArray(cardData.character_book?.entries)
       ? cardData.character_book.entries
       : cardData.character_book?.entries && typeof cardData.character_book.entries === 'object'
         ? Object.values(cardData.character_book.entries)
         : [];
     if (flags.section === 'regex') {
-      printJson({ regex_scripts: extObj.regex_scripts || [] });
+      printJson({ regex_scripts: cardRegexScripts });
       break;
     }
     if (flags.section === 'extensions') {
@@ -304,6 +360,11 @@ switch (cmd) {
       });
       break;
     }
+    const allGreetingsText = [
+      String(cardData.first_mes || ''),
+      ...(Array.isArray(cardData.alternate_greetings) ? cardData.alternate_greetings.map(String) : []),
+    ].join('\n');
+    const fullCardText = [String(cardData.description || ''), allGreetingsText].join('\n');
     printJson({
       kind: ext === '.png' ? 'st_card_png' : 'st_card_json',
       spec: raw.spec || 'v1/loose',
@@ -314,10 +375,18 @@ switch (cmd) {
       altGreetingsCount: Array.isArray(cardData.alternate_greetings) ? cardData.alternate_greetings.length : 0,
       embeddedLoreCount: bookEntries.length,
       extensionKeys: Object.keys(extObj),
-      regexScriptCount: Array.isArray(extObj.regex_scripts) ? extObj.regex_scripts.length : 0,
-      hasTavernHelper: Boolean(extObj.tavern_helper || extObj.TavernHelper),
-      hasDepthPrompt: Boolean(extObj.depth_prompt),
-      hasHtmlInGreeting: /<(?:div|style|table|details|section)\b/i.test(String(cardData.first_mes || '')),
+      regexScriptCount: cardRegexScripts.length,
+      hasTavernHelper: Boolean(
+        extObj.tavern_helper || extObj.TavernHelper || extObj.TavernHelper_scripts,
+      ),
+      hasDepthPrompt: Boolean(extObj.depth_prompt?.prompt || (typeof extObj.depth_prompt === 'string' && extObj.depth_prompt)),
+      depthPromptPreview:
+        typeof extObj.depth_prompt?.prompt === 'string' && extObj.depth_prompt.prompt.trim()
+          ? extObj.depth_prompt.prompt.trim().slice(0, 200)
+          : null,
+      hasHtmlInGreeting: /<(?:div|style|table|details|section)\b/i.test(allGreetingsText),
+      hasUpdateVariable: /<UpdateVariable>|<StatusPlaceHolderImpl\s*\/?>|<CardStatus\s*\/?>/i.test(allGreetingsText),
+      hasLegacyAngleMacros: /<(?:user|char)>(?![\s\S]*<\/(?:user|char)>)/i.test(fullCardText),
     });
     break;
   }
@@ -347,9 +416,33 @@ switch (cmd) {
       if (ejsMods.length) warnings.push({ type: 'ejs_untranslated', modules: ejsMods });
       if (macroMods.length) warnings.push({ type: 'st_macros_remaining', modules: macroMods });
     } else if (parsed.kind === 'card') {
+      parsed.card.sourcePath = path.resolve(filePath);
       const extKeys = Object.keys(parsed.card.stMeta?.extensions || {});
       if (extKeys.some((k) => /tavern_helper|mvu|regex_scripts|depth_prompt/i.test(k))) {
         warnings.push({ type: 'card_extensions_present', keys: extKeys });
+      }
+      const greetingsBlob = [parsed.card.firstMessage, ...(parsed.card.alternateGreetings || [])].join('\n');
+      if (/<(?:div|style|table|details|section)\b/i.test(greetingsBlob)) {
+        warnings.push({
+          type: 'html_in_greetings',
+          hint: 'Main prose and #0 greeting render pure Markdown only; rewrite HTML cover/status blocks in greetings into clean Markdown.',
+        });
+      }
+      if (/<UpdateVariable>|<StatusPlaceHolderImpl\s*\/?>|<CardStatus\s*\/?>/i.test(greetingsBlob)) {
+        warnings.push({
+          type: 'mvu_tags_in_greetings',
+          hint: 'Strip <UpdateVariable>/<StatusPlaceHolderImpl/> from greetings and migrate state boards to persist:true panels + panelPatches.',
+        });
+      }
+      const htmlGameRegexes = (parsed.card.postRegex || [])
+        .filter((r) => r.target === 'game' && /<(?:div|style|table|details|section|iframe|svg)\b/i.test(r.replacement))
+        .map((r) => r.name || r.pattern.slice(0, 40));
+      if (htmlGameRegexes.length > 0) {
+        warnings.push({
+          type: 'html_post_regex_targets_game',
+          rules: htmlGameRegexes,
+          hint: 'Game prose does not render raw HTML; remove HTML-injecting postRegex from game and move status HUDs into rp_commit_turn.panels.',
+        });
       }
     }
 
@@ -391,12 +484,27 @@ switch (cmd) {
     };
     if (kind === 'card') {
       const saved = store.saveCard(raw, saveOpts);
+      const explicitAvatar = typeof flags.avatar === 'string' ? path.resolve(flags.avatar) : '';
+      const inferredPng =
+        !explicitAvatar &&
+        typeof raw.sourcePath === 'string' &&
+        raw.sourcePath.toLowerCase().endsWith('.png')
+          ? path.resolve(raw.sourcePath)
+          : '';
+      const avatarSrc = explicitAvatar || (!store.resolveCardAvatarFilePath(saved) ? inferredPng : '');
+      let avatarSaved = false;
+      if (avatarSrc && fs.existsSync(avatarSrc) && fs.statSync(avatarSrc).isFile()) {
+        store.saveCardAvatar(saved.id, fs.readFileSync(avatarSrc), saveOpts);
+        avatarSaved = true;
+      }
       printJson({
         ok: true,
         kind,
         id: saved.id,
         name: saved.name,
+        avatarSaved,
         dir: path.relative(store.rootDir, store.cardDir(saved.id)).split(path.sep).join('/'),
+        absDir: store.cardDir(saved.id),
       });
     } else if (kind === 'worldbook') {
       const saved = store.saveWorldbook(raw, saveOpts);
@@ -407,6 +515,7 @@ switch (cmd) {
         name: saved.name,
         entryCount: saved.entries.length,
         dir: path.relative(store.rootDir, store.worldbookDir(saved.id)).split(path.sep).join('/'),
+        absDir: store.worldbookDir(saved.id),
       });
     } else if (kind === 'preset') {
       const fallbackName = path.basename(jsonFile, path.extname(jsonFile));
@@ -436,6 +545,7 @@ switch (cmd) {
           : {}),
         warnings: [...normalized.warnings, ...savedRes.warnings],
         dir: path.relative(store.rootDir, store.presetDir(saved.id)).split(path.sep).join('/'),
+        absDir: store.presetDir(saved.id),
       });
     } else if (kind === 'bundle') {
       const res = importCampaignBundle(store, raw);
@@ -485,8 +595,8 @@ switch (cmd) {
         userPersona: '',
         mode: 'theater',
         arcNumber: 1,
-        keepTailTurns: 10,
-        warnTokenK: 110,
+        keepTailTurns: 5,
+        warnTokenK: 300,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         compactionCount: 0,
@@ -656,11 +766,50 @@ switch (cmd) {
     break;
   }
 
+  case 'git-status':
+  case 'git-diff':
+  case 'git-commit':
+  case 'git-rollback': {
+    const kind = positional[1];
+    const id = positional[2];
+    if (!kind || !id || !['card', 'worldbook', 'preset'].includes(kind)) {
+      console.error(`Usage: ${cmd} <card|worldbook|preset> <id> [-m "commit message"]`);
+      process.exit(1);
+    }
+    const dir =
+      kind === 'card'
+        ? store.cardDir(id)
+        : kind === 'worldbook'
+          ? store.worldbookDir(id)
+          : store.presetDir(id);
+    if (!fs.existsSync(dir)) {
+      console.error(`Asset directory not found: ${dir}`);
+      process.exit(1);
+    }
+    ensureAssetGitRepo(dir, `init: ${kind} "${id}"`);
+    if (cmd === 'git-status') {
+      process.stdout.write(runAssetGit(dir, ['status', '--short']));
+    } else if (cmd === 'git-diff') {
+      process.stdout.write(runAssetGit(dir, ['diff']));
+    } else if (cmd === 'git-commit') {
+      const msg =
+        (typeof flags.m === 'string' && flags.m.trim()) ||
+        (typeof flags.message === 'string' && flags.message.trim()) ||
+        `update: ${kind} "${id}"`;
+      printJson(commitAssetRepo(dir, msg));
+    } else if (cmd === 'git-rollback') {
+      runAssetGit(dir, ['checkout', '--', '.']);
+      runAssetGit(dir, ['clean', '-fd']);
+      printJson({ ok: true, kind, id, absDir: dir, rolledBack: true });
+    }
+    break;
+  }
+
   default:
     console.log(
       [
         'AgyTavern Studio CLI',
-        'Commands: list | inspect-st | scaffold | save | test-preset | test-lore | export | validate',
+        'Commands: list | inspect-st | scaffold | save | test-preset | test-lore | export | validate | git-status | git-diff | git-commit | git-rollback',
       ].join('\n'),
     );
 }

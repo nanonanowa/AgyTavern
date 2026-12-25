@@ -1571,7 +1571,7 @@ async function handleTool(req: CallToolRequest) {
               ...(revisionNumber ? { revisionNumber } : {}),
               outputMode,
               estimatedArcTokens,
-              warnTokenK: camp.warnTokenK || 110,
+              warnTokenK: camp.warnTokenK || 300,
               cacheHitRatePct: liveTel?.cacheHitRatePct ?? null,
               totalUserTurns: liveTel?.totalUserTurns ?? liveTurns.length + 1,
               showCommentByDefault: cfg.showCommentByDefault,

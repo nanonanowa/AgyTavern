@@ -44,6 +44,14 @@ for (const sub of ['ui', 'hooks', 'shared', 'core']) {
   }
 }
 
+// 2b. Bundle `scripts/studio-cli.mjs` inside the installed global plugin so `rp-studio-editor`
+//     can always execute it from any user workspace (even outside the AgyTavern directory).
+fs.mkdirSync(path.join(targetDir, 'scripts'), { recursive: true });
+fs.copyFileSync(
+  path.join(repoRoot, 'scripts', 'studio-cli.mjs'),
+  path.join(targetDir, 'scripts', 'studio-cli.mjs'),
+);
+
 const commonBanner = [
   "import { createRequire as __agyCreateRequire } from 'node:module';",
   'const require = __agyCreateRequire(import.meta.url);',

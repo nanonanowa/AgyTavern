@@ -297,7 +297,7 @@ class SidecarTransport implements HostTransport {
 
 class McpAppTransport implements HostTransport {
   readonly mode = 'mcp-app' as const;
-  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: '0.3.1' }, {}, { autoResize: false });
+  private readonly app = new LiteMcpApp({ name: 'AgyTavern', version: '0.3.2' }, {}, { autoResize: false });
   private readonly listeners = new Set<(res: McpToolResult) => void>();
   private hasNativeMessageCap = false;
 
