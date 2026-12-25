@@ -133,8 +133,8 @@ function appendPendingRolls(
 }
 
 const DICE_EXTENSION_PROMPT = [
-  '## 🎲 扩展规则：安科 / 跑团真随机骰子（`dice`）',
-  '本剧目已挂载真随机骰子扩展。凡是需要随机裁决、安科选项表、数值判定或技能检定时，**严禁自行口头编造点数**，必须调用 `rp_ext_call` 工具获取真实点数后再按结果续写剧情：',
+  '## 🎲 扩展规则：安科 / 跑团骰子（`dice`）',
+  '本剧目已挂载骰子扩展。凡是需要随机裁决、安科选项表、数值判定或技能检定时，**严禁自行口头编造点数**，必须调用 `rp_ext_call` 获取点数后再按结果续写剧情：',
   '',
   '### 1. 工具调用方式（`rp_ext_call`）',
   '- 单次掷骰：`rp_ext_call({ extension: "dice", action: "roll", args: { expr: "1d10", reason: "推开门看到谁", options: ["1-3 青梅竹马", "4-6 神秘商人", "7-8 巡逻卫兵", "9 空房间", "10 大成功/大失败"] } })`',
@@ -142,21 +142,21 @@ const DICE_EXTENSION_PROMPT = [
   '- 查看最近骰点记录：`rp_ext_call({ extension: "dice", action: "history" })`',
   '',
   '### 2. 支持的三类玩法',
-  '- **安科（Anko）**：先清晰列出选项表（可带区间前缀如 `1-3`、`4-6`、`10 大成功/大失败`），再传 `options` 调用 `dice.roll`；若命中 `10`（大成功/大失败位），可紧接着补掷一次 `{ expr: "1d2", reason: "大成功/大失败判定" }`（`1=大成功，2=大失败`）。必须严格服从真实骰点结果，哪怕走向出人意料也绝不暗改点数！',
+  '- **安科（Anko）**：先清晰列出选项表（可带区间前缀如 `1-3`、`4-6`、`10 大成功/大失败`），再传 `options` 调用 `dice.roll`；若命中 `10`（大成功/大失败位），可紧接着补掷一次 `{ expr: "1d2", reason: "大成功/大失败判定" }`（`1=大成功，2=大失败`）。必须严格服从骰点结果，哪怕走向出人意料也绝不暗改点数！',
   '- **COC 7 版**：支持 `1d100<=目标值`（自动判定大成功 / 极难 / 困难 / 常规 / 失败 / 大失败）与奖惩骰（`1d100b1<=65` / `1d100p1<=65`，或参数 `bonusDice` / `penaltyDice`）。',
   '- **D&D 5e**：支持 `1d20+加值>=DC`、优劣势（`2d20kh1` / `2d20kl1` 或参数 `advantage: true` / `disadvantage: true`）以及自然 20 / 自然 1 判定；亦支持 `4d6kh3`、`3d6+2`、`1d8+1d4` 等任意复合骰式；暗骰可传 `secret: true`。',
   '',
   '### 3. 玩家手动掷骰',
-  '- 玩家可随时在输入框发 `/r 1d100`、`/r 1d100<=65 我试着撬门` 或 `/r anko 选项A | 选项B | 选项C`；当本轮注入了 `[本轮玩家真随机骰点结果]` 时，直接以该真实点数为准续写，无需重复掷骰。',
+  '- 玩家可随时在输入框发 `/r 1d100`、`/r 1d100<=65 我试着撬门` 或 `/r anko 选项A | 选项B | 选项C`；当本轮注入了 `[本轮玩家骰点结果]` 时，直接以该点数为准续写，无需重复掷骰。',
   '- 本轮所有明骰会在 `rp_commit_turn` 提交时自动汇总为折叠的 `🎲 本轮骰点记录` 面板供玩家核验。',
 ].join('\n');
 
 const DICE_MANIFEST: AgyExtensionManifest = {
   id: 'dice',
-  name: '安科与跑团真随机骰子',
+  name: '安科与跑团骰子',
   version: '1.0.0',
   description:
-    '真随机掷骰，支持安科选项表（含大成功/大失败补掷）、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、/r 手动掷骰，并在楼层中附上骰点记录。',
+    '支持安科选项表（含大成功/大失败补掷）、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、/r 手动掷骰，并在楼层中附上骰点记录。',
   icon: '🎲',
   builtin: true,
   slashCommands: [
@@ -241,7 +241,7 @@ const DICE_MODULE: AgyExtensionModule = {
         return {
           terminate: true,
           userMarkdown: mdLines.join('\n'),
-          systemMessage: `[玩家本地真随机掷骰已记录，暂不推进剧情；若用户下一轮引用本次点数请以此为准] ${res.summaryLine}`,
+          systemMessage: `[玩家本地掷骰已记录，暂不推进剧情；若用户下一轮引用本次点数请以此为准] ${res.summaryLine}`,
           varsPatch,
         };
       }
@@ -250,7 +250,7 @@ const DICE_MODULE: AgyExtensionModule = {
       return {
         terminate: false,
         userMarkdown: `> 🎲 ${res.summaryLine}`,
-        systemMessage: `[本轮玩家真随机骰点结果]\n${res.summaryLine}\n请严格依据上述真实骰点与判定等级推进本轮剧情，不要重新掷同一个检定，也不要篡改点数。`,
+        systemMessage: `[本轮玩家骰点结果]\n${res.summaryLine}\n请严格依据上述骰点与判定等级推进本轮剧情，不要重新掷同一个检定，也不要篡改点数。`,
         varsPatch,
       };
     } catch (err) {
@@ -308,7 +308,7 @@ const DICE_MODULE: AgyExtensionModule = {
       }
       return {
         text: [
-          `🎲 **最近 ${combined.length} 条真随机骰点记录**：`,
+          `🎲 **最近 ${combined.length} 条骰点记录**：`,
           ...combined.map((r, idx) => `${idx + 1}. ${r.summaryLine}`),
         ].join('\n'),
         data: combined,

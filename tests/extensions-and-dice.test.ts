@@ -134,7 +134,7 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
         tmpRoot,
       );
       const plainStartText = plainStart.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
-      expect(plainStartText).not.toContain('安科 / 跑团真随机骰子');
+      expect(plainStartText).not.toContain('安科 / 跑团骰子');
 
       const unmountedCall = await invokeExtensionAction({
         store,
@@ -160,13 +160,13 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
         tmpRoot,
       );
       const startText = startOut.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
-      expect(startText).toContain('安科 / 跑团真随机骰子');
+      expect(startText).toContain('安科 / 跑团骰子');
       expect(startText).toContain('rp_ext_call');
       const startCardMd = String(
         startOut.injectSteps!.find((s) => s.systemMessage.metadata?.user_markdown)?.systemMessage.metadata
           ?.user_markdown || '',
       );
-      expect(startCardMd).toContain('扩展：🎲安科与跑团真随机骰子');
+      expect(startCardMd).toContain('扩展：🎲安科与跑团骰子');
 
       const branch = store.getActiveBranch(ankoCamp.id)!;
 
@@ -177,7 +177,7 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
       );
       expect(localRoll.terminationBehavior).toBe('terminate');
       expect(String(localRoll.injectSteps?.[0].systemMessage.metadata?.user_markdown || '')).toContain('🎲');
-      expect(localRoll.injectSteps?.[0].systemMessage.systemMessage).toContain('玩家本地真随机掷骰已记录');
+      expect(localRoll.injectSteps?.[0].systemMessage.systemMessage).toContain('玩家本地掷骰已记录');
 
       // 4. `/r 1d100<=65 我试着撬开铁门` injects result AND proceeds to AI (`terminationBehavior: ''`)
       const actionRoll = await runPreInvocation(
@@ -186,7 +186,7 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
       );
       expect(actionRoll.terminationBehavior).toBe('');
       const actionSys = actionRoll.injectSteps!.map((s) => s.systemMessage.systemMessage).join('\n');
-      expect(actionSys).toContain('本轮玩家真随机骰点结果');
+      expect(actionSys).toContain('本轮玩家骰点结果');
       expect(actionSys).toContain('1d100<=65');
 
       // 5. AI invokes `dice.roll` batch (including 1 secret roll) via invokeExtensionAction
