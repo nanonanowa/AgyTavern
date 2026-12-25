@@ -3,7 +3,7 @@ export interface ToastMsg {
   kind: 'info' | 'ok' | 'error';
 }
 
-export const UI_CLIENT_VERSION = '0.3.2';
+export const UI_CLIENT_VERSION = '0.3.3';
 
 export type TabKey = 'reader' | 'campaigns' | 'worldbooks' | 'persona' | 'presets' | 'settings';
 export type SettingsSubTab = 'general' | 'extensions' | 'cg' | 'appearance' | 'io';

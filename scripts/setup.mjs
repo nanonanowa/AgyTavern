@@ -76,7 +76,7 @@ function getBundleVersion() {
   } catch {
     // ignore
   }
-  return '0.3.2';
+  return '0.3.3';
 }
 
 async function loadHostThemeHelper() {

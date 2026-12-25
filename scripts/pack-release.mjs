@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-const version = pkg.version || '0.3.2';
+const version = pkg.version || '0.3.3';
 
 const pluginDist = path.join(repoRoot, '.plugin-dist', 'agy-tavern');
 if (!fs.existsSync(path.join(pluginDist, 'plugin.json'))) {
