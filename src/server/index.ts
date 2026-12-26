@@ -22,9 +22,12 @@ import {
 } from '../shared/codex-session.js';
 import { TavernStore } from '../shared/storage.js';
 import {
-  collectAllLoreEntries,
   estimateArcContextTokens,
 } from '../shared/prompt-engine.js';
+import {
+  collectAllLoreEntriesAnnotated,
+  searchLoreEntriesHybrid,
+} from '../shared/lore-engine.js';
 import {
   extractLatestTurnFromTranscript,
   extractOocExcerptsFromTranscript,
@@ -731,13 +734,40 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'rp_search_lore',
-      description: 'Search the active character card and attached worldbooks for specific lore entries.',
+      description:
+        'Search, browse TOC, or read single/batch full text of active character card and attached worldbook entries using CJK-aware BM25 ranking and intra-entry `charOffset` continuation.',
       inputSchema: {
         type: 'object',
-        required: ['query'],
         properties: {
-          query: { type: 'string', description: 'Keyword to match against lorebook titles, keys, or content.' },
-          limit: { type: 'number', description: 'Max entries to return (default 8).' },
+          mode: {
+            type: 'string',
+            enum: ['search', 'toc', 'entry'],
+            description: '"search" (default BM25 hybrid), "toc" (compact paginated directory), or "entry" (read single/batch entries verbatim with charOffset).',
+          },
+          query: { type: 'string', description: 'Keyword/phrase (supports space-separated multi-term queries) for BM25 search or TOC filtering.' },
+          entryKey: {
+            type: 'string',
+            description: 'Exact entry key (e.g. "wb:id:uid" or "card:id:uid") or comment/uid when mode is "entry".',
+          },
+          entryKeys: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Batch read multiple worldbook entries by key/uid/title in a single call.',
+          },
+          limit: { type: 'number', description: 'Max entries to return (default 8 for search, 20 for toc).' },
+          offset: { type: 'number', description: 'Zero-based entry pagination offset (default 0).' },
+          charOffset: {
+            type: 'number',
+            description: 'Character offset for continuing a long (>3400 char) worldbook entry.',
+          },
+          summaryOnly: {
+            type: 'boolean',
+            description: 'When true, return compact 1-line summaries instead of full entry contents.',
+          },
+          maxChars: {
+            type: 'number',
+            description: `Strict output character budget (default & hard cap ${MAX_SAFE_MCP_RECALL_CHARS}).`,
+          },
           campaignId: {
             type: 'string',
             description: 'Optional target campaign ID (required for rp-studio-editor inspecting a specific campaign).',
@@ -1703,30 +1733,34 @@ async function handleTool(req: CallToolRequest) {
         const wbs = camp.activeWorldbookIds
           .map((id) => store.getWorldbook(id))
           .filter((w): w is NonNullable<typeof w> => w !== null);
-        const all = collectAllLoreEntries(card, wbs);
-        const q = String(args.query || '').trim().toLowerCase();
-        const limit = Math.max(1, Math.min(15, Number(args.limit) || 8));
+        const all = collectAllLoreEntriesAnnotated(card, wbs);
+        const rawMode = typeof args.mode === 'string' ? args.mode.trim() : '';
+        const mode = rawMode === 'toc' || rawMode === 'entry' || rawMode === 'search' ? rawMode : undefined;
+        const query = typeof args.query === 'string' ? args.query.trim() : '';
+        const entryKey = typeof args.entryKey === 'string' ? args.entryKey.trim() : '';
+        const entryKeys = Array.isArray(args.entryKeys)
+          ? args.entryKeys.map((k) => String(k || '').trim()).filter(Boolean)
+          : undefined;
+        const rawLimit = toFiniteNumber(args.limit);
+        const rawOffset = toFiniteNumber(args.offset);
+        const rawCharOffset = toFiniteNumber(args.charOffset);
+        const rawMaxChars = toFiniteNumber(args.maxChars);
 
-        const hits = all
-          .filter((item) => {
-            const hay = `${item.entry.comment}\n${item.entry.keys.join(' ')}\n${item.entry.content}`.toLowerCase();
-            return hay.includes(q);
-          })
-          .slice(0, limit);
-
-        if (hits.length === 0) {
-          return { content: [{ type: 'text', text: `未找到包含「${args.query}」的世界书词条。` }] };
-        }
-        let text = hits
-          .map(
-            (h) =>
-              `### ${h.entry.comment} (keys: ${h.entry.keys.join(', ') || '常驻'})\n${h.entry.content}`,
-          )
-          .join('\n\n---\n\n');
-        if (text.length > MAX_SAFE_MCP_RECALL_CHARS) {
-          text = text.slice(0, MAX_SAFE_MCP_RECALL_CHARS - 36) + '\n…[结果较长，请缩小关键词范围重试]';
-        }
-        return { content: [{ type: 'text', text }] };
+        const res = searchLoreEntriesHybrid(all, {
+          ...(mode ? { mode } : {}),
+          ...(query ? { query } : {}),
+          ...(entryKey ? { entryKey } : {}),
+          ...(entryKeys && entryKeys.length > 0 ? { entryKeys } : {}),
+          ...(rawLimit !== undefined ? { limit: Math.floor(rawLimit) } : {}),
+          ...(rawOffset !== undefined ? { offset: Math.floor(rawOffset) } : {}),
+          ...(rawCharOffset !== undefined ? { charOffset: Math.floor(rawCharOffset) } : {}),
+          summaryOnly: args.summaryOnly === true,
+          maxChars:
+            rawMaxChars !== undefined
+              ? Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(rawMaxChars)))
+              : MAX_SAFE_MCP_RECALL_CHARS,
+        });
+        return { content: [{ type: 'text', text: res.formattedText }] };
       }
 
       case 'rp_ext_call': {
