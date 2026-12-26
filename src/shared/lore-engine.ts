@@ -639,8 +639,18 @@ export function searchLoreEntriesHybrid(
     }
 
     const slice = pool.slice(offset, offset + limit);
-    const lines: string[] = [`### 📚 世界书目录（共 ${pool.length} 条，当前第 ${offset + 1}–${offset + slice.length} 条）`];
-    let used = lines[0].length;
+    if (slice.length === 0) {
+      return {
+        totalMatched: pool.length,
+        offset,
+        hasMore: false,
+        formattedText: `世界书目录共 ${pool.length} 条，当前偏移量 offset=${offset} 已超出范围（可传 \`mode: "toc", offset: 0\` 从头浏览）。`,
+      };
+    }
+
+    const headerPlaceholder = `### 📚 世界书目录（共 ${pool.length} 条，当前第 ${offset + 1}–${offset + slice.length} 条）`;
+    const entryLines: string[] = [];
+    let used = headerPlaceholder.length;
     let shown = 0;
     const footerReserve = 110;
 
@@ -651,10 +661,15 @@ export function searchLoreEntriesHybrid(
       const brief = summarizeLoreContent(item.entry.content, 48);
       const line = `- \`${item.key}\` **${item.entry.comment || item.entry.uid}** [${kind} · ${estK}k tok${keysStr ? ` · ${keysStr}` : ''}] — ${brief}`;
       if (used + 1 + line.length + footerReserve > maxChars && shown > 0) break;
-      lines.push(line);
+      entryLines.push(line);
       used += 1 + line.length;
       shown += 1;
     }
+
+    const lines: string[] = [
+      `### 📚 世界书目录（共 ${pool.length} 条，当前第 ${offset + 1}–${offset + shown} 条）`,
+      ...entryLines,
+    ];
 
     const hasMore = offset + shown < pool.length;
     const nextOffset = hasMore ? offset + shown : undefined;

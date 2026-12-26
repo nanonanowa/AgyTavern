@@ -910,10 +910,22 @@ describe('prompt-engine: tasteAnchors, constantRecords & buildPreInvocationTail'
     expect(batch.formattedText).toContain('心灵魔法规制法案');
     expect(batch.formattedText).toContain('可证明数学安全底座');
 
-    // 4. TOC mode & zero-hit helpful fallback suggestions
+    // 4. TOC mode (including maxChars-truncated range header & out-of-range offset) & zero-hit fallback suggestions
     const toc = searchLoreEntriesHybrid(all, { mode: 'toc', limit: 2 });
     expect(toc.totalMatched).toBe(3);
     expect(toc.hasMore).toBe(true);
+    expect(toc.formattedText).toContain('当前第 1–2 条');
+
+    const tocTight = searchLoreEntriesHybrid(all, { mode: 'toc', limit: 10, maxChars: 240 });
+    expect(tocTight.totalMatched).toBe(3);
+    expect(tocTight.hasMore).toBe(true);
+    expect(tocTight.nextOffset).toBe(1);
+    expect(tocTight.formattedText).toContain('当前第 1–1 条');
+
+    const tocOob = searchLoreEntriesHybrid(all, { mode: 'toc', offset: 10 });
+    expect(tocOob.totalMatched).toBe(3);
+    expect(tocOob.hasMore).toBe(false);
+    expect(tocOob.formattedText).toContain('offset=10 已超出范围');
 
     const miss = searchLoreEntriesHybrid(all, { query: '完全不存在的词XYZ' });
     expect(miss.totalMatched).toBe(0);

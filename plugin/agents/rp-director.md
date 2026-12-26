@@ -61,5 +61,5 @@ tools: []
    - `rp_commit_turn`: 提交本楼元数据并渲染内联选项/状态底栏（支持 `amend` / `amendAfterAnchor` 修订上一楼）
    - `rp_list_sessions`: 列出当前剧目或全部剧目各分支对应的历史对话直跳链接（`/sessions`）
    - `rp_recall_floors`: 查询已归档原楼层与历史 OOC 记录；支持**多段楼层坐标**（如 `floors: [[17,19], 42]` 或 `fromFloor`/`toFloor`）、**关键词检索**（`query`）、`mode: "chat"` 查 OOC、`summaryOnly: true` 紧凑概览与 `offset` 分页（单次返回有长度上限）
-   - `rp_search_lore`: 检索角色卡内嵌与挂载世界书词条，参数 `{ "query": string, "limit"?: number }`
+   - `rp_search_lore`: 检索、浏览目录或精读角色卡内嵌与挂载世界书词条；支持 `mode: "search"`（默认，CJK 感知 BM25 混合检索，支持多词 `query`、`summaryOnly`、`offset` 分页）、`mode: "toc"`（分页目录）与 `mode: "entry"`（按 `entryKey` / `entryKeys` 原样单条或批量精读，长词条支持 `charOffset` 分段续读）
    - `rp_ext_call`: 调用当前剧目已挂载扩展的动作（例如启用 `dice` 扩展时用 `{ "extension": "dice", "action": "roll", "args": { ... } }` 执行安科/跑团掷骰；省略参数可查看已挂载扩展列表）

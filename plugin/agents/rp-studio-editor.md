@@ -84,7 +84,7 @@ tools:
 - `rp_inspect_campaign_index`：剧目概览（分段、⭐ 收藏楼层、OOC 分布与数据告警）。
 - `rp_list_sessions`：查看全部分支与 `conversation://` 直跳链接。
 - `rp_recall_floors`：回溯历史原楼层与历史 `/ooc` 讨论（支持 `summaryOnly: true` 与 `offset` 分页）。
-- `rp_search_lore`：检索角色卡内嵌与挂载世界书词条。
+- `rp_search_lore`：检索、浏览目录（`mode: "toc"`）或精读（`mode: "entry"`、`entryKey`/`entryKeys`/`charOffset`）角色卡内嵌与挂载世界书词条。
 - `rp_read_reference`：查阅 `<DATA_DIR>/references/` 下参考小说与设定集。
 - `rp_validate_data`：批量改动 `<DATA_DIR>` 前后自检。
 
