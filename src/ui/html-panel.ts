@@ -79,6 +79,13 @@ const SHADOW_PANEL_BASE_CSS = `
   }
   summary { cursor: pointer; font-weight: 600; color: var(--accent, #d9a86c); }
   progress, meter { accent-color: var(--accent, #d9a86c); }
+  ::highlight(agy-search-hit) {
+    background-color: color-mix(in srgb, var(--accent, #d9a86c) 28%, rgba(255, 213, 79, 0.32));
+  }
+  ::highlight(agy-search-active) {
+    background-color: var(--accent, #d9a86c);
+    color: var(--accent-contrast, #1c1610);
+  }
   mark.rp-search-hit {
     background: color-mix(in srgb, var(--accent, #d9a86c) 28%, rgba(255, 213, 79, 0.25));
     color: inherit;

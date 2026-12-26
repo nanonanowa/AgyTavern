@@ -1,6 +1,5 @@
 import React, {
   useCallback,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -10,9 +9,9 @@ import React, {
 import { createRoot } from 'react-dom/client';
 import { createHostTransport, type HostTransport } from './host-transport';
 import './styles.css';
-import { HighlightText, RichPanelContent, RpMarkdown } from './markdown';
+import { RichPanelContent, RpMarkdown } from './markdown';
 import { applyLayeredCustomCssToDocument } from './html-panel';
-import { collectRenderedSearchHits, type ReaderSearchHitInfo } from './reader-search';
+import { ReaderSearchBar, type ReaderSearchBarHandle } from './ReaderSearchBar';
 import { SetupTab } from './SetupTab';
 import { HelpModal } from './HelpModal';
 import {
@@ -64,11 +63,10 @@ function AgyTavernApp() {
   const railDotElsRef = useRef<Record<string, HTMLButtonElement | null>>({});
   const readerEndRef = useRef<HTMLDivElement | null>(null);
   const stickyDockRef = useRef<HTMLDivElement | null>(null);
-  const readerSearchInputRef = useRef<HTMLInputElement | null>(null);
-  const searchHitElsRef = useRef<HTMLElement[]>([]);
-  const searchHitRowElsRef = useRef<Record<number, HTMLButtonElement | null>>({});
+  const readerSearchBarRef = useRef<ReaderSearchBarHandle | null>(null);
   const typographyPopoverRef = useRef<HTMLDivElement | null>(null);
   const lorePopoverRef = useRef<HTMLDivElement | null>(null);
+  const quickActionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const prevFloorCtxRef = useRef({ campId: '', timelineId: '', count: 0, lastId: '' });
   const didInitialBottomScrollRef = useRef('');
   const floorRailRef = useRef<HTMLElement | null>(null);
@@ -139,18 +137,13 @@ function AgyTavernApp() {
   // Reader polish state
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [lorePopoverOpen, setLorePopoverOpen] = useState(false);
+  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
   const [editingPopoverVars, setEditingPopoverVars] = useState<string | null>(null);
   const [popoverVarsErr, setPopoverVarsErr] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-  const [readerSearch, setReaderSearch] = useState('');
   const [readerStarredOnly, setReaderStarredOnly] = useState(false);
-  const [searchHits, setSearchHits] = useState<ReaderSearchHitInfo[]>([]);
-  const [activeSearchHitIdx, setActiveSearchHitIdx] = useState(0);
-  const [searchHitListOpen, setSearchHitListOpen] = useState(true);
-  const [searchScrollTick, setSearchScrollTick] = useState(0);
-  const prevHighlightQueryRef = useRef('');
   const [loadedFullPriorTurns, setLoadedFullPriorTurns] = useState<{
     key: string;
     turns: StudioState['priorArcTurns'];
@@ -196,9 +189,9 @@ function AgyTavernApp() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Close Aa / Lore popovers on outside click or Escape
+  // Close Aa / Lore / QuickActions popovers on outside click or Escape
   useEffect(() => {
-    if (!typographyOpen && !lorePopoverOpen) return;
+    if (!typographyOpen && !lorePopoverOpen && !quickActionsOpen) return;
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (typographyOpen && typographyPopoverRef.current && !typographyPopoverRef.current.contains(target)) {
@@ -207,11 +200,19 @@ function AgyTavernApp() {
       if (lorePopoverOpen && lorePopoverRef.current && !lorePopoverRef.current.contains(target)) {
         setLorePopoverOpen(false);
       }
+      if (
+        quickActionsOpen &&
+        quickActionsPopoverRef.current &&
+        !quickActionsPopoverRef.current.contains(target)
+      ) {
+        setQuickActionsOpen(false);
+      }
     };
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setTypographyOpen(false);
         setLorePopoverOpen(false);
+        setQuickActionsOpen(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -220,11 +221,11 @@ function AgyTavernApp() {
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onEsc);
     };
-  }, [typographyOpen, lorePopoverOpen]);
+  }, [typographyOpen, lorePopoverOpen, quickActionsOpen]);
 
-  // Clamp Aa / Lore popovers horizontally inside the visible pane so narrow wrapped toolbars never clip left/right
+  // Clamp Aa / Lore / QuickActions popovers horizontally inside the visible pane so narrow wrapped toolbars never clip left/right
   useLayoutEffect(() => {
-    if (!typographyOpen && !lorePopoverOpen) return;
+    if (!typographyOpen && !lorePopoverOpen && !quickActionsOpen) return;
 
     const clampPopover = (anchorEl: HTMLDivElement | null, selector: string, idealWidth: number) => {
       if (!anchorEl) return;
@@ -252,6 +253,7 @@ function AgyTavernApp() {
     };
 
     const updatePositions = () => {
+      if (quickActionsOpen) clampPopover(quickActionsPopoverRef.current, '.quick-actions-popover', 300);
       if (lorePopoverOpen) clampPopover(lorePopoverRef.current, '.lore-vars-popover', 320);
       if (typographyOpen) clampPopover(typographyPopoverRef.current, '.typography-popover', 268);
     };
@@ -267,7 +269,7 @@ function AgyTavernApp() {
       window.removeEventListener('resize', updatePositions);
       ro?.disconnect();
     };
-  }, [typographyOpen, lorePopoverOpen]);
+  }, [typographyOpen, lorePopoverOpen, quickActionsOpen]);
 
   const requestConfirm = useCallback(
     (key: string, onConfirmed: () => void) => {
@@ -827,7 +829,7 @@ function AgyTavernApp() {
     if (didInitialBottomScrollRef.current === ctxKey) return;
     didInitialBottomScrollRef.current = ctxKey;
 
-    if (totalTurns === 0 || readerSearch.trim() || readerStarredOnly) {
+    if (totalTurns === 0 || readerStarredOnly) {
       mainScrollRef.current?.scrollTo({ top: 0, behavior: 'auto' });
       setShowScrollToBottom(false);
       return;
@@ -854,7 +856,6 @@ function AgyTavernApp() {
     state?.activeTimelineId,
     state?.currentArcTurns?.length,
     state?.priorArcTurns?.length,
-    readerSearch,
     readerStarredOnly,
   ]);
 
@@ -873,11 +874,11 @@ function AgyTavernApp() {
       setUnreadFloorNum(null);
       setEditingNoteTurnId(null);
       setLorePopoverOpen(false);
+      setQuickActionsOpen(false);
       if (campId !== prev.campId) {
-        if (readerSearch || readerStarredOnly) {
+        if (readerStarredOnly) {
           didInitialBottomScrollRef.current = '';
         }
-        setReaderSearch('');
         setReaderStarredOnly(false);
         setSearchOpen(false);
         setCollapsedPriorArcs({});
@@ -1332,6 +1333,7 @@ function AgyTavernApp() {
 
   const fontSize = state?.config?.fontSizePx || 15;
   const lineHeight = state?.config?.lineHeight || 1.8;
+  const proseStyle = useMemo(() => ({ fontSize, lineHeight }), [fontSize, lineHeight]);
   const readerWidthPx = state?.config?.readerWidthPx || 760;
   const showCommentByDefault = state?.config?.showCommentByDefault !== false;
   const showStatusBadge = state?.config?.showStatusBadge !== false;
@@ -1369,44 +1371,56 @@ function AgyTavernApp() {
     () => allReaderTurns.filter((t) => t.starred).length,
     [allReaderTurns],
   );
-  const deferredReaderSearch = useDeferredValue(readerSearch);
-  const activeHighlightQuery = deferredReaderSearch.trim();
-  const readerQuery = activeHighlightQuery.toLowerCase();
-  const isReaderFiltered = Boolean(readerQuery || readerStarredOnly);
+  const isReaderFiltered = readerStarredOnly;
 
   const filteredTurns = useMemo(() => {
-    if (!isReaderFiltered) return allReaderTurns;
-    return allReaderTurns.filter((t) => {
-      if (readerStarredOnly && !t.starred) return false;
-      if (!readerQuery) return true;
-      const hay = [
-        `#${t.floor}`,
-        t.arc > 1 ? `第${t.arc}段` : '',
-        t.userMessage,
-        t.game,
-        t.comment,
-        t.starNote || '',
-        t.status?.timeOfDay || '',
-        t.status?.location || '',
-        t.status?.mood || '',
-        t.status?.outfit || '',
-        t.status?.summary || '',
-        ...Object.entries(t.tags || {}).map(([k, v]) => `${k}：${v}`),
-        ...(t.panels || []).map((p) => `${p.title}\n${p.content}`),
-      ]
-        .join('\n')
-        .toLowerCase();
-      return hay.includes(readerQuery);
-    });
-  }, [allReaderTurns, isReaderFiltered, readerStarredOnly, readerQuery]);
+    if (!readerStarredOnly) return allReaderTurns;
+    return allReaderTurns.filter((t) => Boolean(t.starred));
+  }, [allReaderTurns, readerStarredOnly]);
 
-  const showOpeningCard = Boolean(
-    camp &&
-      greetingText &&
-      !readerStarredOnly &&
-      (!readerQuery ||
-        `${state?.activeCard?.name || ''}\n${greetingText}`.toLowerCase().includes(readerQuery)),
-  );
+  const showOpeningCard = Boolean(camp && greetingText && !readerStarredOnly);
+
+  const searchContentVersion = useMemo(() => {
+    const revSig = Object.entries(floorRevIdx)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}:${v}`)
+      .join(',');
+    const unfoldSig = Object.keys(unfoldedFloors)
+      .filter((k) => unfoldedFloors[Number(k)])
+      .sort()
+      .join(',');
+    return [
+      camp?.id || '',
+      state?.activeBranch?.id || '',
+      state?.stateVersion || '',
+      filteredTurns.length,
+      filteredTurns[0]?.id || '',
+      filteredTurns[filteredTurns.length - 1]?.id || '',
+      showOpeningCard ? greetingText.length : 0,
+      readerStarredOnly ? 1 : 0,
+      searchOpen ? 1 : 0,
+      showCommentByDefault ? 1 : 0,
+      showStatusBadge ? 1 : 0,
+      revSig,
+      unfoldSig,
+    ].join('|');
+  }, [
+    camp?.id,
+    state?.activeBranch?.id,
+    state?.stateVersion,
+    filteredTurns,
+    showOpeningCard,
+    greetingText.length,
+    readerStarredOnly,
+    searchOpen,
+    showCommentByDefault,
+    showStatusBadge,
+    floorRevIdx,
+    unfoldedFloors,
+  ]);
+
+  const toggleReaderStarredOnly = useCallback(() => setReaderStarredOnly((v) => !v), []);
+  const closeSearchBar = useCallback(() => setSearchOpen(false), []);
 
   const actualLastTurn =
     allCurrentTurns.length > 0
@@ -1578,119 +1592,6 @@ function AgyTavernApp() {
     if (!showFloorRail) setHoveredRail(null);
   }, [showFloorRail, camp?.id, state?.activeBranch?.id]);
 
-  const jumpToSearchHit = useCallback((targetIdx: number) => {
-    const els = searchHitElsRef.current;
-    if (els.length === 0) return;
-    const clamped = ((targetIdx % els.length) + els.length) % els.length;
-    setActiveSearchHitIdx(clamped);
-    setSearchScrollTick((n) => n + 1);
-  }, []);
-
-  const stepSearchHit = useCallback(
-    (delta: 1 | -1) => {
-      const total = searchHitElsRef.current.length;
-      if (total === 0) return;
-      jumpToSearchHit(activeSearchHitIdx + delta);
-    },
-    [activeSearchHitIdx, jumpToSearchHit],
-  );
-
-  // Collect rendered <mark data-agy-search-hit="1"> nodes across light DOM & Shadow DOM panels
-  useEffect(() => {
-    const queryChanged = prevHighlightQueryRef.current !== activeHighlightQuery;
-    prevHighlightQueryRef.current = activeHighlightQuery;
-
-    if (tab !== 'reader' || !camp || !activeHighlightQuery || !mainScrollRef.current) {
-      for (const el of searchHitElsRef.current) {
-        el.classList.remove('is-active');
-      }
-      searchHitElsRef.current = [];
-      setSearchHits([]);
-      setActiveSearchHitIdx(0);
-      return;
-    }
-
-    const { elements, items } = collectRenderedSearchHits(mainScrollRef.current);
-    searchHitElsRef.current = elements;
-    setSearchHits(items);
-
-    if (elements.length === 0) {
-      setActiveSearchHitIdx(0);
-      return;
-    }
-
-    if (queryChanged) {
-      setActiveSearchHitIdx(0);
-      setSearchScrollTick((n) => n + 1);
-    } else {
-      setActiveSearchHitIdx((prev) => Math.min(prev, elements.length - 1));
-    }
-  }, [
-    tab,
-    camp,
-    state?.activeBranch?.id,
-    activeHighlightQuery,
-    filteredTurns,
-    floorRevIdx,
-    unfoldedFloors,
-    showOpeningCard,
-    greetingText,
-  ]);
-
-  // Keep active <mark> highlight class & hit-list row visibility synced without re-rendering floors
-  useEffect(() => {
-    const els = searchHitElsRef.current;
-    for (let i = 0; i < els.length; i++) {
-      els[i].classList.toggle('is-active', i === activeSearchHitIdx);
-    }
-    const activeItem = searchHits[activeSearchHitIdx];
-    if (activeItem?.floorKey) {
-      setActiveNavKey(activeItem.floorKey);
-    }
-    if (searchHitListOpen) {
-      searchHitRowElsRef.current[activeSearchHitIdx]?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [searchHits, activeSearchHitIdx, searchHitListOpen]);
-
-  // Scroll reader container to center the active matched line below the sticky search dock
-  useEffect(() => {
-    if (searchScrollTick === 0) return;
-    const container = mainScrollRef.current;
-    const targetEl = searchHitElsRef.current[activeSearchHitIdx];
-    if (!container || !targetEl) return;
-
-    // Open any closed ancestor <details> (across ShadowRoot host boundary if needed)
-    let cur: Node | null = targetEl;
-    while (cur && cur !== container) {
-      if (cur instanceof HTMLDetailsElement && !cur.open) {
-        cur.open = true;
-      }
-      if (cur.parentNode) {
-        cur = cur.parentNode;
-      } else if ('host' in cur && (cur as ShadowRoot).host) {
-        cur = (cur as ShadowRoot).host;
-      } else {
-        break;
-      }
-    }
-
-    window.requestAnimationFrame(() => {
-      const cRect = container.getBoundingClientRect();
-      const dockBottom = stickyDockRef.current
-        ? Math.max(cRect.top, stickyDockRef.current.getBoundingClientRect().bottom)
-        : cRect.top + 88;
-      const visibleTop = Math.min(cRect.height * 0.55, Math.max(0, dockBottom - cRect.top));
-      const visibleHeight = Math.max(120, cRect.height - visibleTop);
-      const mRect = targetEl.getBoundingClientRect();
-      const desiredTop =
-        container.scrollTop + (mRect.top - cRect.top) - visibleTop - visibleHeight * 0.32;
-      container.scrollTo({
-        top: Math.max(0, Math.round(desiredTop)),
-        behavior: 'smooth',
-      });
-    });
-  }, [searchScrollTick, activeSearchHitIdx]);
-
   // Keyboard shortcuts for Reader: Ctrl/Cmd+F, Alt+↑/↓, Alt+S, 1/2/3/4
   useEffect(() => {
     if (tab !== 'reader' || !camp) return;
@@ -1700,8 +1601,7 @@ function AgyTavernApp() {
         e.preventDefault();
         setSearchOpen(true);
         window.requestAnimationFrame(() => {
-          readerSearchInputRef.current?.focus();
-          readerSearchInputRef.current?.select();
+          readerSearchBarRef.current?.focusAndSelect();
         });
         return;
       }
@@ -1711,9 +1611,8 @@ function AgyTavernApp() {
         e.key === 'F3' ||
         ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'g')
       ) {
-        if (searchHitElsRef.current.length > 0) {
+        if (readerSearchBarRef.current?.stepHit(e.shiftKey ? -1 : 1)) {
           e.preventDefault();
-          stepSearchHit(e.shiftKey ? -1 : 1);
           return;
         }
       }
@@ -1880,6 +1779,12 @@ function AgyTavernApp() {
   }, [state?.branches, state?.config?.branchSortOrder]);
 
   const campaignVarsCount = Object.keys(state?.campaignVars || {}).length;
+  const visibleQuickActions =
+    camp && state?.activePreset?.quickActions
+      ? state.activePreset.quickActions.filter(
+          (qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode,
+        )
+      : [];
 
   return (
     <div className={`app-shell ${immersiveMode ? 'immersive' : ''}`}>
@@ -2662,9 +2567,10 @@ function AgyTavernApp() {
                             setSearchOpen(nextOpen);
                             setTypographyOpen(false);
                             setLorePopoverOpen(false);
+                            setQuickActionsOpen(false);
                             if (nextOpen) {
                               window.requestAnimationFrame(() => {
-                                readerSearchInputRef.current?.focus();
+                                readerSearchBarRef.current?.focusAndSelect();
                               });
                             }
                           }}
@@ -2672,12 +2578,71 @@ function AgyTavernApp() {
                           aria-expanded={searchOpen}
                         >
                           🔍
-                          {activeHighlightQuery
-                            ? ` ${searchHits.length}处`
-                            : isReaderFiltered
-                              ? ` ${filteredTurns.length}/${allReaderTurns.length}`
-                              : ''}
+                          {isReaderFiltered
+                            ? ` ${filteredTurns.length}/${allReaderTurns.length}`
+                            : ''}
                         </button>
+
+                        {isViewingBoundChat && visibleQuickActions.length > 0 && (
+                          <div className="popover-anchor" ref={quickActionsPopoverRef}>
+                            <button
+                              type="button"
+                              className={`btn sm ${quickActionsOpen ? 'primary' : ''}`}
+                              onClick={() => {
+                                setQuickActionsOpen((v) => !v);
+                                setLorePopoverOpen(false);
+                                setTypographyOpen(false);
+                              }}
+                              title={`预设快捷动作（${visibleQuickActions.length}）`}
+                              aria-expanded={quickActionsOpen}
+                              aria-haspopup="menu"
+                            >
+                              ⚡
+                            </button>
+                            {quickActionsOpen && (
+                              <div className="quick-actions-popover" role="menu" aria-label="预设快捷动作">
+                                <div className="popover-section-head">
+                                  <strong>⚡ 快捷动作</strong>
+                                  {state.activePreset?.name && (
+                                    <span
+                                      className="tag"
+                                      style={{
+                                        maxWidth: 180,
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={state.activePreset.name}
+                                    >
+                                      {state.activePreset.name}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="quick-actions-menu">
+                                  {visibleQuickActions.map((qa) => (
+                                    <button
+                                      key={qa.id}
+                                      type="button"
+                                      role="menuitem"
+                                      className="quick-action-menu-item"
+                                      disabled={sendingChat}
+                                      title={qa.prompt}
+                                      onClick={() => {
+                                        setQuickActionsOpen(false);
+                                        void sendToChat(qa.prompt);
+                                      }}
+                                    >
+                                      <span className="quick-action-menu-label">{qa.label}</span>
+                                      {qa.description && (
+                                        <span className="quick-action-menu-desc">{qa.description}</span>
+                                      )}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         <div className="popover-anchor" ref={lorePopoverRef}>
                           <button
@@ -2686,6 +2651,7 @@ function AgyTavernApp() {
                             onClick={() => {
                               setLorePopoverOpen((v) => !v);
                               setTypographyOpen(false);
+                              setQuickActionsOpen(false);
                               setEditingPopoverVars(null);
                               setPopoverVarsErr('');
                             }}
@@ -2886,6 +2852,7 @@ function AgyTavernApp() {
                             onClick={() => {
                               setTypographyOpen((v) => !v);
                               setLorePopoverOpen(false);
+                              setQuickActionsOpen(false);
                             }}
                             title="排版、栏宽与显示偏好"
                             aria-expanded={typographyOpen}
@@ -3090,174 +3057,21 @@ function AgyTavernApp() {
 
                     {/* Expandable Search & Line-Locator Bar (opens on 🔍 click or Ctrl+F) */}
                     {searchOpen && (
-                      <div className="sticky-search-bar">
-                        <div className="reader-filter-bar">
-                          <div className="reader-search-wrap">
-                            <input
-                              ref={readerSearchInputRef}
-                              type="text"
-                              className="reader-search-input"
-                              value={readerSearch}
-                              onChange={(e) => setReaderSearch(e.target.value)}
-                              placeholder="搜索并定位到行… (Enter 下一处 / Shift+Enter 上一处)"
-                              onKeyDown={(e) => {
-                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  stepSearchHit(e.shiftKey ? -1 : 1);
-                                } else if (e.key === 'ArrowDown' && searchHits.length > 0) {
-                                  e.preventDefault();
-                                  stepSearchHit(1);
-                                } else if (e.key === 'ArrowUp' && searchHits.length > 0) {
-                                  e.preventDefault();
-                                  stepSearchHit(-1);
-                                } else if (e.key === 'Escape') {
-                                  if (readerSearch) {
-                                    setReaderSearch('');
-                                  } else {
-                                    setSearchOpen(false);
-                                    e.currentTarget.blur();
-                                  }
-                                }
-                              }}
-                            />
-                            {readerSearch && (
-                              <button
-                                type="button"
-                                className="reader-search-clear"
-                                onClick={() => {
-                                  setReaderSearch('');
-                                  readerSearchInputRef.current?.focus();
-                                }}
-                                title="清除搜索"
-                                aria-label="清除搜索"
-                              >
-                                ×
-                              </button>
-                            )}
-                          </div>
-
-                          {activeHighlightQuery && (
-                            <div className="search-nav-group">
-                              <span
-                                className={`search-hit-count ${searchHits.length === 0 ? 'empty' : ''}`}
-                                title={`共在 ${filteredTurns.length + (showOpeningCard ? 1 : 0)} 个楼层中命中 ${searchHits.length} 处`}
-                              >
-                                {searchHits.length > 0
-                                  ? `${activeSearchHitIdx + 1} / ${searchHits.length} 处`
-                                  : '0 处'}
-                              </span>
-                              <button
-                                type="button"
-                                className="icon-btn search-step-btn"
-                                disabled={searchHits.length === 0}
-                                onClick={() => stepSearchHit(-1)}
-                                title="定位到上一处命中行（Shift+Enter / ↑）"
-                                aria-label="上一处命中"
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                className="icon-btn search-step-btn"
-                                disabled={searchHits.length === 0}
-                                onClick={() => stepSearchHit(1)}
-                                title="定位到下一处命中行（Enter / ↓）"
-                                aria-label="下一处命中"
-                              >
-                                ↓
-                              </button>
-                              {searchHits.length > 0 && (
-                                <button
-                                  type="button"
-                                  className={`filter-chip ${searchHitListOpen ? 'active' : ''}`}
-                                  onClick={() => setSearchHitListOpen((v) => !v)}
-                                  title="展开/收起命中行列表"
-                                >
-                                  ≣ 命中行 ({searchHits.length})
-                                </button>
-                              )}
-                            </div>
-                          )}
-
-                          <button
-                            type="button"
-                            className={`filter-chip ${readerStarredOnly ? 'active' : ''}`}
-                            onClick={() => setReaderStarredOnly((v) => !v)}
-                            title="仅显示本段已标星楼层（快捷键 Alt+S 跳至下一标星）"
-                          >
-                            ★ 仅看标星 ({starredInArcCount})
-                          </button>
-                          {readerStarredOnly && !activeHighlightQuery && (
-                            <span className="tag gold" style={{ flexShrink: 0 }}>
-                              {filteredTurns.length}/{allReaderTurns.length}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            onClick={() => setSearchOpen(false)}
-                            title="收起搜索栏"
-                          >
-                            ×
-                          </button>
-                        </div>
-
-                        {activeHighlightQuery && searchHitListOpen && searchHits.length > 0 && (
-                          <div className="reader-hit-list" role="listbox" aria-label="搜索命中行列表">
-                            {searchHits.map((hit) => {
-                              const isAct = hit.index === activeSearchHitIdx;
-                              return (
-                                <button
-                                  key={`${hit.floorKey}-${hit.index}`}
-                                  ref={(el) => {
-                                    searchHitRowElsRef.current[hit.index] = el;
-                                  }}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={isAct}
-                                  className={`reader-hit-row ${isAct ? 'active' : ''}`}
-                                  onClick={() => jumpToSearchHit(hit.index)}
-                                >
-                                  <span className="reader-hit-floor">{hit.floorLabel}</span>
-                                  {hit.sectionLabel !== '正文' && (
-                                    <span className="reader-hit-sec">{hit.sectionLabel}</span>
-                                  )}
-                                  <span className="reader-hit-snippet">
-                                    {hit.prefix}
-                                    <mark className="reader-hit-kw">{hit.matchText}</mark>
-                                    {hit.suffix}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                      <ReaderSearchBar
+                        ref={readerSearchBarRef}
+                        containerRef={mainScrollRef}
+                        stickyDockRef={stickyDockRef}
+                        contentVersion={searchContentVersion}
+                        campaignKey={camp.id}
+                        starredOnly={readerStarredOnly}
+                        starredInArcCount={starredInArcCount}
+                        filteredCount={filteredTurns.length}
+                        totalTurnsCount={allReaderTurns.length}
+                        onToggleStarredOnly={toggleReaderStarredOnly}
+                        onClose={closeSearchBar}
+                      />
                     )}
                   </div>
-
-                  {isViewingBoundChat &&
-                    state.activePreset?.quickActions &&
-                    state.activePreset.quickActions.filter(
-                      (qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode,
-                    ).length > 0 && (
-                      <div className="quick-actions-bar">
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>快捷动作：</span>
-                        {state.activePreset.quickActions
-                          .filter((qa) => !qa.mode || qa.mode === 'all' || qa.mode === camp.mode)
-                          .map((qa) => (
-                            <button
-                              key={qa.id}
-                              className="quick-action-chip"
-                              title={qa.description || qa.prompt}
-                              onClick={() => sendToChat(qa.prompt)}
-                            >
-                              {qa.label}
-                            </button>
-                          ))}
-                      </div>
-                    )}
 
                   {/* Previewing a different campaign/branch than active chat warning */}
                   {state.liveTurnEvent &&
@@ -3326,7 +3140,7 @@ function AgyTavernApp() {
                           )}
                           <span className="tag gold">#0 开场白</span>
                           <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>
-                            <HighlightText text={state.activeCard?.name || ''} query={activeHighlightQuery} />
+                            {state.activeCard?.name || ''}
                           </span>
                         </div>
                         {state.activeCard && state.activeCard.alternateGreetings.length > 0 && (() => {
@@ -3368,9 +3182,8 @@ function AgyTavernApp() {
                       <div data-search-section="正文">
                         <RpMarkdown
                           className="prose"
-                          style={{ fontSize, lineHeight }}
+                          style={proseStyle}
                           text={greetingText}
-                          highlightQuery={activeHighlightQuery}
                         />
                       </div>
                     </div>
@@ -3492,16 +3305,13 @@ function AgyTavernApp() {
 
                   {isReaderFiltered && filteredTurns.length === 0 && allReaderTurns.length > 0 && (
                     <div className="empty-state" style={{ padding: '22px 12px' }}>
-                      <p style={{ margin: '0 0 10px' }}>没有符合当前筛选条件的楼层。</p>
+                      <p style={{ margin: '0 0 10px' }}>当前没有已标星的楼层。</p>
                       <button
                         type="button"
                         className="btn sm"
-                        onClick={() => {
-                          setReaderSearch('');
-                          setReaderStarredOnly(false);
-                        }}
+                        onClick={() => setReaderStarredOnly(false)}
                       >
-                        清除筛选
+                        显示全部楼层
                       </button>
                     </div>
                   )}
@@ -3541,14 +3351,18 @@ function AgyTavernApp() {
                     const activeArcNum = state.activeBranch?.arcNumber ?? camp.arcNumber;
                     const prevTurn = idx > 0 ? filteredTurns[idx - 1] : null;
                     const isPriorArc = turn.arc < activeArcNum;
-                    const isArcCollapsed = !isReaderFiltered && isPriorArc && Boolean(collapsedPriorArcs[turn.arc]);
+                    const isArcCollapsed =
+                      !isReaderFiltered &&
+                      !searchOpen &&
+                      isPriorArc &&
+                      Boolean(collapsedPriorArcs[turn.arc]);
                     const startsNewArc = prevTurn ? prevTurn.arc !== turn.arc : isPriorArc;
                     const arcTurnCount = allReaderTurns.filter((t) => t.arc === turn.arc).length;
 
                     const isLast = actualLastTurn?.id === turn.id;
                     const isTempUnfolded = Boolean(turn.folded && unfoldedFloors[turn.floor]);
                     const isFolded = Boolean(
-                      turn.folded && !unfoldedFloors[turn.floor] && !activeHighlightQuery,
+                      turn.folded && !unfoldedFloors[turn.floor] && !searchOpen,
                     );
                     const isEditingNote = editingNoteTurnId === turn.id;
                     const commentHeading =
@@ -3593,7 +3407,7 @@ function AgyTavernApp() {
                                       : ''
                                   }）`}
                             </span>
-                            {isPriorArc && !isReaderFiltered && (
+                            {isPriorArc && !isReaderFiltered && !searchOpen && (
                               <button
                                 type="button"
                                 className="btn sm"
@@ -3646,29 +3460,21 @@ function AgyTavernApp() {
                             )}
                             {turn.mode === 'chat' && <span className="tag">OOC</span>}
                             {showStatusBadge && viewingRev.status?.timeOfDay && (
-                              <span className="tag">
-                                🕒 <HighlightText text={viewingRev.status.timeOfDay} query={activeHighlightQuery} />
-                              </span>
+                              <span className="tag">🕒 {viewingRev.status.timeOfDay}</span>
                             )}
                             {showStatusBadge && viewingRev.status?.location && (
-                              <span className="tag">
-                                📍 <HighlightText text={viewingRev.status.location} query={activeHighlightQuery} />
-                              </span>
+                              <span className="tag">📍 {viewingRev.status.location}</span>
                             )}
                             {showStatusBadge && viewingRev.status?.mood && (
-                              <span className="tag">
-                                💭 <HighlightText text={viewingRev.status.mood} query={activeHighlightQuery} />
-                              </span>
+                              <span className="tag">💭 {viewingRev.status.mood}</span>
                             )}
                             {showStatusBadge && viewingRev.status?.outfit && (
-                              <span className="tag">
-                                👔 <HighlightText text={viewingRev.status.outfit} query={activeHighlightQuery} />
-                              </span>
+                              <span className="tag">👔 {viewingRev.status.outfit}</span>
                             )}
                             {viewingRev.tags &&
                               Object.entries(viewingRev.tags).map(([k, v]) => (
                                 <span key={k} className="tag">
-                                  <HighlightText text={`${k}：${v}`} query={activeHighlightQuery} />
+                                  {k}：{v}
                                 </span>
                               ))}
                           </div>
@@ -3842,10 +3648,7 @@ function AgyTavernApp() {
                                   style={{ flex: 1, minWidth: 0, wordBreak: 'break-word' }}
                                 >
                                   {turn.starNote ? (
-                                    <>
-                                      ★ 批注：
-                                      <HighlightText text={turn.starNote} query={activeHighlightQuery} />
-                                    </>
+                                    <>★ 批注：{turn.starNote}</>
                                   ) : (
                                     '★ 已标星（可添加批注，改卡助手会重点审阅）'
                                   )}
@@ -3900,15 +3703,14 @@ function AgyTavernApp() {
                             )}
                             {turn.userMessage && (
                               <div className="user-quote" data-search-section="输入">
-                                <HighlightText text={turn.userMessage} query={activeHighlightQuery} />
+                                {turn.userMessage}
                               </div>
                             )}
                             <div data-search-section="正文" data-cg-floor={turn.floor}>
                               <RpMarkdown
                                 className="prose"
-                                style={{ fontSize, lineHeight }}
+                                style={proseStyle}
                                 text={viewingRev.game}
-                                highlightQuery={activeHighlightQuery}
                               />
                             </div>
                             {camp && (
@@ -3969,69 +3771,47 @@ function AgyTavernApp() {
                             )}
                             {viewingRev.panels && viewingRev.panels.length > 0 && (
                               <div className="turn-panels" data-search-section="面板">
-                                {viewingRev.panels.map((panel, pi) => {
-                                  const panelMatchesQuery = Boolean(
-                                    readerQuery &&
-                                      `${panel.title}\n${panel.content}`.toLowerCase().includes(readerQuery),
-                                  );
-                                  return panel.collapsible === false ? (
+                                {viewingRev.panels.map((panel, pi) =>
+                                  panel.collapsible === false ? (
                                     <div key={panel.key || pi} className="turn-panel">
                                       <div className="turn-panel-summary" style={{ cursor: 'default' }}>
-                                        <HighlightText text={panel.title} query={activeHighlightQuery} />
+                                        {panel.title}
                                       </div>
                                       <RichPanelContent
                                         className="turn-panel-body"
                                         text={panel.content}
-                                        highlightQuery={activeHighlightQuery}
                                       />
                                     </div>
                                   ) : (
                                     <details
-                                      key={`${panel.key || pi}-${panelMatchesQuery ? 'hit' : 'std'}`}
+                                      key={panel.key || pi}
                                       className="turn-panel"
-                                      open={!panel.defaultCollapsed || panelMatchesQuery}
+                                      open={!panel.defaultCollapsed}
                                     >
-                                      <summary className="turn-panel-summary">
-                                        <HighlightText text={panel.title} query={activeHighlightQuery} />
-                                      </summary>
+                                      <summary className="turn-panel-summary">{panel.title}</summary>
                                       <RichPanelContent
                                         className="turn-panel-body"
                                         text={panel.content}
-                                        highlightQuery={activeHighlightQuery}
                                       />
                                     </details>
-                                  );
-                                })}
+                                  ),
+                                )}
                               </div>
                             )}
                             {viewingRev.comment &&
                               (showCommentByDefault ? (
                                 <div className="comment-box" data-search-section="备注">
                                   <div className="comment-label">{commentHeading}</div>
-                                  <RichPanelContent
-                                    text={viewingRev.comment}
-                                    highlightQuery={activeHighlightQuery}
-                                  />
+                                  <RichPanelContent text={viewingRev.comment} />
                                 </div>
                               ) : (
                                 <details
-                                  key={`cmt-${
-                                    readerQuery && viewingRev.comment.toLowerCase().includes(readerQuery)
-                                      ? 'hit'
-                                      : 'std'
-                                  }`}
                                   className="comment-box comment-details"
                                   data-search-section="备注"
-                                  open={Boolean(
-                                    readerQuery && viewingRev.comment.toLowerCase().includes(readerQuery),
-                                  )}
                                 >
                                   <summary className="comment-label">{commentHeading}</summary>
                                   <div style={{ marginTop: 6 }}>
-                                    <RichPanelContent
-                                      text={viewingRev.comment}
-                                      highlightQuery={activeHighlightQuery}
-                                    />
+                                    <RichPanelContent text={viewingRev.comment} />
                                   </div>
                                 </details>
                               ))}

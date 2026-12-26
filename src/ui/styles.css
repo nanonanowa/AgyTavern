@@ -1422,32 +1422,73 @@ details.turn-panel[open] > summary.turn-panel-summary::before {
   color: var(--text-main);
 }
 
-.quick-actions-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 10px;
+.quick-actions-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 42;
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  max-height: min(420px, calc(100vh - 130px));
+  overflow-y: auto;
+  padding: 10px 11px;
+  border-radius: 11px;
   background: var(--bg-card);
   border: 1px solid var(--border-main);
+  box-shadow: var(--popover-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
 }
 
-.quick-action-chip {
+.quick-actions-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.quick-action-menu-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
   border: 1px solid var(--border-main);
   background: var(--bg-soft);
   color: var(--text-main);
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 11.5px;
+  font-family: inherit;
   cursor: pointer;
-  transition: border-color 0.15s, color 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
 }
 
-.quick-action-chip:hover {
+.quick-action-menu-item:hover:not(:disabled) {
   border-color: var(--accent);
-  color: var(--accent);
   background: var(--accent-soft);
+}
+
+.quick-action-menu-item:hover:not(:disabled) .quick-action-menu-label {
+  color: var(--accent);
+}
+
+.quick-action-menu-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.quick-action-menu-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-main);
+}
+
+.quick-action-menu-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
 }
 
 .vars-drawer {
@@ -1761,6 +1802,15 @@ mark.reader-hit-kw {
   font-weight: 700;
   border-radius: 3px;
   padding: 0 2px;
+}
+
+::highlight(agy-search-hit) {
+  background-color: color-mix(in srgb, var(--accent) 28%, rgba(255, 213, 79, 0.32));
+}
+
+::highlight(agy-search-active) {
+  background-color: var(--accent);
+  color: var(--accent-contrast);
 }
 
 mark.rp-search-hit {
@@ -2870,6 +2920,7 @@ details.comment-details[open] summary.comment-label::before {
 }
 
 .lore-vars-popover,
+.quick-actions-popover,
 .typography-popover,
 .rail-group-popover {
   max-width: calc(100vw - 24px);
