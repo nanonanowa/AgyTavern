@@ -160,6 +160,8 @@ function isTableSeparatorLine(line: string): boolean {
   return /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(t);
 }
 
+const ORDERED_ITEM_RE = /^(\d+)\.\s+(.*)$/;
+
 /**
  * Zero-dependency, CSP-safe React Markdown renderer tuned for Chinese/English RP prose
  * (supports GFM tables, links, images, quotes with nested emphasis, code blocks, lists).
@@ -303,24 +305,29 @@ export const RpMarkdown: React.FC<{
       continue;
     }
 
-    // Ordered list 1. / 2.
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
+    // Ordered list (CommonMark §5.2: preserve original `start` & item `value`)
+    if (ORDERED_ITEM_RE.test(trimmed)) {
+      const items: Array<{ num: number; text: string }> = [];
+      while (i < lines.length) {
+        const m = lines[i].trim().match(ORDERED_ITEM_RE);
+        if (!m) break;
+        items.push({ num: Number(m[1]), text: m[2] });
         i += 1;
       }
+      const startNum = items[0]?.num ?? 1;
       blocks.push(
-        <ol key={`b${bIdx++}`} className="rp-list">
+        <ol key={`b${bIdx++}`} className="rp-list" start={startNum !== 1 ? startNum : undefined}>
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it, `ol${bIdx}-${ii}`, 0, highlightQuery)}</li>
+            <li key={ii} value={it.num}>
+              {renderInline(it.text, `ol${bIdx}-${ii}`, 0, highlightQuery)}
+            </li>
           ))}
         </ol>,
       );
       continue;
     }
 
-    // Paragraph (group consecutive plain lines)
+    // Paragraph (CommonMark §5.2: only an ordered list starting at `1.` may interrupt a paragraph)
     const paraLines: string[] = [];
     while (i < lines.length) {
       const cur = lines[i];
@@ -332,7 +339,7 @@ export const RpMarkdown: React.FC<{
         /^(?:[-*_]\s*){3,}$/.test(ct) ||
         /^#{1,4}\s+/.test(ct) ||
         /^[-*•]\s+/.test(ct) ||
-        /^\d+\.\s+/.test(ct) ||
+        /^1\.\s+/.test(ct) ||
         (ct.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
       ) {
         break;
