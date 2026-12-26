@@ -12,6 +12,7 @@ import {
   resolveCampaignCgPolicy,
   resolveReferenceImagePaths,
 } from '../shared/cg-engine.js';
+import { drainPendingConversationTitleUpdates } from '../shared/conversation-title.js';
 import {
   bumpStateMutationNonce,
   createAppEngineRuntime,
@@ -208,6 +209,7 @@ export function createSidecarApiHandlers(
 
   const handleStateGet = async (data: Record<string, unknown>): Promise<UiDispatchResult> => {
     void drainQueuedAutoCg();
+    void drainPendingConversationTitleUpdates(rt.store).catch(() => {});
     const sessionCtx = buildSessionCtx(data.conversationId);
     const payload: Record<string, unknown> = {
       ...(typeof data.campaignId === 'string' && data.campaignId.trim()
@@ -255,7 +257,7 @@ export function createSidecarApiHandlers(
         ? (data.payload as Record<string, unknown>)
         : {};
     try {
-      return await handleUiDispatch(rt, {
+      const res = await handleUiDispatch(rt, {
         action,
         payload,
         sessionCtx,
@@ -263,6 +265,8 @@ export function createSidecarApiHandlers(
           ? { dispatchArtStudioMessage: deps.dispatchArtStudioMessage }
           : undefined,
       });
+      void drainPendingConversationTitleUpdates(rt.store).catch(() => {});
+      return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return {
@@ -418,8 +422,10 @@ export async function startSidecarReader(): Promise<void> {
     'GET',
   );
 
+  void drainPendingConversationTitleUpdates(rt.store).catch(() => {});
   const autoCgTimer = setInterval(() => {
     void handlers.drainQueuedAutoCg().catch(() => {});
+    void drainPendingConversationTitleUpdates(rt.store).catch(() => {});
   }, 3000);
   autoCgTimer.unref();
 

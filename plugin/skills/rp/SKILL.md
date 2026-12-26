@@ -11,6 +11,7 @@ description: "唤起 AgyTavern 侧边栏，或在网页端/CLI 直接通过 `/rp
 - **`/rp cards`** / **`/rp new <编号或卡名> [ooc] [开场白序号]`**：查看角色卡并在空白对话直接选卡开新局（带 `ooc` 先进入筹备模式）。
 - **`/rp greeting [序号]`**：查看或切换开场白。
 - **`/rp status`**：查看当前剧目、分支、楼层、Token、预设、世界书、扩展与变量。
+- **`/rp title <新标题>`**（或 `/rp rename <新标题>`）：修改当前对话标题（并同步剧目/分支名）。
 - **`/rp preset`** / **`/rp preset use <编号或名称>`** / **`/rp preset toggle <模块编号或名称>`**：切预设、开关预设模块。
 - **`/rp wb`** / **`/rp wb on|off <编号或名称>`**：查看与挂卸世界书。
 - **`/rp ext`** / **`/rp ext on|off <ID或编号>`**：查看与挂卸扩展（如 `dice`）。

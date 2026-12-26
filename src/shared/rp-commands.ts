@@ -17,6 +17,10 @@ import {
   toStV2CardPayload,
 } from './export-import.js';
 import { readTranscriptTelemetry } from './telemetry.js';
+import {
+  enqueueConversationTitleUpdate,
+  formatCampaignConversationTitle,
+} from './conversation-title.js';
 
 export const RP_SUBCOMMANDS = new Set([
   'help',
@@ -24,6 +28,8 @@ export const RP_SUBCOMMANDS = new Set([
   'cards',
   'list',
   'new',
+  'title',
+  'rename',
   'status',
   'preset',
   'presets',
@@ -162,6 +168,7 @@ export function formatRpHelpMarkdown(): string {
     '',
     '**剧目状态与模式**',
     '- `/rp status` — 查看当前剧目、分支、楼层、Token、预设、世界书、扩展与变量',
+    '- `/rp title <新标题>`（或 `/rp rename <新标题>`）— 修改当前对话标题（并同步剧目/分支名）',
     '- `/ooc <内容>` / `/ooc on` / `/ooc off` / `/theater` — 单轮或持久切换 OOC / 剧场模式',
     '- `/rp note <内容>` / `/rp note clear` — 设置或清空导演注释（Author\'s Note）',
     '- `/rp persona` / `/rp persona use <编号或名称>` / `/rp persona set <名字> | <简介>` — 查看或切换玩家人设',
@@ -403,6 +410,64 @@ export function executeRpSubcommand(
       lines.push('', '---', '', `### #0 开场白`, '', greetingText);
     }
     return { handled: true, userMarkdown: lines.join('\n') };
+  }
+
+  // 3.5. /rp title | rename <新标题>
+  if (sub === 'title' || sub === 'rename') {
+    const nextTitle = rest.trim();
+    if (!nextTitle) {
+      const curTitle = camp ? formatCampaignConversationTitle(camp, branch) : '（未绑定剧目）';
+      return {
+        handled: true,
+        userMarkdown: `当前标题：**${curTitle}**\n\n用法：\`/rp title <新标题>\`（绑定剧目时同步更新剧目/分支名与左侧对话标题）`,
+      };
+    }
+
+    if (camp && branch) {
+      if (branch.kind === 'fork') {
+        const updatedBranch = store.saveBranch(camp.id, { ...branch, label: nextTitle });
+        const appliedTitle = formatCampaignConversationTitle(camp, updatedBranch);
+        const targetConvId = updatedBranch.conversationId || ctx.conversationId;
+        if (targetConvId) {
+          enqueueConversationTitleUpdate(store, targetConvId, appliedTitle);
+        }
+        return {
+          handled: true,
+          userMarkdown: `✦ 已重命名分支并同步对话标题：**${appliedTitle}**`,
+        };
+      }
+      const updatedCamp = store.saveCampaign({ ...camp, name: nextTitle });
+      const seenConvs = new Set<string>();
+      for (const br of store.listBranches(camp.id)) {
+        if (br.conversationId) {
+          seenConvs.add(br.conversationId);
+          enqueueConversationTitleUpdate(
+            store,
+            br.conversationId,
+            formatCampaignConversationTitle(updatedCamp, br),
+          );
+        }
+      }
+      if (ctx.conversationId && !seenConvs.has(ctx.conversationId)) {
+        enqueueConversationTitleUpdate(store, ctx.conversationId, nextTitle);
+      }
+      return {
+        handled: true,
+        userMarkdown: `✦ 已重命名剧目并同步对话标题：**${nextTitle}**`,
+      };
+    }
+
+    if (!ctx.conversationId) {
+      return {
+        handled: true,
+        userMarkdown: '⚠️ 未检测到当前对话 ID，无法修改对话标题。',
+      };
+    }
+    enqueueConversationTitleUpdate(store, ctx.conversationId, nextTitle);
+    return {
+      handled: true,
+      userMarkdown: `✦ 已请求更新当前对话标题：**${nextTitle}**`,
+    };
   }
 
   // 4. /rp preset | presets

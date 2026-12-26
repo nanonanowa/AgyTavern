@@ -4,6 +4,14 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runPreInvocation } from '../src/hooks/pre-invocation.js';
 import { TavernStore } from '../src/shared/storage.js';
+import { createAppEngineRuntime } from '../src/core/state-builder.js';
+import { handleUiDispatch } from '../src/core/ui-dispatcher.js';
+import {
+  drainPendingConversationTitleUpdates,
+  enqueueConversationTitleUpdate,
+  formatCampaignConversationTitle,
+  listPendingConversationTitleUpdates,
+} from '../src/shared/conversation-title.js';
 
 function mdOf(out: Awaited<ReturnType<typeof runPreInvocation>>): string {
   return (out.injectSteps || [])
@@ -361,6 +369,170 @@ describe('Web/CLI-friendly /rp zero-token subcommand suite', () => {
       const exportFiles = fs.readdirSync(path.join(store.dataDir, 'exports'));
       expect(exportFiles.some((f) => f.endsWith('.md'))).toBe(true);
       expect(exportFiles.some((f) => f.endsWith('.agytavern-bundle.json'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs and queues Antigravity conversation titles on bind, rename_campaign, rename_branch, and /rp title', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-conv-title-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'card_anko',
+        name: '骰娘殿堂',
+        description: '安科工坊',
+        personality: '',
+        scenario: '',
+        firstMessage: '欢迎来到骰娘殿堂',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+      });
+
+      expect(
+        formatCampaignConversationTitle({ name: '骰娘殿堂 #1' }, { kind: 'main', label: '主线' }),
+      ).toBe('骰娘殿堂 #1');
+      expect(
+        formatCampaignConversationTitle(
+          { name: '骰娘殿堂 #1' },
+          { kind: 'fork', label: '分支 2' },
+        ),
+      ).toBe('骰娘殿堂 #1 · 分支 2');
+      expect(
+        formatCampaignConversationTitle(
+          { name: '骰娘殿堂 #1' },
+          { kind: 'fork', label: '骰娘殿堂 #1 · 支线' },
+        ),
+      ).toBe('骰娘殿堂 #1 · 支线');
+
+      // Codex threads are always skipped
+      expect(enqueueConversationTitleUpdate(store, 'codex:thread-1', '不应入队')).toBe(false);
+
+      // 1. /rp new 1 automatically enqueues the new campaign title for this conversation
+      const convMain = 'conv-title-main-1';
+      const newRes = await runPreInvocation(
+        { conversationId: convMain, invocationNum: 0, lastUserInput: '/rp new 1' },
+        tmpRoot,
+      );
+      expect(mdOf(newRes)).toContain('已新开并绑定剧目');
+      const queuedAfterBind = listPendingConversationTitleUpdates(store);
+      expect(queuedAfterBind).toHaveLength(1);
+      expect(queuedAfterBind[0].conversationId).toBe(convMain);
+      expect(queuedAfterBind[0].title).toBe(card.name);
+
+      // 2. /rp title shows current title when bare, and renames campaign + queues title when given args
+      const bareTitle = await runPreInvocation(
+        { conversationId: convMain, invocationNum: 0, lastUserInput: '/rp title' },
+        tmpRoot,
+      );
+      expect(mdOf(bareTitle)).toContain(card.name);
+
+      const renamedCmd = await runPreInvocation(
+        { conversationId: convMain, invocationNum: 0, lastUserInput: '/rp title 逆转裁判安科 · 艾琳娜' },
+        tmpRoot,
+      );
+      expect(mdOf(renamedCmd)).toContain('逆转裁判安科 · 艾琳娜');
+      const camp = store.listCampaigns()[0];
+      expect(camp.name).toBe('逆转裁判安科 · 艾琳娜');
+      expect(listPendingConversationTitleUpdates(store)[0].title).toBe('逆转裁判安科 · 艾琳娜');
+
+      // 3. Add a fork branch + a codex branch, then rename_campaign & rename_branch via UI dispatcher
+      const convFork = 'conv-title-fork-2';
+      const forkBr = store.saveBranch(camp.id, {
+        id: 'br_fork_test',
+        label: '分支 2',
+        arcNumber: 1,
+        kind: 'fork',
+        conversationId: convFork,
+        compactionCount: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      store.saveBranch(camp.id, {
+        id: 'br_codex_test',
+        label: 'Codex 分支',
+        arcNumber: 1,
+        kind: 'fork',
+        conversationId: 'codex:ignored-thread',
+        compactionCount: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      const rt = createAppEngineRuntime(store);
+      const sidecarCtx = { host: 'agy-sidecar' as const };
+      await handleUiDispatch(rt, {
+        action: 'update_campaign',
+        payload: { action: 'rename_campaign', campaignId: camp.id, name: '霞关法庭物语' },
+        sessionCtx: sidecarCtx,
+      });
+      const queuedMap1 = new Map(
+        listPendingConversationTitleUpdates(store).map((e) => [e.conversationId, e.title]),
+      );
+      expect(queuedMap1.get(convMain)).toBe('霞关法庭物语');
+      expect(queuedMap1.get(convFork)).toBe('霞关法庭物语 · 分支 2');
+      expect(queuedMap1.has('codex:ignored-thread')).toBe(false);
+
+      await handleUiDispatch(rt, {
+        action: 'update_campaign',
+        payload: {
+          action: 'rename_branch',
+          campaignId: camp.id,
+          branchId: forkBr.id,
+          label: '九条线',
+        },
+        sessionCtx: sidecarCtx,
+      });
+      const queuedMap2 = new Map(
+        listPendingConversationTitleUpdates(store).map((e) => [e.conversationId, e.title]),
+      );
+      expect(queuedMap2.get(convFork)).toBe('霞关法庭物语 · 九条线');
+
+      // 4. Drain pending queue against mock ConversationService/UpdateConversation
+      const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+      enqueueConversationTitleUpdate(store, 'conv-gone-404', '已删对话');
+      enqueueConversationTitleUpdate(store, 'conv-retry-503', '临时失败');
+
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        calls.push({
+          url,
+          headers: (init?.headers || {}) as Record<string, string>,
+          body,
+        });
+        if (body.conversationId === 'conv-gone-404') {
+          return new Response('{}', { status: 404 });
+        }
+        if (body.conversationId === 'conv-retry-503') {
+          return new Response('{}', { status: 503 });
+        }
+        return new Response('{"conversation":{}}', { status: 200 });
+      }) as typeof fetch;
+
+      const drained = await drainPendingConversationTitleUpdates(store, {
+        lsAddress: '127.0.0.1:43210',
+        csrfToken: 'tok_test_123',
+        fetchImpl: mockFetch,
+      });
+      expect(drained.processed).toBe(4);
+      expect(drained.succeeded).toBe(2);
+      expect(drained.remaining).toBe(1); // 404 dropped, 200 cleared, 503 retained for retry
+
+      const mainCall = calls.find((c) => c.body.conversationId === convMain)!;
+      expect(mainCall.url).toBe('http://127.0.0.1:43210/product.v1.ConversationService/UpdateConversation');
+      expect(mainCall.headers['Connect-Protocol-Version']).toBe('1');
+      expect(mainCall.headers['x-antigravity-csrf-token']).toBe('tok_test_123');
+      expect(mainCall.body.annotations).toEqual({ title: '霞关法庭物语' });
+
+      const remaining = listPendingConversationTitleUpdates(store);
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].conversationId).toBe('conv-retry-503');
+      expect(remaining[0].attempts).toBe(1);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

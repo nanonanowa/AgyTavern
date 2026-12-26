@@ -16,6 +16,10 @@ import {
   resolveSafeStFile,
 } from '../shared/st-importer.js';
 import { getBranchAncestryTurns } from '../shared/branch-engine.js';
+import {
+  enqueueConversationTitleUpdate,
+  formatCampaignConversationTitle,
+} from '../shared/conversation-title.js';
 import { listAvailableExtensions } from '../shared/extensions.js';
 import { parseFloorCoordString, recallFloorsHybrid } from '../shared/recall.js';
 import {
@@ -559,7 +563,16 @@ export async function handleUiDispatch(
         if (!nextName) throw new Error('剧目名称不能为空');
         const target = store.getCampaign(targetId);
         if (!target) throw new Error(`未找到剧目：${targetId}`);
-        store.saveCampaign({ ...target, name: nextName });
+        const updatedCamp = store.saveCampaign({ ...target, name: nextName });
+        for (const br of store.listBranches(target.id)) {
+          if (br.conversationId) {
+            enqueueConversationTitleUpdate(
+              store,
+              br.conversationId,
+              formatCampaignConversationTitle(updatedCamp, br),
+            );
+          }
+        }
         invalidateDataWarningsCache(rt);
         const state = buildState({ campaignId: target.id });
         return {
@@ -611,7 +624,14 @@ export async function handleUiDispatch(
           throw new Error(`未找到分支：${branchId}`);
         }
         if (!nextLabel) throw new Error('分支名称不能为空');
-        store.saveBranch(camp.id, { ...target, label: nextLabel });
+        const updatedBranch = store.saveBranch(camp.id, { ...target, label: nextLabel });
+        if (updatedBranch.conversationId) {
+          enqueueConversationTitleUpdate(
+            store,
+            updatedBranch.conversationId,
+            formatCampaignConversationTitle(camp, updatedBranch),
+          );
+        }
         invalidateDataWarningsCache(rt);
         const state = buildState({ campaignId: camp.id, branchId: target.id });
         return {
