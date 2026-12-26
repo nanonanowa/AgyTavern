@@ -104,6 +104,35 @@ export function scanTriggeredLore(
   return triggered;
 }
 
+function splitOversizedLineByUtf8Bytes(line: string, maxBytes: number): string[] {
+  if (Buffer.byteLength(line, 'utf8') <= maxBytes) return [line];
+  const parts: string[] = [];
+  let rest = line;
+  while (rest.length > 0) {
+    if (Buffer.byteLength(rest, 'utf8') <= maxBytes) {
+      parts.push(rest);
+      break;
+    }
+    let lo = 1;
+    let hi = rest.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (Buffer.byteLength(rest.slice(0, mid), 'utf8') <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    let cut = lo;
+    if (cut > 1 && rest.charCodeAt(cut - 1) >= 0xd800 && rest.charCodeAt(cut - 1) <= 0xdbff) {
+      cut -= 1;
+    }
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  return parts;
+}
+
 /**
  * Split long injected text into byte-safe chunks (<20KB) so Antigravity hook
  * step limits never silently truncate startup lore/tail turns.
@@ -126,7 +155,7 @@ export function splitIntoHookChunks(text: string, maxBytes = 18000): string[] {
       if (Buffer.byteLength(para, 'utf8') <= maxBytes) {
         buf = para;
       } else {
-        // Fallback split by line
+        // Fallback split by line (and by UTF-8 byte boundary if a single line itself exceeds maxBytes)
         let lineBuf = '';
         for (const line of para.split('\n')) {
           const cand = lineBuf ? `${lineBuf}\n${line}` : line;
@@ -134,7 +163,15 @@ export function splitIntoHookChunks(text: string, maxBytes = 18000): string[] {
             lineBuf = cand;
           } else {
             if (lineBuf) chunks.push(lineBuf);
-            lineBuf = line;
+            if (Buffer.byteLength(line, 'utf8') <= maxBytes) {
+              lineBuf = line;
+            } else {
+              const hardParts = splitOversizedLineByUtf8Bytes(line, maxBytes);
+              for (let i = 0; i < hardParts.length - 1; i += 1) {
+                chunks.push(hardParts[i]);
+              }
+              lineBuf = hardParts[hardParts.length - 1] || '';
+            }
           }
         }
         buf = lineBuf;
@@ -695,6 +732,94 @@ export function buildNativeCompactionPreGuide(params: {
   return lines.join('\n');
 }
 
+function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ''): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  if (budget === 0) return suffix.slice(0, maxBytes);
+
+  // Binary search by code-point-safe JS string index so CJK characters and surrogate pairs are never split
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  let cut = lo;
+  if (cut > 0 && text.charCodeAt(cut - 1) >= 0xd800 && text.charCodeAt(cut - 1) <= 0xdbff) {
+    cut -= 1;
+  }
+  const sliced = text.slice(0, cut);
+  const lastNl = sliced.lastIndexOf('\n');
+  const clean = lastNl > cut * 0.6 ? sliced.slice(0, lastNl) : sliced;
+  return `${clean.trimEnd()}${suffix}`;
+}
+
+function formatHandoffTailTurn(t: HandoffTailTurn, userName: string): string {
+  const blocks = [
+    `### 第 #${t.floor} 楼（第 ${t.arc} 段 · ${t.mode === 'chat' ? 'OOC' : '剧场'}）`,
+  ];
+  if (t.userMessage) blocks.push(`**${userName}**：${t.userMessage}`);
+  if (t.game) blocks.push(`**正文**：\n${t.game}`);
+  return blocks.join('\n');
+}
+
+function compactSectionsToByteBudget(sections: string[], maxTotalBytes: number): string[] {
+  const sep = '\n\n---\n\n';
+  const totalBytes = (arr: string[]) => Buffer.byteLength(arr.join(sep), 'utf8');
+  if (totalBytes(sections) <= maxTotalBytes) return sections;
+
+  const out = [...sections];
+  const notice =
+    '\n\n…[为适配宿主 Hook 体积上限已精简此节，完整设定与前文可随时调用 `rp_search_lore` / `rp_recall_floors` 精确查证]';
+
+  // Shrink verbose sections in ascending importance order; never touch banner (idx 0) or compact contracts/HUD
+  const shrinkPriorities: Array<{ test: (s: string) => boolean; minBytes: number }> = [
+    { test: (s) => s.startsWith('## 上次压缩保留的尾部原文衔接'), minBytes: 4000 },
+    { test: (s) => s.startsWith('## 常驻世界观设定'), minBytes: 3500 },
+    { test: (s) => s.startsWith('## 常驻写作、人设与输出规范'), minBytes: 5000 },
+    { test: (s) => s.startsWith('## 角色卡：'), minBytes: 5000 },
+    { test: (s) => s.startsWith('## 玩家口味与文风锚点'), minBytes: 1500 },
+  ];
+
+  for (const rule of shrinkPriorities) {
+    if (totalBytes(out) <= maxTotalBytes) break;
+    for (let i = 1; i < out.length; i += 1) {
+      if (!rule.test(out[i])) continue;
+      const excess = totalBytes(out) - maxTotalBytes;
+      if (excess <= 0) break;
+      const curBytes = Buffer.byteLength(out[i], 'utf8');
+      if (curBytes <= rule.minBytes) continue;
+      const targetBytes = Math.max(rule.minBytes, curBytes - excess - 128);
+      out[i] = truncateUtf8Bytes(out[i], targetBytes, notice);
+    }
+  }
+
+  // Last-resort trim of the largest non-banner sections if still above budget
+  for (let pass = 0; pass < 6 && totalBytes(out) > maxTotalBytes; pass += 1) {
+    const excess = totalBytes(out) - maxTotalBytes;
+    let largestIdx = -1;
+    let largestBytes = 0;
+    for (let i = 1; i < out.length; i += 1) {
+      const b = Buffer.byteLength(out[i], 'utf8');
+      if (b > largestBytes) {
+        largestBytes = b;
+        largestIdx = i;
+      }
+    }
+    if (largestIdx < 0 || largestBytes <= 1200) break;
+    const targetBytes = Math.max(1200, largestBytes - excess - 128);
+    out[largestIdx] = truncateUtf8Bytes(out[largestIdx], targetBytes, notice);
+  }
+
+  return out;
+}
+
 /**
  * Build the static + recent-verbatim-tail rehydration sections injected ONCE right after
  * a native Antigravity CHECKPOINT (manual `/compact` or automatic compaction).
@@ -715,20 +840,28 @@ export function buildPostCheckpointRehydrationSections(params: {
   outputMode?: OutputMode;
   branch?: CampaignBranch | null;
   checkpointStepIndex: number;
+  /** Optional floor numbers already present verbatim AFTER the checkpoint (avoids duplicating live turns) */
+  excludeTailFloors?: Set<number>;
+  /** Optional strict UTF-8 byte budget for progressive retry fallback if host drops oversized hook payloads */
+  maxTotalBytes?: number;
 }): {
   sections: string[];
   constantKeys: string[];
   constantRecords: TriggeredLoreRecord[];
   rehydratedTailCount: number;
+  trimmedByBudget?: boolean;
 } {
   const keepTail = Math.max(0, params.campaign.keepTailTurns ?? 5);
+  const excludeFloors = params.excludeTailFloors;
 
-  // Merge prior handoffTail + current branch arcTurns, keeping the latest N unique floors verbatim
+  // Merge prior handoffTail + current branch arcTurns, keeping the latest N unique pre-checkpoint floors verbatim
   const byFloor = new Map<number, HandoffTailTurn>();
   for (const t of params.handoffTail) {
+    if (excludeFloors?.has(t.floor)) continue;
     byFloor.set(t.floor, t);
   }
   for (const t of params.arcTurns) {
+    if (excludeFloors?.has(t.floor)) continue;
     byFloor.set(t.floor, {
       floor: t.floor,
       arc: t.arc,
@@ -743,6 +876,66 @@ export function buildPostCheckpointRehydrationSections(params: {
       ? [...byFloor.values()].sort((a, b) => a.floor - b.floor).slice(-keepTail)
       : [];
 
+  const maxTotalBytes =
+    typeof params.maxTotalBytes === 'number' && params.maxTotalBytes > 0
+      ? Math.floor(params.maxTotalBytes)
+      : undefined;
+
+  let effectiveTail = mergedTail;
+  let trimmedByBudget = false;
+
+  const makeBanner = (tailCount: number, wasTrimmed: boolean) =>
+    [
+      CHECKPOINT_REHYDRATION_MARKER,
+      params.host === 'codex'
+        ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
+        : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下重新载入角色卡、预设规则、常驻世界书、当前持久化变量及最近 ${tailCount} 轮原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的剧情摘要衔接并继续推进故事。${
+            wasTrimmed
+              ? '（注：为适配宿主 Hook 单次体积上限，本次重注已自动精简较早尾部原文或超长静态索引，更早楼层与设定可随时用 `rp_recall_floors` / `rp_search_lore` 精确回查。）'
+              : ''
+          }`,
+    ].join('\n');
+
+  if (maxTotalBytes !== undefined) {
+    const staticOnly = buildSessionStartSections({
+      host: params.host,
+      campaign: params.campaign,
+      card: params.card,
+      preset: params.preset,
+      worldbooks: params.worldbooks,
+      archiveMarkdown: '',
+      handoffTail: [],
+      campaignVars: params.campaignVars,
+      tasteAnchors: params.tasteAnchors,
+      outputMode: params.outputMode,
+      branch: params.branch,
+      includeOpeningGreeting: mergedTail.length === 0,
+    });
+    const probeBanner = makeBanner(mergedTail.length, true);
+    const staticBytes = Buffer.byteLength(
+      [probeBanner, ...staticOnly.sections].join('\n\n---\n\n'),
+      'utf8',
+    );
+    const userName = params.campaign.userName || 'User';
+    if (mergedTail.length > 0) {
+      let remaining = maxTotalBytes - staticBytes - 260;
+      const keptRev: HandoffTailTurn[] = [];
+      for (let i = mergedTail.length - 1; i >= 0; i -= 1) {
+        const turnBytes = Buffer.byteLength(formatHandoffTailTurn(mergedTail[i], userName), 'utf8') + 12;
+        if (remaining >= turnBytes) {
+          keptRev.push(mergedTail[i]);
+          remaining -= turnBytes;
+        } else {
+          break;
+        }
+      }
+      effectiveTail = keptRev.reverse();
+      if (effectiveTail.length < mergedTail.length) {
+        trimmedByBudget = true;
+      }
+    }
+  }
+
   // Do NOT re-inject stale legacy archive.md here: the freshly generated native
   // <CONTEXT_SUMMARY> already supersedes older segment archives and prevents
   // outdated physical/scene snapshots from contradicting the latest state.
@@ -753,7 +946,7 @@ export function buildPostCheckpointRehydrationSections(params: {
     preset: params.preset,
     worldbooks: params.worldbooks,
     archiveMarkdown: '',
-    handoffTail: mergedTail,
+    handoffTail: effectiveTail,
     campaignVars: params.campaignVars,
     tasteAnchors: params.tasteAnchors,
     outputMode: params.outputMode,
@@ -761,18 +954,22 @@ export function buildPostCheckpointRehydrationSections(params: {
     includeOpeningGreeting: mergedTail.length === 0,
   });
 
-  const banner = [
-    CHECKPOINT_REHYDRATION_MARKER,
-    params.host === 'codex'
-      ? '以下为当前分支的完整设定与最近原文。结合先前共识和最新玩家要求衔接，保留 OOC 与剧场的区别。'
-      : `检测到本对话刚刚完成了原生上下文压缩（Checkpoint #${params.checkpointStepIndex}）。以下重新载入角色卡、预设规则、常驻世界书、当前持久化变量及最近 ${mergedTail.length} 轮原文；请与上方 \`<CONTEXT_SUMMARY>\` 中的剧情摘要衔接并继续推进故事。`,
-  ].join('\n');
+  let sections = [makeBanner(effectiveTail.length, trimmedByBudget), ...built.sections];
+  if (maxTotalBytes !== undefined) {
+    const beforeBytes = Buffer.byteLength(sections.join('\n\n---\n\n'), 'utf8');
+    if (beforeBytes > maxTotalBytes) {
+      trimmedByBudget = true;
+      sections[0] = makeBanner(effectiveTail.length, true);
+      sections = compactSectionsToByteBudget(sections, maxTotalBytes);
+    }
+  }
 
   return {
-    sections: [banner, ...built.sections],
+    sections,
     constantKeys: built.constantKeys,
     constantRecords: built.constantRecords,
-    rehydratedTailCount: mergedTail.length,
+    rehydratedTailCount: effectiveTail.length,
+    ...(trimmedByBudget ? { trimmedByBudget: true } : {}),
   };
 }
 
