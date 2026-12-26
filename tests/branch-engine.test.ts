@@ -285,6 +285,8 @@ describe('Branch DAG, Infinite Forking & Per-Branch Compaction', () => {
     );
     expect(parseTranscriptHeaderMeta(convFork1Path)?.arcNumber).toBe(1);
 
+    // Enable visible hook notices to verify Fork auto-detection banner when debug banners are shown
+    store.saveConfig({ hideHookNotices: false });
     const preFork1 = await runPreInvocation(
       {
         conversationId: 'conv-fork1',

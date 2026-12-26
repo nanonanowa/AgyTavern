@@ -292,6 +292,18 @@ export async function handleUiDispatch(
           ...(typeof args.showLoreTriggerNotice === 'boolean'
             ? { showLoreTriggerNotice: args.showLoreTriggerNotice }
             : {}),
+          ...(typeof args.hideHookNotices === 'boolean'
+            ? { hideHookNotices: args.hideHookNotices }
+            : {}),
+          ...(typeof args.stopContinuationLimit === 'number' &&
+          Number.isFinite(args.stopContinuationLimit)
+            ? {
+                stopContinuationLimit: Math.max(
+                  0,
+                  Math.min(20, Math.round(args.stopContinuationLimit)),
+                ),
+              }
+            : {}),
           ...(args.branchSortOrder === 'recent' ||
           args.branchSortOrder === 'tree' ||
           args.branchSortOrder === 'floors'

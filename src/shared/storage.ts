@@ -66,6 +66,8 @@ export const DEFAULT_CONFIG: GlobalConfig = {
   showStatusBadge: true,
   outputMode: 'chat_inline',
   showLoreTriggerNotice: false,
+  hideHookNotices: true,
+  stopContinuationLimit: 6,
   branchSortOrder: 'recent',
   cardSortOrder: 'recent',
   themePreset: 'auto',

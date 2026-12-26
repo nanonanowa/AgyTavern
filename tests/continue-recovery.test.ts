@@ -705,6 +705,47 @@ describe('/continue quota & network interruption recovery', () => {
         root,
       );
       expect(stop4.decision).toBeUndefined();
+
+      // Configurable stopContinuationLimit: setting 0 disables Stop auto-continuation completely
+      store.saveConfig({ stopContinuationLimit: 0 });
+      const freshTurn = [
+        { step_index: 60, type: 'USER_INPUT', content: '<USER_REQUEST>\n下一轮测试关闭续跑\n</USER_REQUEST>' },
+        {
+          step_index: 61,
+          type: 'PLANNER_RESPONSE',
+          content: '这段正文超过八十个字符且故意不调用任何提交工具，用来验证当 stopContinuationLimit 为零时 Stop 钩子不会拉起续跑。'.repeat(2),
+        },
+      ];
+      writeJsonl(transcriptPath, freshTurn);
+      writeJsonl(fullPath, freshTurn);
+      const stopDisabled = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        root,
+      );
+      expect(stopDisabled.decision).toBeUndefined();
+
+      // Setting stopContinuationLimit: 1 caps even tool-progress turns at exactly 1 continuation
+      store.saveConfig({ stopContinuationLimit: 1 });
+      const stopCap1 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        root,
+      );
+      expect(stopCap1.decision).toBe('continue');
+
+      const afterOneTool = [
+        ...freshTurn,
+        { step_index: 62, type: 'SYSTEM_MESSAGE', content: stopCap1.reason! },
+        { step_index: 63, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: {} }] },
+        { step_index: 64, type: 'GENERIC', content: '🎲 ok' },
+        { step_index: 65, type: 'PLANNER_RESPONSE', content: '继续写了一段超过八十字符的正文但又停下来没有提交工具，验证上限为 1 时不再继续拉起。'.repeat(2) },
+      ];
+      writeJsonl(transcriptPath, afterOneTool);
+      writeJsonl(fullPath, afterOneTool);
+      const stopCap1Second = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stopCap1Second.decision).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -487,6 +487,8 @@ function AgyTavernApp() {
         showStatusBadge: next.config?.showStatusBadge,
         outputMode: next.config?.outputMode || 'chat_inline',
         showLoreTriggerNotice: Boolean(next.config?.showLoreTriggerNotice),
+        hideHookNotices: next.config?.hideHookNotices !== false,
+        stopContinuationLimit: next.config?.stopContinuationLimit ?? 6,
         draftLen: next.archiveDraft?.length || 0,
         archLen: next.archive?.length || 0,
         cards: next.cards?.length || 0,
@@ -3064,6 +3066,21 @@ function AgyTavernApp() {
                                   }
                                 />
                                 <span>在对话流内回显本轮触发的世界书</span>
+                              </label>
+
+                              <label className="check-label typo-check">
+                                <input
+                                  type="checkbox"
+                                  disabled={busy}
+                                  checked={state.config.hideHookNotices !== false}
+                                  onChange={(e) =>
+                                    callTool('rp_app_update_campaign', {
+                                      action: 'update_ui_config',
+                                      hideHookNotices: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>隐藏主对话框的 Hook 与压缩重注提示</span>
                               </label>
                             </div>
                           )}

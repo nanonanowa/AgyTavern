@@ -163,8 +163,9 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
       expect(startText).toContain('安科 / 跑团骰子');
       expect(startText).toContain('rp_ext_call');
       const startCardMd = String(
-        startOut.injectSteps!.find((s) => s.systemMessage.metadata?.user_markdown)?.systemMessage.metadata
-          ?.user_markdown || '',
+        startOut.injectSteps!.find(
+          (s) => !s.systemMessage.systemMessage && s.systemMessage.metadata?.user_markdown,
+        )?.systemMessage.metadata?.user_markdown || '',
       );
       expect(startCardMd).toContain('扩展：🎲安科与跑团骰子');
 

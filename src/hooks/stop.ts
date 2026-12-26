@@ -17,7 +17,8 @@ export interface StopPayload {
   continuationActive?: boolean;
 }
 
-const MAX_STOP_CONTINUATIONS_PER_TURN = 6;
+const DEFAULT_STOP_CONTINUATIONS_PER_TURN = 6;
+const MAX_STOP_CONTINUATIONS_CAP = 20;
 
 function buildStopContinuationReason(params: {
   campaignId: string;
@@ -122,8 +123,13 @@ export async function runStop(
         (savedToolCountForTurn === undefined || toolStepsInTurn > savedToolCountForTurn)
       : savedToolCountForTurn !== undefined && toolStepsInTurn > savedToolCountForTurn);
 
+  const maxStopContinuations =
+    typeof cfg.stopContinuationLimit === 'number' && Number.isFinite(cfg.stopContinuationLimit)
+      ? Math.max(0, Math.min(MAX_STOP_CONTINUATIONS_CAP, Math.round(cfg.stopContinuationLimit)))
+      : DEFAULT_STOP_CONTINUATIONS_PER_TURN;
   const allowAutoCommitRetry =
-    retriesThisTurn < MAX_STOP_CONTINUATIONS_PER_TURN &&
+    maxStopContinuations > 0 &&
+    retriesThisTurn < maxStopContinuations &&
     (retriesThisTurn === 0
       ? !payload.continuationActive || continuationIsStaleFromEarlierTurn
       : madeToolProgressSinceLastRetry);

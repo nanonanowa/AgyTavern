@@ -390,6 +390,8 @@ export interface StudioState {
     showStatusBadge?: boolean;
     outputMode?: 'chat_inline' | 'side_panel';
     showLoreTriggerNotice?: boolean;
+    hideHookNotices?: boolean;
+    stopContinuationLimit?: number;
     branchSortOrder?: 'recent' | 'tree' | 'floors';
     cardSortOrder?: 'recent' | 'name' | 'imported';
     themePreset?: BuiltinThemeId;

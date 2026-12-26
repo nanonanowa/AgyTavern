@@ -537,6 +537,10 @@ export interface GlobalConfig {
   outputMode: OutputMode;
   /** Whether to show an inline user-only notice in chat when dynamic worldbook entries trigger (default: false) */
   showLoreTriggerNotice: boolean;
+  /** Hide PreInvocation hook rows (`Hook Json PreInvocation >`) and auto-rehydration/fork notices in main chat (default: true) */
+  hideHookNotices?: boolean;
+  /** Max progress-gated Stop-hook auto-continuations per turn (0 = disabled, default: 6, max: 20) */
+  stopContinuationLimit?: number;
   /** Preferred ordering for the campaign branch list in UI (default: 'recent') */
   branchSortOrder?: BranchSortOrder;
   /** Preferred ordering for character cards in UI (default: 'recent') */

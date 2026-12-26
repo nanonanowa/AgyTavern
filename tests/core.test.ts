@@ -748,7 +748,9 @@ describe('AgyTavern Core & Hooks', () => {
         { conversationId: 'conv-stream', invocationNum: 0, lastUserInput: '/rp-start' },
         tmpRoot,
       );
-      const userCardStep = startChat.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
+      const userCardStep = startChat.injectSteps?.find(
+        (s) => !s.systemMessage.systemMessage && s.systemMessage.metadata?.user_markdown,
+      );
       expect(userCardStep).toBeDefined();
       expect(String(userCardStep!.systemMessage.metadata!.user_markdown)).toContain('你好，陈墨，雨停了。');
       expect(store.getCampaignSessions(camp.id).map((s) => s.conversationId)).toContain('conv-stream');
@@ -759,7 +761,9 @@ describe('AgyTavern Core & Hooks', () => {
         { conversationId: 'conv-stream-arc2', invocationNum: 0, lastUserInput: '/rp-start' },
         tmpRoot,
       );
-      const arc2Card = startArc2.injectSteps?.find((s) => s.systemMessage.metadata?.user_markdown);
+      const arc2Card = startArc2.injectSteps?.find(
+        (s) => !s.systemMessage.systemMessage && s.systemMessage.metadata?.user_markdown,
+      );
       expect(String(arc2Card?.systemMessage.metadata?.user_markdown || '')).toContain(
         'conversation://conv-stream',
       );

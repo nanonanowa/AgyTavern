@@ -398,6 +398,7 @@ describe('Native /compact pre-hook & automatic post-CHECKPOINT rehydration', () 
       );
 
       // 5. Next normal turn triggers ONE-SHOT automatic post-CHECKPOINT rehydration!
+      store.saveConfig({ hideHookNotices: false });
       const postCpTurn = await runPreInvocation(
         {
           conversationId: convId,
@@ -709,6 +710,98 @@ describe('Native /compact pre-hook & automatic post-CHECKPOINT rehydration', () 
       // Retry counter cleared once rehydration marker landed!
       const savedConv = store.getConversationHookState(convId);
       expect(savedConv?.rehydrationAttemptCount).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('respects hideHookNotices toggle: defaults to true (silent), turning off restores debug Hook rows & 🗜️ notice', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-hide-hook-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      const card = store.saveCard({
+        id: 'card_quiet',
+        name: '白川凛',
+        description: '测试角色',
+        personality: '',
+        scenario: '',
+        firstMessage: '开场白',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+      });
+      const camp = store.createCampaign({ name: '静音测试', cardId: card.id });
+      const convId = 'conv-hide-hook-1';
+      const transcriptFp = path.join(tmpRoot, 'transcript.jsonl');
+      fs.writeFileSync(
+        transcriptFp,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '开场' }),
+          JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '第一段' }),
+          JSON.stringify({ step_index: 2, type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const branch = store.getActiveBranch(camp.id)!;
+      store.saveBranch(camp.id, { ...branch, conversationId: convId, transcriptPath: transcriptFp });
+      store.saveConversationHookState(convId, {
+        campaignId: camp.id,
+        arcNumber: 1,
+        injectedLoreUids: {},
+        turnCounter: 1,
+        lastInjectedAt: new Date().toISOString(),
+        transcriptPath: transcriptFp,
+        sessionInjected: true,
+      });
+
+      // Default (hideHookNotices: true): /compact & rehydration steps get `<!-- -->` and 🗜️ notice is omitted
+      expect(store.getConfig().hideHookNotices).toBe(true);
+      const compactHidden = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '/compact', transcriptPath: transcriptFp },
+        tmpRoot,
+      );
+      expect((compactHidden.injectSteps || []).length).toBeGreaterThan(0);
+      for (const st of compactHidden.injectSteps || []) {
+        expect(st.systemMessage.systemMessage.length).toBeGreaterThan(0);
+        expect(st.systemMessage.metadata?.user_markdown).toBe('<!-- -->');
+      }
+
+      const rehydHidden = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '继续推进', transcriptPath: transcriptFp },
+        tmpRoot,
+      );
+      const rehydHiddenSteps = rehydHidden.injectSteps || [];
+      expect(rehydHiddenSteps.length).toBeGreaterThan(0);
+      for (const st of rehydHiddenSteps) {
+        expect(st.systemMessage.systemMessage.length).toBeGreaterThan(0);
+        expect(st.systemMessage.metadata?.user_markdown).toBe('<!-- -->');
+      }
+      expect(
+        rehydHiddenSteps.some((s) =>
+          String(s.systemMessage.metadata?.user_markdown || '').includes('检测到原生上下文压缩'),
+        ),
+      ).toBe(false);
+
+      // Disable hideHookNotices: false -> /compact has no silent user_markdown, and post-compact shows 🗜️ notice
+      store.saveConfig({ hideHookNotices: false });
+
+      const compactDebug = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '/compact', transcriptPath: transcriptFp },
+        tmpRoot,
+      );
+      expect((compactDebug.injectSteps || []).every((s) => !s.systemMessage.metadata?.user_markdown)).toBe(true);
+
+      const rehydDebug = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '再次推进', transcriptPath: transcriptFp },
+        tmpRoot,
+      );
+      const rehydDebugMds = (rehydDebug.injectSteps || [])
+        .map((s) => String(s.systemMessage.metadata?.user_markdown || ''))
+        .filter(Boolean);
+      expect(rehydDebugMds.some((m) => m.includes('检测到原生上下文压缩'))).toBe(true);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
