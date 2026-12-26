@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build:server": "tsc -p tsconfig.json",
-    "build:ui": "vite build && vite build --config vite.turnbar.config.ts",
+    "typecheck:ui": "tsc -p tsconfig.ui.json",
+    "build:ui": "npm run typecheck:ui && vite build && vite build --config vite.turnbar.config.ts",
     "build": "npm run build:server && npm run build:ui && node scripts/install-plugin.mjs",
     "install:plugin": "node scripts/install-plugin.mjs",
     "setup": "node scripts/setup.mjs install",

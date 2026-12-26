@@ -1280,7 +1280,7 @@ function AgyTavernApp() {
                 codexTarget: {
                   campaignId: state.activeCampaign?.id || '',
                   branchId: state.activeBranch?.id || '',
-                  head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns.at(-1)?.id || '',
+                  head: state.currentArcTurns.at(-1)?.id || state.priorArcTurns?.at(-1)?.id || '',
                 },
               }
             : {}),

@@ -5,8 +5,8 @@ import {
   formatBranchLabel,
   triggerBlobDownload,
   UI_CLIENT_VERSION,
-  type CgAssetItem,
   type StudioState,
+  type TurnCgAsset,
   type TurnItem,
 } from './ui-types';
 
@@ -53,7 +53,7 @@ interface TurnBarTurn {
   amendMode?: 'replace' | 'splice';
   revisionNumber?: number;
   cgCue?: { brief: string; caption?: string; aspectRatio?: string };
-  cgAssets?: CgAssetItem[];
+  cgAssets?: TurnCgAsset[];
 }
 
 interface TurnBarPayload {
@@ -700,9 +700,20 @@ function renderControlDrawer(): HTMLElement {
       const bSec = el('div', 'tb-section');
       bSec.appendChild(el('div', 'tb-section-title', `分支概览（共 ${studioState.branches.length} 条）`));
       const bRow = el('div', 'tb-row');
+      const hasMultiArc =
+        (studioState.arcNumbers?.length || 0) > 1 ||
+        (camp?.arcNumber || 1) > 1 ||
+        studioState.branches.some((b) => (b.arcNumber || 1) > 1);
       for (const br of studioState.branches.slice(0, 8)) {
         const cls = br.id === studioState.activeBranch?.id ? 'tb-tag gold' : 'tb-tag';
-        bRow.appendChild(el('span', cls, `${br.label} · ${br.totalFloors}楼`));
+        const brLabel = formatBranchLabel(br.label, br.arcNumber, hasMultiArc);
+        const floorText =
+          br.firstFloor && br.lastFloor && br.firstFloor > 1
+            ? br.firstFloor === br.lastFloor
+              ? `#${br.firstFloor}`
+              : `#${br.firstFloor}–#${br.lastFloor}`
+            : `${br.turnCount ?? 0} 楼`;
+        bRow.appendChild(el('span', cls, `${brLabel} · ${floorText}`));
       }
       const sessBtn = el('button', 'tb-btn', '发 /sessions 跳转分支');
       sessBtn.type = 'button';
@@ -723,7 +734,9 @@ function renderControlDrawer(): HTMLElement {
     const sel = el('select', 'tb-select');
     const activePresetId = studioState.activePreset?.id || camp?.presetId || '';
     for (const p of studioState.presets || []) {
-      const opt = el('option', '', `${p.name}（${p.enabledCount}/${p.moduleCount} 模块）`);
+      const mods = Array.isArray(p.modules) ? p.modules : [];
+      const enabledCount = mods.filter((m) => m.enabled).length;
+      const opt = el('option', '', `${p.name}（${enabledCount}/${mods.length} 模块）`);
       opt.value = p.id;
       if (p.id === activePresetId) opt.selected = true;
       sel.appendChild(opt);
@@ -748,6 +761,34 @@ function renderControlDrawer(): HTMLElement {
           `模块开关（${activePreset.modules.filter((m) => m.enabled).length}/${activePreset.modules.length}）`,
         ),
       );
+      const list = el('div', 'tb-check-list');
+      const renderModuleList = () => {
+        list.replaceChildren();
+        const q = presetFilter.trim().toLowerCase();
+        for (const m of activePreset.modules) {
+          if (q && !`${m.name} ${m.category} ${m.radioGroup || ''}`.toLowerCase().includes(q)) {
+            continue;
+          }
+          const label = el('label', 'tb-check-item');
+          const cb = el('input');
+          cb.type = 'checkbox';
+          cb.checked = m.enabled;
+          cb.disabled = busy;
+          cb.addEventListener('change', () => {
+            void runCampaignMutation({
+              action: 'toggle_module',
+              presetId: activePreset.id,
+              moduleId: m.id,
+              moduleEnabled: cb.checked,
+            });
+          });
+          label.append(cb, el('span', '', m.name));
+          const metaTxt = m.radioGroup ? `${m.category} · 互斥:${m.radioGroup}` : m.category;
+          label.appendChild(el('span', 'tb-check-meta', metaTxt));
+          list.appendChild(label);
+        }
+      };
+
       if (activePreset.modules.length > 6) {
         const filterInp = el('input', 'tb-note-input');
         filterInp.type = 'text';
@@ -755,36 +796,12 @@ function renderControlDrawer(): HTMLElement {
         filterInp.placeholder = '筛选模块…';
         filterInp.addEventListener('input', () => {
           presetFilter = filterInp.value;
-          render();
+          renderModuleList();
         });
         mHead.appendChild(filterInp);
       }
       mSec.appendChild(mHead);
-
-      const list = el('div', 'tb-check-list');
-      const q = presetFilter.trim().toLowerCase();
-      for (const m of activePreset.modules) {
-        if (q && !`${m.name} ${m.category} ${m.radioGroup || ''}`.toLowerCase().includes(q)) {
-          continue;
-        }
-        const label = el('label', 'tb-check-item');
-        const cb = el('input');
-        cb.type = 'checkbox';
-        cb.checked = m.enabled;
-        cb.disabled = busy;
-        cb.addEventListener('change', () => {
-          void runCampaignMutation({
-            action: 'toggle_module',
-            presetId: activePreset.id,
-            moduleId: m.id,
-            moduleEnabled: cb.checked,
-          });
-        });
-        label.append(cb, el('span', '', m.name));
-        const metaTxt = m.radioGroup ? `${m.category} · 互斥:${m.radioGroup}` : m.category;
-        label.appendChild(el('span', 'tb-check-meta', metaTxt));
-        list.appendChild(label);
-      }
+      renderModuleList();
       mSec.appendChild(list);
       body.appendChild(mSec);
     }
