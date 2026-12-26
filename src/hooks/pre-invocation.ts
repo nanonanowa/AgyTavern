@@ -897,7 +897,7 @@ export async function runPreInvocation(
         `- 检测到上一轮已输出 ${proseLen} 字剧情正文但尚未调用 \`rp_commit_turn\` 归档（已输出部分末尾停在：「…${tailAnchor}」）。`,
         `- 请先判断该末尾落点：`,
         `  1) **若上一轮剧情场景其实已自然收尾**（只差提交元数据）：**绝对不要重复输出任何正文**，立即直接调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`），工具返回后仅输出单个 \`✦\`；`,
-        `  2) **若上一轮正文在句子或段落中途被硬截断**：请**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字），写完后**必须在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与续写部分拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
+        `  2) **若上一轮正文在句子、扩展工具调用节点或段落中途被中断**：若末尾停在待调用扩展工具（如 \`rp_ext_call\`）的节点请先调用工具再顺着结果续写，否则**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字）；整楼写完末尾另起一行落 \`✦\` 并**在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与续写部分拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
       );
     }
     if (continueExtra) {
@@ -1083,6 +1083,8 @@ export async function runPreInvocation(
       convState.lastAutoCommitRetryStepIndex >= latestUserStepIndex
     ) {
       delete convState.lastAutoCommitRetryStepIndex;
+      delete convState.lastAutoCommitRetryCount;
+      delete convState.lastAutoCommitRetryToolCount;
     }
   }
   if (payload.transcriptPath) {

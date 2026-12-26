@@ -17,6 +17,23 @@ export interface StopPayload {
   continuationActive?: boolean;
 }
 
+const MAX_STOP_CONTINUATIONS_PER_TURN = 6;
+
+function buildStopContinuationReason(params: {
+  campaignId: string;
+  branchId: string;
+  hasActiveExtensions: boolean;
+}): string {
+  const { campaignId, branchId, hasActiveExtensions } = params;
+  const route = `\`campaignId: "${campaignId}", branchId: "${branchId}"\``;
+
+  if (hasActiveExtensions) {
+    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写（之后若再遇中途停笔调用，在段末另起一行落 \`✦\` 并同轮调用）；② 若整楼正文已全部写完，请立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+  }
+
+  return `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+}
+
 /**
  * Stop hook: strictly active ONLY on bound AgyTavern RP conversations (`allowFallback: false`).
  * Captures the full untruncated streamed assistant prose from `transcript_full.jsonl` and
@@ -75,22 +92,41 @@ export async function runStop(
       cmdUserInput,
     );
   const curUserStep = captured.latestUserStepIndex;
-  const alreadyRetriedThisTurn =
-    captured.hasAutoCommitRetry === true ||
-    (curUserStep !== undefined &&
+  const transcriptRetries = captured.autoCommitRetryCount ?? (captured.hasAutoCommitRetry ? 1 : 0);
+  const toolStepsInTurn = captured.toolStepsAfterLatestUser ?? 0;
+  const isSameTurnAsSavedRetry = Boolean(
+    curUserStep !== undefined &&
       convState?.lastAutoCommitRetryStepIndex !== undefined &&
-      convState.lastAutoCommitRetryStepIndex === curUserStep);
+      convState.lastAutoCommitRetryStepIndex === curUserStep,
+  );
+  const savedRetriesForTurn = isSameTurnAsSavedRetry
+    ? Math.max(1, convState?.lastAutoCommitRetryCount ?? 1)
+    : 0;
+  const savedToolCountForTurn = isSameTurnAsSavedRetry
+    ? convState?.lastAutoCommitRetryToolCount
+    : undefined;
+  const retriesThisTurn = Math.max(transcriptRetries, savedRetriesForTurn);
+
   const continuationIsStaleFromEarlierTurn = Boolean(
     payload.continuationActive &&
-      !alreadyRetriedThisTurn &&
+      retriesThisTurn === 0 &&
       curUserStep !== undefined &&
       ((convState?.lastAutoCommitRetryStepIndex !== undefined &&
         convState.lastAutoCommitRetryStepIndex < curUserStep) ||
         captured.hasEarlierAutoCommitRetry === true),
   );
+  const madeToolProgressSinceLastRetry =
+    retriesThisTurn > 0 &&
+    (transcriptRetries > 0
+      ? captured.hadToolCallSinceLastAutoRetry === true &&
+        (savedToolCountForTurn === undefined || toolStepsInTurn > savedToolCountForTurn)
+      : savedToolCountForTurn !== undefined && toolStepsInTurn > savedToolCountForTurn);
+
   const allowAutoCommitRetry =
-    !alreadyRetriedThisTurn &&
-    (!payload.continuationActive || continuationIsStaleFromEarlierTurn);
+    retriesThisTurn < MAX_STOP_CONTINUATIONS_PER_TURN &&
+    (retriesThisTurn === 0
+      ? !payload.continuationActive || continuationIsStaleFromEarlierTurn
+      : madeToolProgressSinceLastRetry);
 
   if (
     !captured.latestCommittedTurnId &&
@@ -101,11 +137,17 @@ export async function runStop(
   ) {
     if (payload.conversationId && convState && curUserStep !== undefined) {
       convState.lastAutoCommitRetryStepIndex = curUserStep;
+      convState.lastAutoCommitRetryCount = retriesThisTurn + 1;
+      convState.lastAutoCommitRetryToolCount = toolStepsInTurn;
       store.saveConversationHookState(payload.conversationId, convState);
     }
     return {
       decision: 'continue',
-      reason: `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 \`campaignId: "${campaign.id}", branchId: "${branch.id}"\`）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+      reason: buildStopContinuationReason({
+        campaignId: campaign.id,
+        branchId: branch.id,
+        hasActiveExtensions: (campaign.activeExtensionIds || []).length > 0,
+      }),
     };
   }
 

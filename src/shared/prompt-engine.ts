@@ -288,8 +288,8 @@ export function buildSessionStartSections(params: {
         '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches。',
         '- 归档成功即结束本轮，无需额外回复。归档失败时如实告知玩家。',
       ] : [
-        '- 正文写完后，**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**严禁先输出“本轮正文已完成，以下提交元数据”等预告语后停下不调工具**），以在正文下方渲染选项与状态底栏。',
-        '- 工具返回后，**仅输出单个 `✦` 结束本轮**（不要再输出任何文字、总结或道歉）。',
+        '- 正文写完后，**在正文末尾另起一行落单个 `✦` 并立刻在同一响应内附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**不要写“本轮正文已完成，以下提交元数据”等预告语**）。',
+        '- 工具返回后，**仅输出单个 `✦` 结束本轮**。',
       ]),
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
@@ -570,10 +570,13 @@ export function buildPreInvocationTail(params: {
     const routeHint = branchId
       ? `（传 \`campaignId: "${campaign.id}", branchId: "${branchId}"\`，勿传 \`game\`）`
       : `（传 \`campaignId: "${campaign.id}"\`，勿传 \`game\`）`;
+    const hasActiveExtensions = (campaign.activeExtensionIds || []).length > 0;
     ruleLines.push(
       params.host === 'codex'
         ? '直接在主聊天中写正文，写完同轮调用一次 `rp_commit_turn`，只交元数据。成功后结束本轮。'
-        : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签），写完同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
+        : hasActiveExtensions
+          ? `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；中途停笔调用扩展工具（\`rp_ext_call\`）时在段末另起一行落 \`✦\` 并立刻同轮调用，拿到结果后继续续写；整楼写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`
+          : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(

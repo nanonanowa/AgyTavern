@@ -595,6 +595,10 @@ export interface ConversationHookState {
   lastHandledUserStepIndex?: number;
   /** Latest USER_INPUT step_index for which Stop hook already issued an auto-commit retry */
   lastAutoCommitRetryStepIndex?: number;
+  /** Number of Stop-hook continuations already issued for `lastAutoCommitRetryStepIndex` */
+  lastAutoCommitRetryCount?: number;
+  /** Tool-step count observed after `lastAutoCommitRetryStepIndex` when Stop last continued */
+  lastAutoCommitRetryToolCount?: number;
   /**
    * False when silently pre-bound from the right sidebar before the first user turn;
    * triggers automatic one-shot static bundle injection on Turn 1. Undefined/true = already injected.

@@ -632,6 +632,12 @@ export interface LatestTurnTranscriptCapture {
   latestUserStepIndex?: number;
   /** True if a Stop-hook `[系统自动补录]` system message already ran AFTER the latest USER_INPUT */
   hasAutoCommitRetry?: boolean;
+  /** Number of Stop-hook `[系统自动补录]` messages emitted AFTER the latest USER_INPUT */
+  autoCommitRetryCount?: number;
+  /** Count of tool invocations observed AFTER the latest USER_INPUT */
+  toolStepsAfterLatestUser?: number;
+  /** True if at least one tool invocation happened AFTER the most recent `[系统自动补录]` in this turn */
+  hadToolCallSinceLastAutoRetry?: boolean;
   /** True if an earlier turn (BEFORE the latest USER_INPUT) triggered `[系统自动补录]` */
   hasEarlierAutoCommitRetry?: boolean;
 }
@@ -803,7 +809,7 @@ export function stripLegacyStoryWrappers(raw: string): string {
     .replace(/<\/?game\b[^>]*>/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-  return stripLeakedCotBlocks(unwrapped)
+  return stripTrailingToolSwitchAnchor(stripLeakedCotBlocks(unwrapped))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -818,6 +824,23 @@ function isBareTurnStub(text: string): boolean {
   if (t === '✦') return true;
   if (t.length < 140 && /^✦\s*第\s*#\d+\s*楼已(?:落笔|归档)/.test(t)) return true;
   return false;
+}
+
+const TRAILING_TOOL_SWITCH_ANCHOR_RE =
+  /(?:(?:\r?\n)[ \t]*|[ \t]*)✦(?:[ \t]*(?:Relevant tool call follows\.?|[^\n]{0,180}\b(?:rp_commit_turn|rp_ext_call|rp_recall_floors|rp_search_lore|tool\s+call)\b[^\n]*))?[ \t]*$/u;
+
+/**
+ * Strip AgyTavern's universal trailing tool-switch anchor (`✦`, emitted right before
+ * mid-turn tool calls or final `rp_commit_turn`) so archived reader prose & handoff
+ * tails stay clean without coupling core telemetry to any specific extension.
+ */
+export function stripTrailingToolSwitchAnchor(raw: string): string {
+  let out = String(raw || '').trimEnd();
+  if (!out) return '';
+  while (TRAILING_TOOL_SWITCH_ANCHOR_RE.test(out)) {
+    out = out.replace(TRAILING_TOOL_SWITCH_ANCHOR_RE, '').trimEnd();
+  }
+  return out.trim();
 }
 
 const TRAILING_COMMIT_TRANSITION_RE =
@@ -942,36 +965,70 @@ export function extractLatestTurnFromTranscript(
   let latestCommittedTurnId: string | undefined;
   let hadTransitionNote = false;
   let hasAutoCommitRetry = false;
+  let autoCommitRetryCount = 0;
+  let toolStepsAfterLatestUser = 0;
+  let hadToolCallSinceLastAutoRetry = false;
+  let prevStepWasToolCall = false;
 
   for (let i = anchorUserIdx + 1; i < records.length; i++) {
     const rec = records[i];
     const stepIdx = typeof rec.step_index === 'number' ? rec.step_index : i;
+    const isAfterLatestUser = i > latestUserIdx;
+
     if (
-      i > latestUserIdx &&
+      isAfterLatestUser &&
       rec.type === 'SYSTEM_MESSAGE' &&
       typeof rec.content === 'string' &&
       rec.content.includes('[系统自动补录]')
     ) {
       hasAutoCommitRetry = true;
-    } else if (
-      rec.type === 'PLANNER_RESPONSE' &&
-      typeof rec.content === 'string' &&
-      !isErroredPlannerResponseStep(rec)
-    ) {
-      const stripped = stripTrailingCommitTransitionNote(rec.content);
-      if (stripped.hadTransitionNote) hadTransitionNote = true;
-      if (
-        stripped.cleaned &&
-        !isBareTurnStub(stripped.cleaned) &&
-        !isPreToolScratchpadStep(rec, stripped.cleaned)
-      ) {
-        proseParts.push(stripped.cleaned);
+      autoCommitRetryCount += 1;
+      hadToolCallSinceLastAutoRetry = false;
+      prevStepWasToolCall = false;
+    } else if (rec.type === 'PLANNER_RESPONSE' && !isErroredPlannerResponseStep(rec)) {
+      const toolCalls = Array.isArray(rec.tool_calls)
+        ? rec.tool_calls
+        : Array.isArray(rec.toolCalls)
+          ? rec.toolCalls
+          : [];
+      if (isAfterLatestUser && toolCalls.length > 0) {
+        toolStepsAfterLatestUser += 1;
+        if (autoCommitRetryCount > 0) {
+          hadToolCallSinceLastAutoRetry = true;
+        }
+        prevStepWasToolCall = true;
+      } else {
+        prevStepWasToolCall = false;
+      }
+
+      if (typeof rec.content === 'string') {
+        const stripped = stripTrailingCommitTransitionNote(rec.content);
+        if (stripped.hadTransitionNote) hadTransitionNote = true;
+        const cleaned = stripTrailingToolSwitchAnchor(stripped.cleaned);
+        if (
+          cleaned &&
+          !isBareTurnStub(cleaned) &&
+          !isPreToolScratchpadStep(rec, cleaned)
+        ) {
+          proseParts.push(cleaned);
+        }
       }
     } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
+      if (isAfterLatestUser) {
+        if (!prevStepWasToolCall) {
+          toolStepsAfterLatestUser += 1;
+        }
+        if (autoCommitRetryCount > 0) {
+          hadToolCallSinceLastAutoRetry = true;
+        }
+      }
+      prevStepWasToolCall = false;
       const ref = parseCommittedRefFromText(rec.content, stepIdx);
       if (ref?.turnId) {
         latestCommittedTurnId = ref.turnId;
       }
+    } else {
+      prevStepWasToolCall = false;
     }
   }
 
@@ -982,6 +1039,9 @@ export function extractLatestTurnFromTranscript(
     ...(latestCommittedTurnId ? { latestCommittedTurnId } : {}),
     ...(hadTransitionNote ? { hadTransitionNote: true } : {}),
     ...(hasAutoCommitRetry ? { hasAutoCommitRetry: true } : {}),
+    autoCommitRetryCount,
+    toolStepsAfterLatestUser,
+    ...(hadToolCallSinceLastAutoRetry ? { hadToolCallSinceLastAutoRetry: true } : {}),
     ...(hasEarlierAutoCommitRetry ? { hasEarlierAutoCommitRetry: true } : {}),
   };
 }
@@ -1046,12 +1106,13 @@ export function inspectUncommittedTurnForContinue(params: {
     ) {
       const stripped = stripTrailingCommitTransitionNote(rec.content);
       if (stripped.hadTransitionNote) cur.hadTransitionNote = true;
+      const cleaned = stripTrailingToolSwitchAnchor(stripped.cleaned);
       if (
-        stripped.cleaned &&
-        !isBareTurnStub(stripped.cleaned) &&
-        !isPreToolScratchpadStep(rec, stripped.cleaned)
+        cleaned &&
+        !isBareTurnStub(cleaned) &&
+        !isPreToolScratchpadStep(rec, cleaned)
       ) {
-        cur.proseParts.push(stripped.cleaned);
+        cur.proseParts.push(cleaned);
       }
     } else if (rec.type === 'GENERIC' && typeof rec.content === 'string') {
       const ref = parseCommittedRefFromText(rec.content, stepIdx);

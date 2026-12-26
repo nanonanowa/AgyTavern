@@ -10,6 +10,7 @@ import {
   inspectUncommittedTurnForContinue,
   stripLeakedCotBlocks,
   stripTrailingCommitTransitionNote,
+  stripTrailingToolSwitchAnchor,
 } from '../src/shared/telemetry.js';
 
 function makeTempEnv() {
@@ -536,6 +537,174 @@ describe('/continue quota & network interruption recovery', () => {
         lastTurnExpectCommit: true,
       });
       expect(inspected?.accumulatedProse).toBe('门轴发出低沉的吱呀声，走廊里的油灯还在摇晃。');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('strips universal trailing tool-switch anchor (✦) per segment without coupling to extension emojis', () => {
+    expect(stripTrailingToolSwitchAnchor('10. 大成功 / 大失败\n\n✦')).toBe('10. 大成功 / 大失败');
+    expect(stripTrailingToolSwitchAnchor('她推开木门。✦')).toBe('她推开木门。');
+    expect(
+      stripTrailingToolSwitchAnchor('她推开木门。✦Relevant tool call follows.'),
+    ).toBe('她推开木门。');
+    expect(
+      stripTrailingToolSwitchAnchor(
+        '她推开木门。\n\n✦ जोडिएकाहरू (Calling `rp_commit_turn` now) — wait, no text!',
+      ),
+    ).toBe('她推开木门。');
+    expect(
+      stripTrailingToolSwitchAnchor('> **🎲 推门检定** `1d100<=50` → **22 · ✅ 成功**'),
+    ).toBe('> **🎲 推门检定** `1d100<=50` → **22 · ✅ 成功**');
+    // Extension-specific emojis are never stripped by core telemetry
+    expect(stripTrailingToolSwitchAnchor('她随手抛起一颗骰子 🎲')).toBe('她随手抛起一颗骰子 🎲');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-anchor-strip-'));
+    try {
+      const transcriptPath = path.join(root, 'transcript.jsonl');
+      const fullPath = path.join(root, 'transcript_full.jsonl');
+      const records = [
+        { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n去律师协会拿卷宗\n</USER_REQUEST>' },
+        {
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          content: '第一段正文。\n\n**【传闻是什么？】**\n1-9. 普通\n10. 大成功 / 大失败\n✦',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: {} }],
+        },
+        {
+          step_index: 3,
+          type: 'GENERIC',
+          content: '🎲 **掷骰结果（1 项）**：\n导游【传闻】 `1d10` → [9] = **9**',
+        },
+        {
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          content: '> **🎲 传闻** `1d10` → **9**\n\n第二段正文收尾。\n✦',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_commit_turn', args: {} }],
+        },
+        {
+          step_index: 5,
+          type: 'GENERIC',
+          content: '✦ 第 #1 楼已归档 [id:turn_anchor_1]',
+        },
+        { step_index: 6, type: 'PLANNER_RESPONSE', content: '✦' },
+      ];
+      writeJsonl(transcriptPath, records);
+      writeJsonl(fullPath, records);
+
+      const cap = extractLatestTurnFromTranscript(transcriptPath, 'conv-anchor-1');
+      expect(cap?.streamedProse).toBe(
+        '第一段正文。\n\n**【传闻是什么？】**\n1-9. 普通\n10. 大成功 / 大失败\n\n> **🎲 传闻** `1d10` → **9**\n\n第二段正文收尾。',
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('allows multi-step Stop continuations when mid-turn extension calls make real tool progress, and halts immediately when stalled', async () => {
+    const { root, store, camp, convId, transcriptPath, fullPath } = makeTempEnv();
+    try {
+      // Works for ANY mounted extension (not hardcoded to dice)
+      store.saveCampaign({ ...camp, activeExtensionIds: ['custom-ext'] });
+
+      // PreInvocation anchor includes universal ✦ mid-turn & end-of-turn tool-switch hint
+      const pre = await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '先去第一东京律师协会', transcriptPath },
+        root,
+      );
+      const preText = (pre.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+      expect(preText).toContain('中途停笔调用扩展工具（`rp_ext_call`）时在段末另起一行落 `✦`');
+      expect(preText).toContain('整楼写完末尾另起一行落 `✦`');
+
+      // Step 1: Part 1 ends at an unrolled 1d10 table with tcs=[]
+      const part1 = [
+        { step_index: 35, type: 'USER_INPUT', content: '<USER_REQUEST>\n先去第一东京律师协会\n</USER_REQUEST>' },
+        {
+          step_index: 37,
+          type: 'PLANNER_RESPONSE',
+          content:
+            '从帝国法务大厦走出去七分钟就到了律师协会窗口，职员压低声音说起了九条凛音的传闻。\n\n**【传闻是什么？】**\n1-8. 庭审狠辣\n9. 正主撞上\n10. 大成功 / 大失败',
+        },
+      ];
+      writeJsonl(transcriptPath, part1);
+      writeJsonl(fullPath, part1);
+
+      const stop1 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        root,
+      );
+      expect(stop1.decision).toBe('continue');
+      expect(stop1.reason).toContain('[系统自动补录]');
+      expect(stop1.reason).toContain('mcp_agy-tavern_agy-tavern_rp_ext_call');
+
+      // Step 2: Model rolls dice (pure tool_call without content) + writes Part 2 ending at another table (tcs=[])
+      const part2 = [
+        ...part1,
+        { step_index: 38, type: 'SYSTEM_MESSAGE', content: stop1.reason! },
+        {
+          step_index: 39,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: { extension: 'dice', action: 'roll' } }],
+        },
+        { step_index: 40, type: 'GENERIC', content: '🎲 **掷骰结果（1 项）**：\n导游【传闻】 `1d10` → [9] = **9**' },
+        {
+          step_index: 41,
+          type: 'PLANNER_RESPONSE',
+          content:
+            '> **🎲 传闻** `1d10` → **9**\n\n一道清冷平稳的女声毫无征兆地从身后的大理石廊柱旁传了过来。\n\n**【九条凛音的反应？】**\n1-9. 冷淡警告\n10. 大成功 / 大失败',
+        },
+      ];
+      writeJsonl(transcriptPath, part2);
+      writeJsonl(fullPath, part2);
+
+      // Even though continuationActive=true, real tool progress happened -> Stop #2 MUST continue!
+      const stop2 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stop2.decision).toBe('continue');
+      expect(stop2.reason).toContain('mcp_agy-tavern_agy-tavern_rp_ext_call');
+
+      // Step 3: Model rolls second dice + writes final prose, forgets rp_commit_turn
+      const part3 = [
+        ...part2,
+        { step_index: 42, type: 'SYSTEM_MESSAGE', content: stop2.reason! },
+        {
+          step_index: 43,
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ name: 'mcp_agy-tavern_agy-tavern_rp_ext_call', args: { extension: 'dice', action: 'roll' } }],
+        },
+        { step_index: 44, type: 'GENERIC', content: '🎲 **掷骰结果（1 项）**：\n导游【反应】 `1d10` → [4] = **4**' },
+        {
+          step_index: 45,
+          type: 'PLANNER_RESPONSE',
+          content: '> **🎲 九条凛音的反应** `1d10` → **4**\n\n她指尖微僵半秒，随即冷淡地合上文件夹，转身步入法庭侧廊。',
+        },
+      ];
+      writeJsonl(transcriptPath, part3);
+      writeJsonl(fullPath, part3);
+
+      const stop3 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stop3.decision).toBe('continue');
+      expect(stop3.reason).toContain('mcp_agy-tavern_agy-tavern_rp_commit_turn');
+
+      // Step 4: If model ignores Stop #3 and emits plain text with NO tool call -> Stop MUST halt (zero infinite loop!)
+      const stalled = [
+        ...part3,
+        { step_index: 46, type: 'SYSTEM_MESSAGE', content: stop3.reason! },
+        { step_index: 47, type: 'PLANNER_RESPONSE', content: '走廊重新安静了下来。' },
+      ];
+      writeJsonl(transcriptPath, stalled);
+      writeJsonl(fullPath, stalled);
+
+      const stop4 = await runStop(
+        { conversationId: convId, transcriptPath, terminationReason: 'NO_TOOL_CALL', continuationActive: true },
+        root,
+      );
+      expect(stop4.decision).toBeUndefined();
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
