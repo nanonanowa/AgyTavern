@@ -90,7 +90,11 @@ function trimBlankEdges(lines: string[]): string[] {
   return lines.slice(start, end);
 }
 
-function findMatchingSectionIndex(sections: MarkdownSection[], query: string): number {
+function findMatchingSectionIndex(
+  sections: MarkdownSection[],
+  query: string,
+  opts?: { allowSubstring?: boolean },
+): number {
   const rawTarget = String(query || '').replace(/^#+\s*/, '').trim();
   if (!rawTarget) return -1;
 
@@ -110,15 +114,17 @@ function findMatchingSectionIndex(sections: MarkdownSection[], query: string): n
   if (normMatches.length === 1) return normMatches[0];
 
   // 3. Unambiguous substring match (e.g. "主角档案" -> "主角建卡档案：艾琳娜")
-  const subMatches: number[] = [];
-  sections.forEach((s, idx) => {
-    if (s.level === 0) return;
-    const normSec = normalizeMatchKey(s.heading);
-    if (normSec && (normSec.includes(normTarget) || normTarget.includes(normSec))) {
-      subMatches.push(idx);
-    }
-  });
-  if (subMatches.length === 1) return subMatches[0];
+  if (opts?.allowSubstring !== false) {
+    const subMatches: number[] = [];
+    sections.forEach((s, idx) => {
+      if (s.level === 0) return;
+      const normSec = normalizeMatchKey(s.heading);
+      if (normSec && (normSec.includes(normTarget) || normTarget.includes(normSec))) {
+        subMatches.push(idx);
+      }
+    });
+    if (subMatches.length === 1) return subMatches[0];
+  }
 
   return -1;
 }
@@ -305,10 +311,50 @@ export function applyPanelPatchToContent(baseContent: string, patch: PanelPatch)
   const defaultHeadingLevel =
     sections.find((s) => s.level > 0)?.level ?? 3;
 
-  // 1. Remove entire sections
+  // 1. Remove entire sections (conservative matching: never use loose substring matching,
+  //    and never wipe out the sole section targeted by upsertItems/appendToSections in the same patch)
   if (patch.removeSections && patch.removeSections.length > 0) {
+    const incrementalTargetRaws = new Set<string>();
+    const incrementalTargetNorms = new Set<string>();
+    for (const key of [
+      ...Object.keys(patch.upsertItems || {}),
+      ...Object.keys(patch.appendToSections || {}),
+    ]) {
+      const clean = key.replace(/^#+\s*/, '').trim();
+      if (!clean) continue;
+      incrementalTargetRaws.add(clean);
+      const norm = normalizeMatchKey(clean);
+      if (norm) incrementalTargetNorms.add(norm);
+    }
+
     for (const secName of patch.removeSections) {
-      const idx = findMatchingSectionIndex(sections, secName);
+      const rawTarget = String(secName || '').replace(/^#+\s*/, '').trim();
+      if (!rawTarget) continue;
+      const normTarget = normalizeMatchKey(rawTarget);
+
+      if (normTarget && incrementalTargetNorms.has(normTarget)) {
+        // Same normalized section is being incrementally updated in this patch:
+        // only remove an exact duplicate heading when another section with the same normalized key remains.
+        const sameNormIdxs: number[] = [];
+        sections.forEach((s, i) => {
+          if (s.level > 0 && normalizeMatchKey(s.heading) === normTarget) {
+            sameNormIdxs.push(i);
+          }
+        });
+        if (sameNormIdxs.length > 1) {
+          const exactDupIdx = sameNormIdxs.find(
+            (i) =>
+              sections[i].heading.trim() === rawTarget &&
+              !incrementalTargetRaws.has(sections[i].heading.trim()),
+          );
+          if (exactDupIdx !== undefined) {
+            sections.splice(exactDupIdx, 1);
+          }
+        }
+        continue;
+      }
+
+      const idx = findMatchingSectionIndex(sections, rawTarget, { allowSubstring: false });
       if (idx !== -1) {
         sections.splice(idx, 1);
       }

@@ -124,6 +124,47 @@ describe('panel-ledger: persisted panels and incremental panelPatches', () => {
     expect(flat).not.toContain('SAN');
   });
 
+  it('guards removeSections from wiping a section targeted by upsertItems in the same patch or via loose substring match', () => {
+    // Regression: model mistakenly calls removeSections:["人物关系网"] + upsertItems:{"人物关系网（防通胀好感基准：50）": {...}}
+    // thinking an earlier fuzzy upsert created a duplicate heading -> must preserve all untouched NPCs!
+    const guarded = applyPanelPatchToContent(SAMPLE_LEDGER, {
+      key: 'character_ledger',
+      removeSections: ['人物关系网', '档案'], // '档案' is only a loose substring of 主角建卡档案 -> must NOT delete
+      upsertItems: {
+        '人物关系网（防通胀好感基准：50）': {
+          守钟人: '`88`（庭审联手大胜）',
+          新角色: '`60`（首次登场）',
+        },
+      },
+    });
+    expect(guarded).toContain('### 🪪 主角建卡档案：林澈（20岁 · 雾钟学徒）');
+    expect(guarded).toContain('### 🤝 人物关系网（防通胀好感基准：50）');
+    expect(guarded).toContain('- **守钟人**：`88`（庭审联手大胜）');
+    expect(guarded).toContain('- **医官**：`50`（职业警觉与学术审视）');
+    expect(guarded).toContain('- **信使**：`50`（在旁关切观察中）');
+    expect(guarded).toContain('- **新角色**：`60`（首次登场）');
+
+    // When a real duplicate heading DOES exist alongside the canonical one, removeSections deletes only the exact duplicate
+    const withRealDup = [
+      SAMPLE_LEDGER,
+      '',
+      '### 人物关系网',
+      '- **重复残留**：`1`',
+    ].join('\n');
+    const deduped = applyPanelPatchToContent(withRealDup, {
+      key: 'character_ledger',
+      removeSections: ['人物关系网'],
+      upsertItems: {
+        '人物关系网（防通胀好感基准：50）': {
+          守钟人: '`90`',
+        },
+      },
+    });
+    expect(deduped).not.toContain('重复残留');
+    expect(deduped).toContain('- **医官**：`50`（职业警觉与学术审视）');
+    expect(deduped).toContain('- **守钟人**：`90`');
+  });
+
   it('carries forward unchanged persisted panels across turns, keeps ephemeral panels per-turn, and auto-promotes ancestor panels on patch', () => {
     // Turn 1: persisted ledger + ephemeral dice panel
     const t1 = resolveCommitPanelsAndPersistedState({
