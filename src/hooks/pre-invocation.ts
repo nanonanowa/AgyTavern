@@ -729,9 +729,37 @@ export async function runPreInvocation(
   }
 
   // Automatic post-CHECKPOINT rehydration (protects both manual `/compact` and native auto-compaction!):
+  // Progressive retry fallback: if a previous attempt for the SAME checkpoint was silently dropped by
+  // the host (e.g. total hook stdout cap), automatically tighten the byte budget on retry instead of
+  // looping forever on the same oversized payload.
   const rehydrationSteps: HookInjectStep[] = [];
   let rehydratedTailCount = 0;
+  let rehydrationAttempt = 0;
+  let rehydrationTrimmedByBudget = false;
   if (liveTelemetry?.needsCheckpointRehydration) {
+    const cpStep = liveTelemetry.latestCheckpointStepIndex;
+    rehydrationAttempt =
+      convState.lastRehydrationAttemptCheckpointStep === cpStep
+        ? (convState.rehydrationAttemptCount || 0) + 1
+        : 1;
+    convState.lastRehydrationAttemptCheckpointStep = cpStep;
+    convState.rehydrationAttemptCount = rehydrationAttempt;
+
+    const maxRehydrationBytes =
+      rehydrationAttempt <= 1
+        ? undefined
+        : rehydrationAttempt === 2
+          ? 84_000
+          : 44_000;
+
+    // If rehydration was delayed by 1+ turns after CHECKPOINT, exclude floors already committed
+    // AFTER the checkpoint (they are already verbatim in the live post-compact conversation).
+    const postCheckpointFloors = new Set<number>(
+      liveTelemetry.committedRefs
+        .filter((ref) => ref.stepIndex > cpStep && typeof ref.floor === 'number')
+        .map((ref) => ref.floor as number),
+    );
+
     const campaignVars = store.getCampaignVars(campaign.id, branch.id);
     const tasteAnchors =
       campaign.injectTasteAnchors === false
@@ -752,7 +780,9 @@ export async function runPreInvocation(
       tasteAnchors,
       outputMode: 'chat_inline',
       branch,
-      checkpointStepIndex: liveTelemetry.latestCheckpointStepIndex,
+      checkpointStepIndex: cpStep,
+      ...(postCheckpointFloors.size > 0 ? { excludeTailFloors: postCheckpointFloors } : {}),
+      ...(maxRehydrationBytes !== undefined ? { maxTotalBytes: maxRehydrationBytes } : {}),
     });
     const [rehydrationBanner, ...rehydrationBody] = rehydration.sections;
     const processedRehydration = await runSessionStartProcessor({
@@ -770,11 +800,15 @@ export async function runPreInvocation(
       rehydrationSteps.push({ systemMessage: { systemMessage: chunk } });
     }
     rehydratedTailCount = rehydration.rehydratedTailCount;
+    rehydrationTrimmedByBudget = Boolean(rehydration.trimmedByBudget);
 
     const resetLoreUids: Record<string, number> = {};
     for (const k of rehydration.constantKeys) resetLoreUids[k] = 0;
     convState.injectedLoreUids = resetLoreUids;
     convState.triggeredLoreLog = rehydration.constantRecords;
+  } else if (liveTelemetry) {
+    delete convState.lastRehydrationAttemptCheckpointStep;
+    delete convState.rehydrationAttemptCount;
   }
 
   // Native `/continue` (or `/rp-continue`) recovery hook:
@@ -1008,13 +1042,19 @@ export async function runPreInvocation(
     !isSingleTurnOoc &&
     (cgPolicy.mode === 'suggest' ||
       (cgPolicy.mode === 'auto' && shouldAutoTriggerCg(store, campaign, branch, nextStoryFloor)));
+  const isRehydrationTurn = rehydrationSteps.length > 0;
   const tail = buildPreInvocationTail({
     campaign,
     card,
     preset,
     worldbooks,
     lastUserInput: effectiveUserInput,
-    recentTurns: arcTurns,
+    // On the one-shot post-CHECKPOINT rehydration turn, `injectedLoreUids` was just reset
+    // to constant-only. Scanning pre-compact `arcTurns` here would re-trigger dozens of
+    // compacted worldbook entries in a single turn (bloating hook stdout by 100KB+ and
+    // re-inflating fresh context). Scan ONLY `lastUserInput` on this turn; skip lore scan
+    // completely on emergency retry fallback (attempt >= 3) to guarantee tiny hook stdout.
+    recentTurns: isRehydrationTurn ? [] : arcTurns,
     alreadyInjectedKeys: alreadyInjected,
     estimatedArcTokens: estimatedTokens,
     extraPreBlocks,
@@ -1022,6 +1062,7 @@ export async function runPreInvocation(
     outputMode: 'chat_inline',
     effectiveMode,
     isSingleTurnOoc,
+    skipLoreScan: rehydrationAttempt >= 3,
     branchId: branch.id,
     suggestAmendHint:
       effectiveMode === 'theater' && arcTurns.length > 0 && (wasPrevOoc || mentionsRewrite),
@@ -1087,21 +1128,23 @@ export async function runPreInvocation(
     ...extSlashSteps,
   ];
   if (tail.text.trim()) {
-    injectSteps.push({ systemMessage: { systemMessage: tail.text } });
+    for (const chunk of splitIntoHookChunks(tail.text)) {
+      injectSteps.push({ systemMessage: { systemMessage: chunk } });
+    }
   }
 
   if (forkNoticeStep) {
     injectSteps.push(forkNoticeStep);
   }
 
-  if (rehydrationSteps.length > 0) {
+  if (rehydrationSteps.length > 0 && rehydrationAttempt < 3) {
     injectSteps.push({
       systemMessage: {
         systemMessage: '',
         metadata: {
           user_markdown: `> 🗜️ *检测到原生上下文压缩，已重新载入角色卡、预设规则、常驻世界书、当前变量${
             rehydratedTailCount > 0 ? `与最近 ${rehydratedTailCount} 轮原文` : ''
-          }，可继续游玩*`,
+          }${rehydrationTrimmedByBudget ? '（已自动适配 Hook 体积上限）' : ''}，可继续游玩*`,
         },
       },
     });

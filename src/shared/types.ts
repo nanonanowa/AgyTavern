@@ -604,6 +604,10 @@ export interface ConversationHookState {
   sessionInjectedAtStepIndex?: number;
   /** True once an inline `#0` rp_session_anchor card has been mounted in this conversation */
   sessionAnchored?: boolean;
+  /** Checkpoint step_index for which PreInvocation last attempted post-CHECKPOINT rehydration */
+  lastRehydrationAttemptCheckpointStep?: number;
+  /** Consecutive rehydration attempts made for `lastRehydrationAttemptCheckpointStep` without the marker landing */
+  rehydrationAttemptCount?: number;
 }
 
 export interface HookRuntimeState {

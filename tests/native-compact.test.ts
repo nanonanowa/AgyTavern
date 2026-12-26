@@ -477,4 +477,240 @@ describe('Native /compact pre-hook & automatic post-CHECKPOINT rehydration', () 
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('prevents post-compact pre-history lore avalanche, chunks oversized tail steps, excludes live post-checkpoint floors, and falls back progressively on repeated host drops', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agytavern-cp-guard-'));
+    try {
+      const store = new TavernStore(tmpRoot);
+      // Create 12 heavy dynamic worldbook entries (~4KB each) whose keywords appear in pre-compact turns
+      const wbEntries = Array.from({ length: 12 }, (_, idx) => ({
+        uid: `dyn_${idx}`,
+        comment: `大型动态设定条目_${idx}`,
+        content: `条目${idx}详细设定：` + '这是一段非常详细的背景资料。'.repeat(130),
+        keys: [`秘词${idx}`],
+        secondaryKeys: [],
+        constant: false,
+        enabled: true,
+        selective: false,
+        order: 10 + idx,
+        position: 'before_char' as const,
+        depth: 4,
+        useRegex: false,
+      }));
+      // Plus a large constant entry so Attempt 3 static compaction is exercised too
+      wbEntries.push({
+        uid: 'const_big',
+        comment: '大型常驻世界书索引',
+        content: '常驻世界索引：' + '包含大量星域与势力目录词条。'.repeat(700),
+        keys: [],
+        secondaryKeys: [],
+        constant: true,
+        enabled: true,
+        selective: false,
+        order: 1,
+        position: 'before_char' as const,
+        depth: 0,
+        useRegex: false,
+      });
+      const wb = store.saveWorldbook({
+        id: 'wb_heavy',
+        name: '大型世界书',
+        entries: wbEntries,
+        importedAt: new Date().toISOString(),
+      });
+      const card = store.saveCard({
+        id: 'card_heavy',
+        name: '白川凛',
+        description: '理工特待生。' + '角色背景设定详情。'.repeat(400),
+        personality: '冷静理性',
+        scenario: '见泷原',
+        firstMessage: '开场白。',
+        alternateGreetings: [],
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '保持严谨叙事。',
+        creatorNotes: '',
+        tags: [],
+        embeddedLorebook: [],
+        importedAt: new Date().toISOString(),
+      });
+      const camp = store.saveCampaign({
+        id: 'camp_heavy',
+        name: '重型世界书测试',
+        cardId: card.id,
+        presetId: '',
+        activeWorldbookIds: [wb.id],
+        greetingIndex: 0,
+        userName: '玩家',
+        userPersona: '',
+        mode: 'theater',
+        arcNumber: 1,
+        keepTailTurns: 10,
+        warnTokenK: 256,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        compactionCount: 0,
+      });
+      store.saveConfig({ activeCampaignId: camp.id });
+
+      const convId = 'conv-heavy-cp';
+      const transcriptDir = path.join(tmpRoot, 'brain', convId, '.system_generated', 'logs');
+      fs.mkdirSync(transcriptDir, { recursive: true });
+      const transcriptFp = path.join(transcriptDir, 'transcript.jsonl');
+
+      await runPreInvocation(
+        { conversationId: convId, invocationNum: 0, lastUserInput: '/rp-start', transcriptPath: transcriptFp },
+        tmpRoot,
+      );
+      const branch = store.getActiveBranch(camp.id)!;
+
+      // Seed 10 pre-compact heavy floors mentioning all 12 keywords, plus 1 post-checkpoint floor (#11)
+      const committedLines: string[] = [
+        JSON.stringify({
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `[AgyTavern · 当前剧目：${camp.name} | 第 1 段 | id:${camp.id}]`,
+        }),
+      ];
+      for (let i = 1; i <= 10; i += 1) {
+        const kwList = wbEntries.slice(0, 12).map((e) => e.keys[0]).join('、');
+        const t = store.appendTurn(camp.id, {
+          mode: 'theater',
+          userMessage: `行动 ${i}`,
+          game: `第${i}楼正文（含关键词：${kwList}）：` + '精细叙事段落内容展开。'.repeat(260),
+          options: ['继续'],
+          comment: '',
+          conversationId: convId,
+          branchId: branch.id,
+        });
+        committedLines.push(
+          JSON.stringify({
+            step_index: i * 2,
+            type: 'GENERIC',
+            status: 'DONE',
+            content: `✦ 第 #${t.floor} 楼已归档（第 1 段） [id:${t.id}]`,
+          }),
+        );
+      }
+      committedLines.push(
+        JSON.stringify({
+          step_index: 30,
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          output_tokens: 3000,
+        }),
+      );
+      // Floor #11 was committed AFTER step 30 CHECKPOINT (already verbatim in live chat)
+      const t11 = store.appendTurn(camp.id, {
+        mode: 'theater',
+        userMessage: '压缩后的行动',
+        game: '第11楼已经存在于当前活跃对话窗口中，不应被重注重复塞入。',
+        options: ['下一步'],
+        comment: '',
+        conversationId: convId,
+        branchId: branch.id,
+      });
+      committedLines.push(
+        JSON.stringify({
+          step_index: 35,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `✦ 第 #${t11.floor} 楼已归档（第 1 段） [id:${t11.id}]`,
+        }),
+      );
+      fs.writeFileSync(transcriptFp, committedLines.join('\n') + '\n', 'utf8');
+
+      // Attempt 1: user input ONLY mentions 秘词0 (not 秘词1..11 from pre-compact prose!)
+      const att1 = await runPreInvocation(
+        {
+          conversationId: convId,
+          invocationNum: 0,
+          lastUserInput: '调查秘词0的线索',
+          transcriptPath: transcriptFp,
+        },
+        tmpRoot,
+      );
+      const att1Steps = att1.injectSteps || [];
+      const att1Joined = att1Steps.map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(att1Joined).toContain(CHECKPOINT_REHYDRATION_MARKER);
+      // Only 秘词0 triggered from lastUserInput; 秘词1..11 from pre-compact prose did NOT avalanche!
+      expect(att1Joined).toContain('条目0详细设定');
+      expect(att1Joined).not.toContain('条目1详细设定');
+      expect(att1Joined).not.toContain('条目11详细设定');
+      // Floor #11 (post-checkpoint) was excluded so it is not duplicated, while Floor #10 is restored
+      expect(att1Joined).toContain('第10楼正文');
+      expect(att1Joined).not.toContain('第11楼已经存在于当前活跃对话窗口中');
+      // Every single systemMessage step is strictly chunked below 20KB!
+      for (const st of att1Steps) {
+        expect(Buffer.byteLength(st.systemMessage.systemMessage, 'utf8')).toBeLessThan(20_000);
+      }
+
+      // Attempt 2: simulate host silently dropping Attempt 1 (marker never reached transcript)
+      const att2 = await runPreInvocation(
+        {
+          conversationId: convId,
+          invocationNum: 0,
+          lastUserInput: '再次尝试推进',
+          transcriptPath: transcriptFp,
+        },
+        tmpRoot,
+      );
+      const att2Bytes = Buffer.byteLength(JSON.stringify(att2), 'utf8');
+      expect(att2Bytes).toBeLessThan(96_000);
+      expect(
+        (att2.injectSteps || [])[0]?.systemMessage.systemMessage.startsWith(
+          CHECKPOINT_REHYDRATION_MARKER,
+        ),
+      ).toBe(true);
+
+      // Attempt 3: simulate host ALSO dropping Attempt 2 -> emergency compact fallback strictly < 56KB!
+      const att3 = await runPreInvocation(
+        {
+          conversationId: convId,
+          invocationNum: 0,
+          lastUserInput: '第三次推进，提到秘词2',
+          transcriptPath: transcriptFp,
+        },
+        tmpRoot,
+      );
+      const att3Bytes = Buffer.byteLength(JSON.stringify(att3), 'utf8');
+      expect(att3Bytes).toBeLessThan(56_000);
+      const att3Joined = (att3.injectSteps || []).map((s) => s.systemMessage.systemMessage).join('\n');
+      expect(att3Joined).toContain(CHECKPOINT_REHYDRATION_MARKER);
+      expect(att3Joined).toContain('白川凛');
+      expect(att3Joined).toContain('[本轮锚点 · 正文流式模式（必守）]');
+
+      // Also verify large dynamic lore on a NORMAL (non-rehydration) turn gets chunked <= 20KB per step!
+      fs.appendFileSync(
+        transcriptFp,
+        JSON.stringify({
+          step_index: 40,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `${CHECKPOINT_REHYDRATION_MARKER}\nok`,
+        }) + '\n',
+        'utf8',
+      );
+      const normalBurst = await runPreInvocation(
+        {
+          conversationId: convId,
+          invocationNum: 0,
+          lastUserInput: wbEntries.slice(0, 12).map((e) => e.keys[0]).join(' '),
+          transcriptPath: transcriptFp,
+        },
+        tmpRoot,
+      );
+      const normalSteps = normalBurst.injectSteps || [];
+      expect(normalSteps.length).toBeGreaterThan(2);
+      for (const st of normalSteps) {
+        expect(Buffer.byteLength(st.systemMessage.systemMessage, 'utf8')).toBeLessThan(20_000);
+      }
+      // Retry counter cleared once rehydration marker landed!
+      const savedConv = store.getConversationHookState(convId);
+      expect(savedConv?.rehydrationAttemptCount).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
