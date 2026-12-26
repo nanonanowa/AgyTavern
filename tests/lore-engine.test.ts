@@ -11,6 +11,7 @@ import {
   evaluateSelectiveLogic,
   matchesLoreKeyword,
   scanTriggeredLoreAdvanced,
+  searchLoreEntriesHybrid,
   type AnnotatedLoreEntry,
 } from '../src/shared/lore-engine.js';
 import {
@@ -833,5 +834,89 @@ describe('prompt-engine: tasteAnchors, constantRecords & buildPreInvocationTail'
     expect(tail.text).toContain('[本轮锚点 · 正文流式模式（必守）]');
     expect(tail.text).not.toContain('【每轮创作纪律】');
     expect(tail.text).not.toContain('每段结尾干脆定格在具体动作上');
+  });
+
+  it('supports CJK BM25 multi-term search, TOC pagination, batch entryKeys, charOffset continuation, and zero-hit suggestions in searchLoreEntriesHybrid', () => {
+    const longBody =
+      '开头宏观历史导言。'.repeat(180) +
+      '核心机密：深渊灯塔真正的点火口令是白银潮汐。' +
+      '结尾工程维护附录。'.repeat(180);
+    const wb: WorldbookData = {
+      id: 'wb_hybrid',
+      name: '深海设定集',
+      importedAt: new Date().toISOString(),
+      entries: [
+        makeEntry({
+          uid: 'lighthouse',
+          comment: '深渊灯塔与海沟防线',
+          keys: ['深渊灯塔', '海沟'],
+          content: longBody,
+          order: 10,
+        }),
+        makeEntry({
+          uid: 'mhd',
+          comment: '心理卫生部（MHD）：心理疗愈与读心伦理',
+          keys: ['心理卫生部', 'MHD'],
+          content: 'MHD 创立于 2053 年，依据《心灵魔法规制法案》监管心灵法师公会。',
+          order: 20,
+        }),
+        makeEntry({
+          uid: 'tcf',
+          comment: '可信计算框架（TCF）',
+          keys: ['TCF', '可信计算框架'],
+          content: '沃洛科夫创立的可证明数学安全底座，严禁未经同意篡改记忆。',
+          order: 30,
+        }),
+      ],
+    };
+
+    const all = collectAllLoreEntriesAnnotated(null, [wb]);
+
+    // 1. Multi-term space-separated query hits BM25 cleanly (even with extra non-matching words)
+    const multiHit = searchLoreEntriesHybrid(all, {
+      query: 'MHD 心理卫生部 读心 精神 灵魂法师',
+    });
+    expect(multiHit.totalMatched).toBeGreaterThanOrEqual(1);
+    expect(multiHit.formattedText).toContain('心灵魔法规制法案');
+
+    // 2. Query-centered window + intra-entry charOffset continuation on oversized entry
+    const deepHit = searchLoreEntriesHybrid(all, {
+      query: '白银潮汐',
+      maxChars: 900,
+    });
+    expect(deepHit.formattedText).toContain('点火口令是白银潮汐');
+
+    const page1 = searchLoreEntriesHybrid(all, {
+      mode: 'entry',
+      entryKey: 'wb:wb_hybrid:lighthouse',
+      maxChars: 1200,
+    });
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCharOffset).toBeGreaterThan(0);
+
+    const page2 = searchLoreEntriesHybrid(all, {
+      mode: 'entry',
+      entryKey: 'wb:wb_hybrid:lighthouse',
+      charOffset: page1.nextCharOffset,
+      maxChars: 2400,
+    });
+    expect(page1.formattedText + page2.formattedText).toContain('点火口令是白银潮汐');
+
+    // 3. Batch entryKeys read returns multiple entries in one call
+    const batch = searchLoreEntriesHybrid(all, {
+      entryKeys: ['wb:wb_hybrid:mhd', 'wb:wb_hybrid:tcf'],
+    });
+    expect(batch.totalMatched).toBe(2);
+    expect(batch.formattedText).toContain('心灵魔法规制法案');
+    expect(batch.formattedText).toContain('可证明数学安全底座');
+
+    // 4. TOC mode & zero-hit helpful fallback suggestions
+    const toc = searchLoreEntriesHybrid(all, { mode: 'toc', limit: 2 });
+    expect(toc.totalMatched).toBe(3);
+    expect(toc.hasMore).toBe(true);
+
+    const miss = searchLoreEntriesHybrid(all, { query: '完全不存在的词XYZ' });
+    expect(miss.totalMatched).toBe(0);
+    expect(miss.formattedText).toContain('mode: "toc"');
   });
 });
