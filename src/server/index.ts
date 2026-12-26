@@ -1406,12 +1406,14 @@ async function handleTool(req: CallToolRequest) {
         );
 
         // Non-blocking auto-CG trigger when director emitted a cgCue and cooldown permits
+        const cgPolicyForBar = resolveCampaignCgPolicy(cfg, camp);
+        let initialAutoCgAsset: NonNullable<StoryTurn['cgAssets']>[number] | null = null;
         if (parsedCgCue && !amendTarget && shouldAutoTriggerCg(store, camp, branch, turn.floor)) {
-          const cgPolicy = resolveCampaignCgPolicy(cfg, camp);
+          const cgPolicy = cgPolicyForBar;
           const fullPrompt = [cgPolicy.styleNote, parsedCgCue.brief].filter(Boolean).join('\n\n');
           if (cgPolicy.provider === 'host-native') {
             if (!codex) {
-              queueOrPendingCgOnFloor(store, {
+              initialAutoCgAsset = queueOrPendingCgOnFloor(store, {
                 campaignId: camp.id,
                 branchId: branch.id,
                 floor: turn.floor,
@@ -1438,6 +1440,7 @@ async function handleTool(req: CallToolRequest) {
               useCardAvatarRef: cgPolicy.useCardAvatarRef,
               usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
             });
+            initialAutoCgAsset = pendingAsset;
             const refs = resolveReferenceImagePaths(store, camp, {
               useCardAvatarRef: cgPolicy.useCardAvatarRef,
               usePinnedRef: Boolean(camp.cgPinnedRefAsset?.file),
@@ -1556,12 +1559,16 @@ async function handleTool(req: CallToolRequest) {
           : '已归档';
         const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请仅输出单个 \`✦\` 结束本轮，不要再输出任何正文、总结或道歉） [id:${turn.id}]`;
 
+        const turnForBar = initialAutoCgAsset
+          ? { ...turn, cgAssets: [...(turn.cgAssets || []), initialAutoCgAsset] }
+          : turn;
+
         bumpStateMutationNonce();
         return {
           content: [{ type: 'text', text: commitText }],
           structuredContent: {
             turnBar: {
-              turn,
+              turn: turnForBar,
               campaignId: camp.id,
               campaignName: camp.name,
               arcNumber: branch.arcNumber,
@@ -1570,6 +1577,7 @@ async function handleTool(req: CallToolRequest) {
               ...(amendMode ? { amendMode } : {}),
               ...(revisionNumber ? { revisionNumber } : {}),
               outputMode,
+              cgMode: cgPolicyForBar.mode,
               estimatedArcTokens,
               warnTokenK: camp.warnTokenK || 300,
               cacheHitRatePct: liveTel?.cacheHitRatePct ?? null,

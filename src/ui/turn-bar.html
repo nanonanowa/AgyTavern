@@ -312,6 +312,174 @@
           color: var(--text-muted);
           padding: 4px 2px;
         }
+        /* Splice amend & inline drawer styles */
+        .tb-splice-box {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: var(--tb-soft-surface, var(--bg-soft));
+          border: 1px solid var(--border-main);
+        }
+        .tb-field-label {
+          font-size: 11.5px;
+          color: var(--text-muted);
+          margin-bottom: 2px;
+        }
+        .tb-row {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 6px;
+        }
+        .tb-row-end { justify-content: flex-end; }
+        .tb-drawer {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 9px 10px;
+          border-radius: 8px;
+          background: var(--tb-soft-surface, var(--bg-soft));
+          border: 1px solid var(--border-main);
+        }
+        .tb-drawer-head {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding-bottom: 6px;
+          border-bottom: 1px solid var(--border-main);
+        }
+        .tb-tabs {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 4px;
+        }
+        .tb-tab {
+          border: 1px solid transparent;
+          background: transparent;
+          color: var(--text-muted);
+          border-radius: 6px;
+          padding: 3px 8px;
+          font-size: 11.5px;
+          font-family: inherit;
+          cursor: pointer;
+        }
+        .tb-tab:hover { color: var(--text-main); }
+        .tb-tab.active {
+          background: var(--accent-soft);
+          border-color: var(--border-main);
+          color: var(--accent);
+          font-weight: 600;
+        }
+        .tb-drawer-body {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          max-height: 360px;
+          overflow-y: auto;
+          padding-right: 2px;
+        }
+        .tb-section {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .tb-section-title {
+          font-size: 11.5px;
+          font-weight: 600;
+          color: var(--accent);
+        }
+        .tb-select, .tb-textarea {
+          width: 100%;
+          padding: 5px 8px;
+          border-radius: 6px;
+          border: 1px solid var(--border-main);
+          background: var(--bg-card);
+          color: var(--text-main);
+          font-family: inherit;
+          font-size: 12px;
+        }
+        .tb-textarea {
+          resize: vertical;
+          min-height: 60px;
+          line-height: 1.5;
+        }
+        .tb-textarea.mono {
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+          min-height: 92px;
+          font-size: 11.5px;
+        }
+        .tb-check-list {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+        .tb-check-item {
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          padding: 4px 7px;
+          border-radius: 6px;
+          background: var(--bg-card);
+          border: 1px solid var(--border-main);
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .tb-check-item input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+        .tb-check-meta {
+          margin-left: auto;
+          font-size: 11px;
+          color: var(--text-muted);
+        }
+        .tb-muted {
+          font-size: 11.5px;
+          color: var(--text-muted);
+        }
+        .tb-cg-strip {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .tb-cg-card {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          padding: 7px 9px;
+          border-radius: 8px;
+          background: var(--tb-soft-surface, var(--bg-soft));
+          border: 1px solid var(--border-main);
+        }
+        .tb-cg-img {
+          width: 100%;
+          max-height: 360px;
+          object-fit: contain;
+          border-radius: 6px;
+          background: rgba(0, 0, 0, 0.2);
+        }
+        .tb-search-hit {
+          border: 1px solid var(--border-main);
+          border-radius: 6px;
+          background: var(--bg-card);
+          padding: 5px 8px;
+          font-size: 12px;
+        }
+        .tb-search-hit summary {
+          cursor: pointer;
+          font-weight: 600;
+          color: var(--accent);
+        }
+        .tb-search-hit-body {
+          margin-top: 5px;
+          white-space: pre-wrap;
+          word-break: break-word;
+          color: var(--text-main);
+          max-height: 180px;
+          overflow-y: auto;
+          font-size: 12px;
+        }
       }
     </style>
   </head>

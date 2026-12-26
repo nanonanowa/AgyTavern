@@ -30,6 +30,11 @@ import {
 import { runPreTurnProcessor, runSessionStartProcessor } from '../shared/processor.js';
 import { runExtensionsSlashCommand } from '../shared/extensions.js';
 import { resolveCampaignCgPolicy, shouldAutoTriggerCg } from '../shared/cg-engine.js';
+import {
+  executeRpSubcommand,
+  isRpSubcommandInput,
+  wrapRpSubcommandStep,
+} from '../shared/rp-commands.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -112,7 +117,9 @@ export async function runPreInvocation(
   const rpCmdMatch = cmdInput.match(/^\/(rp|rp-open)(?:\s+([\s\S]*))?$/i);
   const hasRpSlashChip = /\/rp\s+is a \[Slash Command\]:/i.test(rawInput);
   if (rpCmdMatch || hasRpSlashChip) {
-    const rpArgRaw = (rpCmdMatch ? rpCmdMatch[2] || '' : cmdInput).trim();
+    const rpArgRaw = (
+      rpCmdMatch ? rpCmdMatch[2] || '' : cmdInput.replace(/^\/(rp|rp-open)\b\s*/i, '')
+    ).trim();
     const existingBound = resolveOrRegisterConversationBranch({
       store,
       conversationId: payload.conversationId,
@@ -120,6 +127,34 @@ export async function runPreInvocation(
       hookState: state,
       allowFallback: false,
     });
+    const eligibility = inspectTranscriptForStartEligibility(
+      payload.transcriptPath,
+      payload.conversationId,
+    );
+
+    if (rpArgRaw && isRpSubcommandInput(rpArgRaw)) {
+      const subRes = executeRpSubcommand(rpArgRaw, {
+        store,
+        conversationId: payload.conversationId,
+        transcriptPath: payload.transcriptPath,
+        eligibility,
+        existingBound,
+      });
+      if (subRes.handled) {
+        const convId = payload.conversationId || 'default';
+        const prevConv = store.getConversationHookState(convId) || state.conversations[convId];
+        if (prevConv) {
+          prevConv.lastTurnExpectCommit = false;
+          prevConv.lastTurnWasOoc = true;
+          prevConv.lastInjectedAt = new Date().toISOString();
+          if (latestUserStepIndex !== undefined) {
+            prevConv.lastHandledUserStepIndex = latestUserStepIndex;
+          }
+          store.saveConversationHookState(convId, prevConv);
+        }
+        return wrapRpSubcommandStep(subRes);
+      }
+    }
 
     if (existingBound) {
       const nowIso = new Date().toISOString();
@@ -152,7 +187,7 @@ export async function runPreInvocation(
             systemMessage: {
               systemMessage: '',
               metadata: {
-                user_markdown: `✦ **AgyTavern 已对齐** — 剧目：**${existingBound.campaign.name}**（${existingBound.branch.label} · ${modeLabel}）\n\n[AgyTavern](sidecar://agy-tavern/reader/)`,
+                user_markdown: `✦ **AgyTavern 已对齐** — 剧目：**${existingBound.campaign.name}**（${existingBound.branch.label} · ${modeLabel}）\n\n[AgyTavern](sidecar://agy-tavern/reader/)\n\n> 网页端无侧栏时可直接用 \`/rp status\`、\`/rp preset\`、\`/rp wb\`、\`/rp help\` 等命令，或点对话后卡片的 **⚙** 控制面板。`,
               },
             },
           },
@@ -160,11 +195,6 @@ export async function runPreInvocation(
         terminationBehavior: 'terminate',
       };
     }
-
-    const eligibility = inspectTranscriptForStartEligibility(
-      payload.transcriptPath,
-      payload.conversationId,
-    );
 
     if (rpArgRaw) {
       const parsed = parseRpStartArgs(rpArgRaw, store);
@@ -254,8 +284,8 @@ export async function runPreInvocation(
         });
       }
       const md = eligibility.eligible
-        ? '✦ **AgyTavern 会话已就绪** — 右侧面板已同步当前对话，点击下方按钮在侧栏选卡启动（可直接开演或先 OOC 筹备）：\n\n[AgyTavern](sidecar://agy-tavern/reader/)'
-        : '✦ **AgyTavern 仅浏览模式** — 当前对话已有其他聊天记录，不会绑定剧目。点击下方按钮浏览历史存档或管理资产；要开新局请先新建空白对话并发送 `/rp`：\n\n[AgyTavern](sidecar://agy-tavern/reader/)';
+        ? '✦ **AgyTavern 会话已就绪** — 右侧面板已同步当前对话，点击下方按钮在侧栏选卡启动（可直接开演或先 OOC 筹备）：\n\n[AgyTavern](sidecar://agy-tavern/reader/)\n\n> 网页端无侧栏时可用 `/rp cards` 查看角色卡、`/rp new <编号或卡名>` 开新局，或 `/rp help` 查看全部命令。'
+        : '✦ **AgyTavern 仅浏览模式** — 当前对话已有其他聊天记录，不会绑定剧目。点击下方按钮浏览历史存档或管理资产；要开新局请先新建空白对话并发送 `/rp`：\n\n[AgyTavern](sidecar://agy-tavern/reader/)\n\n> 发送 `/rp help` 查看全部本地命令。';
       return {
         injectSteps: [
           {
