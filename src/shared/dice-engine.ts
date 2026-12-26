@@ -51,6 +51,8 @@ export interface DiceRollRequest {
   options?: string[];
   /** Hidden KP/DM roll */
   secret?: boolean;
+  /** Optional spoiler-safe label shown to player in turn roll panel when secret=true (pass "" to hide label completely) */
+  publicLabel?: string;
   /** Who initiated the roll ('player' | 'director') */
   roller?: 'player' | 'director';
 }
@@ -70,6 +72,7 @@ export interface DiceRollResult {
   matchedOptionIndex?: number;
   naturalD20?: number;
   secret?: boolean;
+  publicLabel?: string;
   roller: 'player' | 'director';
   timestamp: string;
   summaryLine: string;
@@ -521,6 +524,7 @@ export function rollDice(req: DiceRollRequest): DiceRollResult {
     ...(matchedOptionIndex !== undefined ? { matchedOptionIndex } : {}),
     ...(naturalD20 !== undefined ? { naturalD20 } : {}),
     ...(req.secret ? { secret: true } : {}),
+    ...(req.publicLabel !== undefined ? { publicLabel: req.publicLabel } : {}),
     roller,
     timestamp: new Date().toISOString(),
     summaryLine,

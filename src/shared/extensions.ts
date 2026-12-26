@@ -145,7 +145,7 @@ const DICE_EXTENSION_PROMPT = [
   '### 2. 支持的三类玩法',
   '- **安科（Anko）**：先清晰列出选项表（可带区间前缀如 `1-3`、`4-6`、`10 大成功/大失败`），再传 `options` 调用 `dice.roll`；若命中 `10`（大成功/大失败位），可紧接着补掷一次 `{ expr: "1d2", reason: "大成功/大失败判定" }`（`1=大成功，2=大失败`）。必须严格服从骰点结果，哪怕走向出人意料也绝不暗改点数！',
   '- **COC 7 版**：支持 `1d100<=目标值`（自动判定大成功 / 极难 / 困难 / 常规 / 失败 / 大失败）与奖惩骰（`1d100b1<=65` / `1d100p1<=65`，或参数 `bonusDice` / `penaltyDice`）。',
-  '- **D&D 5e**：支持 `1d20+加值>=DC`、优劣势（`2d20kh1` / `2d20kl1` 或参数 `advantage: true` / `disadvantage: true`）以及自然 20 / 自然 1 判定；亦支持 `4d6kh3`、`3d6+2`、`1d8+1d4` 等任意复合骰式；暗骰可传 `secret: true`。',
+  '- **D&D 5e**：支持 `1d20+加值>=DC`、优劣势（`2d20kh1` / `2d20kl1` 或参数 `advantage: true` / `disadvantage: true`）以及自然 20 / 自然 1 判定；亦支持 `4d6kh3`、`3d6+2`、`1d8+1d4` 等任意复合骰式；暗骰可传 `secret: true`（若 `reason` 含未揭晓底牌，可附传 `publicLabel: "DM 幕后暗骰"` 或 `""` 防止底栏面板向玩家剧透事由）。',
   '',
   '### 3. 玩家手动掷骰',
   '- 玩家可随时在输入框发 `/r 1d100`、`/r 1d100<=65 我试着撬门` 或 `/r anko 选项A | 选项B | 选项C`；当本轮注入了 `[本轮玩家骰点结果]` 时，直接以该点数为准续写，无需重复掷骰。',
@@ -173,7 +173,7 @@ const DICE_MANIFEST: AgyExtensionManifest = {
       name: 'roll',
       description: '单次或批量掷骰（支持安科选项表、COC 奖惩骰、D&D 优劣势与暗骰）',
       parameters:
-        '{ expr?: string, reason?: string, ruleset?: "auto"|"anko"|"coc"|"dnd"|"plain", target?: number, bonusDice?: 1|2, penaltyDice?: 1|2, advantage?: boolean, disadvantage?: boolean, options?: string[], secret?: boolean, rolls?: RollRequest[] }',
+        '{ expr?: string, reason?: string, publicLabel?: string, ruleset?: "auto"|"anko"|"coc"|"dnd"|"plain", target?: number, bonusDice?: 1|2, penaltyDice?: 1|2, advantage?: boolean, disadvantage?: boolean, options?: string[], secret?: boolean, rolls?: RollRequest[] }',
     },
     {
       name: 'history',
@@ -214,6 +214,7 @@ function parseSingleRollArg(raw: Record<string, unknown>): DiceRollRequest {
     disadvantage: raw.disadvantage === true,
     options: Array.isArray(raw.options) ? raw.options.map(String) : undefined,
     secret: raw.secret === true,
+    ...(typeof raw.publicLabel === 'string' ? { publicLabel: raw.publicLabel.trim() } : {}),
     roller: raw.roller === 'player' ? 'player' : 'director',
   };
 }
@@ -330,7 +331,8 @@ const DICE_MODULE: AgyExtensionModule = {
 
     const lines = bucket.pendingRolls.map((r, idx) => {
       if (r.secret) {
-        return `${idx + 1}. 🔒 **暗骰**${r.reason ? `【${r.reason}】` : ''}（点数已由导游留档）`;
+        const shownLabel = r.publicLabel !== undefined ? r.publicLabel : (r.reason || '');
+        return `${idx + 1}. 🔒 **暗骰**${shownLabel ? `【${shownLabel}】` : ''}（点数已由导游留档）`;
       }
       return `${idx + 1}. ${r.summaryLine}`;
     });

@@ -202,6 +202,13 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
           rolls: [
             { expr: '1d10', reason: '宝箱内容', options: ['1-5 金币', '6-9 药水', '10 大成功/大失败'] },
             { expr: '1d100<=40', reason: '暗骰陷阱', secret: true },
+            {
+              expr: '1d10',
+              reason: '管家是否为敌方卧底',
+              publicLabel: 'DM 幕后态势暗骰',
+              secret: true,
+              options: ['1-7 常规公事', '8-9 夹带私货', '10 敌方内线'],
+            },
           ],
         },
       });
@@ -228,14 +235,17 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
       });
       const dicePanel = post.draft.panels.find((p) => p.key === 'ext_dice_rolls');
       expect(dicePanel).toBeDefined();
-      expect(dicePanel!.title).toContain('4 次');
+      expect(dicePanel!.title).toContain('5 次');
       expect(dicePanel!.content).toContain('宝箱内容');
       expect(dicePanel!.content).toContain('🔒 **暗骰**【暗骰陷阱】');
+      expect(dicePanel!.content).toContain('🔒 **暗骰**【DM 幕后态势暗骰】');
+      expect(dicePanel!.content).not.toContain('管家是否为敌方卧底');
+      expect(dicePanel!.content).not.toContain('敌方内线');
       expect(dicePanel!.content).not.toContain('1d100<=40');
 
       const diceVars = post.vars._dice as { pendingRolls: unknown[]; recentRolls: unknown[] };
       expect(diceVars.pendingRolls.length).toBe(0);
-      expect(diceVars.recentRolls.length).toBe(4);
+      expect(diceVars.recentRolls.length).toBe(5);
 
       // 7. History & clear_history actions
       const hist = await invokeExtensionAction({
@@ -248,7 +258,8 @@ describe('Lightweight Extensions System & Built-in Dice Lifecycle', () => {
         actionName: 'history',
         args: { limit: 10 },
       });
-      expect(hist.text).toContain('最近 4 条');
+      expect(hist.text).toContain('最近 5 条');
+      expect(hist.text).toContain('管家是否为敌方卧底');
 
       await invokeExtensionAction({
         store,
