@@ -1173,9 +1173,10 @@ async function handleTool(req: CallToolRequest) {
         const panelPatches = normalizePanelPatchesInput(args.panelPatches);
 
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
+        const defaultPresetId = store.getDefaultPresetId(codex ? 'codex' : 'agy');
         const preset =
           (camp.presetId ? store.getPreset(camp.presetId) : null) ||
-          (cfg.activePresetId ? store.getPreset(cfg.activePresetId) : null);
+          (defaultPresetId ? store.getPreset(defaultPresetId) : null);
 
         // Reconcile active branch ancestry before computing nextFloor & per-branch vars rollback
         const ancestry = getBranchAncestryTurns({ store, campaign: camp, branch });
@@ -1767,12 +1768,12 @@ async function handleTool(req: CallToolRequest) {
         const { campaign: camp, branch } = codex ?? resolveBranchForModelTool(args, routingTicket, {
           forbidUnboundTicketOverride: true,
         });
-        const cfg = store.getConfig();
+        const defaultPresetId = store.getDefaultPresetId(codex ? 'codex' : 'agy');
         const card = camp.cardId ? store.getCard(camp.cardId) : null;
         const preset = camp.presetId
           ? store.getPreset(camp.presetId)
-          : cfg.activePresetId
-            ? store.getPreset(cfg.activePresetId)
+          : defaultPresetId
+            ? store.getPreset(defaultPresetId)
             : null;
         const extId = typeof args.extension === 'string' ? args.extension.trim() : '';
         const actionName = typeof args.action === 'string' ? args.action.trim() : '';

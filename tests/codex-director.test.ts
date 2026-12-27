@@ -919,5 +919,250 @@ describe('Codex long sessions',()=>{
       prompt: '继续',
       prose: '第二幕前奏。\n\n第二幕正文。',
     });
+
+    // Also verify direct function_call mid-turn rp_ext_call ("实况边写边骰") stitches segments seamlessly
+    await a.submit('turn3', '边写边骰');
+    a.append('turn3', {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: '第一段铺垫与1-10裸表。' }],
+    });
+    a.append('turn3', {
+      type: 'function_call',
+      name: 'mcp__tavern__rp_ext_call',
+      call_id: 'fc_dice_mid',
+      arguments: '{"extension":"dice","action":"roll"}',
+    });
+    a.append('turn3', {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: '> **🎲 检定** `1d10` → **4**\n\n第二段命中续写。' }],
+    });
+    a.append('turn3', {
+      type: 'function_call',
+      name: 'mcp__tavern__rp_commit_turn',
+      call_id: 'fc_commit_3',
+      arguments: '{"summary":"边写边骰归档"}',
+    });
+    const fcCommit = await mcp.callTool({
+      name: 'rp_commit_turn',
+      _meta: {
+        threadId: 'codemode',
+        callId: 'fc_commit_3',
+        'x-codex-turn-metadata': { thread_id: 'codemode', turn_id: 'turn3' },
+      },
+      arguments: { summary: '边写边骰归档', options: ['下一步'] },
+    });
+    expect(fcCommit.isError).toBeFalsy();
+    expect(store.readAllTurns(camp.id).at(-1)).toMatchObject({
+      floor: 2,
+      game: '第一段铺垫与1-10裸表。\n\n> **🎲 检定** `1d10` → **4**\n\n第二段命中续写。',
+    });
+  }, 15000);
+
+  it('supports /rp subcommands, independent Codex vs AGY default preset memory, and thread/name/set title sync', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { createAppEngineRuntime } = await import('../src/core/state-builder.js');
+    const { handleUiDispatch } = await import('../src/core/ui-dispatcher.js');
+    const { resolveDefaultEditorPreset } = await import('../src/hooks/editor-session-start.js');
+    const { syncForkIfNeeded } = await import('../src/shared/codex-timeline.js');
+
+    // 1. Seed two presets (AGY Gemini vs Codex Astra) + one card + one worldbook
+    const agyPreset = store.savePreset({
+      id: 'preset_agy_gemini',
+      name: 'Gemini 日轻预设',
+      personaRolePrompt: 'AGY',
+      modules: [
+        { id: 'm1', name: '模块A', category: '文风', content: 'A', enabled: true, placement: 'system' },
+      ],
+      outputContractTheater: '',
+      outputContractChat: '',
+      importedAt: new Date().toISOString(),
+    });
+    const codexPreset = store.savePreset({
+      id: 'preset_codex_astra',
+      name: 'Astra 专调预设',
+      personaRolePrompt: 'Codex',
+      modules: [
+        { id: 'm2', name: '模块B', category: '文风', content: 'B', enabled: true, placement: 'system' },
+      ],
+      outputContractTheater: '',
+      outputContractChat: '',
+      importedAt: new Date().toISOString(),
+    });
+    store.setDefaultPresetId(agyPreset.id, 'agy');
+    expect(store.getConfig().activePresetId).toBe(agyPreset.id);
+    expect(store.getConfig().codexActivePresetId).toBeUndefined();
+    // Before Codex chooses its own preset, it falls back gracefully to AGY's default
+    expect(store.getDefaultPresetId('codex')).toBe(agyPreset.id);
+
+    const card = store.saveCard({
+      id: 'card_court',
+      name: '艾琳娜法庭',
+      description: '法庭喜剧',
+      personality: '',
+      scenario: '',
+      firstMessage: '开庭！',
+      alternateGreetings: ['休庭！'],
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: ['法庭'],
+      importedAt: new Date().toISOString(),
+    });
+    const wb = store.saveWorldbook({
+      id: 'wb_law',
+      name: '校规法典',
+      importedAt: new Date().toISOString(),
+      entries: [],
+    });
+
+    // 2. Spin up a real Unix-socket mock Codex App Server recording `thread/name/set` RPCs
+    const sockPath = path.join(root, 'mock-codex-app.sock');
+    const titleCalls: Array<{ threadId: string; name: string }> = [];
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (msg.id == null) return;
+        if (msg.method === 'initialize') {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        } else if (msg.method === 'thread/name/set') {
+          titleCalls.push({
+            threadId: String(msg.params?.threadId || ''),
+            name: String(msg.params?.name || ''),
+          });
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        } else {
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const prevSockEnv = process.env.AGY_TAVERN_CODEX_SOCKET;
+    process.env.AGY_TAVERN_CODEX_SOCKET = sockPath;
+
+    try {
+      const t = thread('codex_cmd_t1');
+
+      // /rp help & /rp cards execute locally at 0 tokens
+      const helpRes = (await t.submit('t_help', '/rp help')) as { decision?: string; reason?: string };
+      expect(helpRes.decision).toBe('block');
+      expect(helpRes.reason).toContain('codex://');
+
+      const cardsRes = (await t.submit('t_cards', '/rp cards')) as { decision?: string; reason?: string };
+      expect(cardsRes.decision).toBe('block');
+      expect(cardsRes.reason).toContain('艾琳娜法庭');
+
+      // Switch Codex default preset via /rp preset use -> must NOT overwrite AGY activePresetId!
+      const switchPresetRes = (await t.submit('t_p', '/rp preset use Astra')) as { decision?: string; reason?: string };
+      expect(switchPresetRes.decision).toBe('block');
+      expect(switchPresetRes.reason).toContain('Astra 专调预设');
+      expect(store.getConfig().codexActivePresetId).toBe(codexPreset.id);
+      expect(store.getConfig().activePresetId).toBe(agyPreset.id);
+
+      // Editor default preset respects host separation too
+      expect(resolveDefaultEditorPreset(store, 'codex')?.id).toBe(codexPreset.id);
+      expect(resolveDefaultEditorPreset(store, 'agy')?.id).toBe(agyPreset.id);
+
+      // /rp new 1 ooc binds thread in OOC mode using Codex's own preset & syncs Codex thread title!
+      const newRes = (await t.submit('t_new', '/rp new 1 ooc')) as { decision?: string; reason?: string };
+      expect(newRes.decision).toBe('block');
+      expect(newRes.reason).toContain('艾琳娜法庭');
+      expect(newRes.reason).toContain('Astra 专调预设');
+      const sess = readSession(store, 'codex_cmd_t1')!;
+      expect(sess.ooc).toBe(true);
+      const codexCamp = store.getCampaign(sess.campaignId)!;
+      expect(codexCamp.presetId).toBe(codexPreset.id);
+      expect(titleCalls.at(-1)).toEqual({ threadId: 'codex_cmd_t1', name: '艾琳娜法庭' });
+
+      // /rp wb, /rp note, /rp vars, /rp status, /rp title all work locally on Codex
+      expect(((await t.submit('t_wb', `/rp wb on ${wb.id}`)) as { reason?: string }).reason).toContain('校规法典');
+      expect(store.getCampaign(codexCamp.id)?.activeWorldbookIds).toContain(wb.id);
+
+      expect(((await t.submit('t_note', '/rp note 保持轻喜剧节奏')) as { reason?: string }).reason).toContain('保持轻喜剧节奏');
+      expect(((await t.submit('t_vars', '/rp vars set 经费=45')) as { reason?: string }).reason).toContain('45');
+      expect(store.getCampaignVars(codexCamp.id, sess.branchId)).toMatchObject({ 经费: 45 });
+
+      const statusRes = (await t.submit('t_status', '/rp status')) as { reason?: string };
+      expect(statusRes.reason).toContain('持久 OOC');
+      expect(statusRes.reason).toContain('Astra 专调预设');
+
+      const titleRes = (await t.submit('t_title', '/rp title 法庭第一案')) as { decision?: string; reason?: string };
+      expect(titleRes.decision).toBe('block');
+      expect(titleRes.reason).toContain('法庭第一案');
+      expect(store.getCampaign(codexCamp.id)?.name).toBe('法庭第一案');
+      expect(titleCalls.at(-1)).toEqual({ threadId: 'codex_cmd_t1', name: '法庭第一案' });
+
+      // UI dispatcher: Codex switch_preset + rename_campaign + AGY create keep presets independent!
+      const rt = createAppEngineRuntime(store);
+      await handleUiDispatch(rt, {
+        action: 'update_campaign',
+        payload: { action: 'rename_campaign', campaignId: codexCamp.id, name: '法庭重命名' },
+        sessionCtx: { host: 'codex', threadId: 'codex_cmd_t1' },
+      });
+      expect(titleCalls.at(-1)).toEqual({ threadId: 'codex_cmd_t1', name: '法庭重命名' });
+
+      // Switching preset on AGY side updates activePresetId without touching codexActivePresetId
+      const thirdPreset = store.savePreset({
+        id: 'preset_third',
+        name: '第三套预设',
+        personaRolePrompt: 'Third',
+        modules: [],
+        outputContractTheater: '',
+        outputContractChat: '',
+        importedAt: new Date().toISOString(),
+      });
+      await handleUiDispatch(rt, {
+        action: 'update_campaign',
+        payload: { action: 'switch_preset', presetId: thirdPreset.id },
+        sessionCtx: { host: 'global' },
+      });
+      expect(store.getConfig().activePresetId).toBe(thirdPreset.id);
+      expect(store.getConfig().codexActivePresetId).toBe(codexPreset.id);
+
+      // Creating a brand-new campaign in Codex Reader picks codexActivePresetId, NOT AGY's thirdPreset!
+      const createCodexRes = await handleUiDispatch(rt, {
+        action: 'update_campaign',
+        payload: { action: 'create', cardId: card.id, name: 'Codex新局' },
+        sessionCtx: { host: 'codex', threadId: 'codex_new_t2' },
+      });
+      const newCodexCamp = (createCodexRes.structuredContent as { activeCampaign: { presetId: string } }).activeCampaign;
+      expect(newCodexCamp.presetId).toBe(codexPreset.id);
+
+      // Native fork sync calls setName on the forked Codex thread
+      const forkFile = path.join(root, 'codex_fork_title.jsonl');
+      fs.writeFileSync(
+        forkFile,
+        JSON.stringify({
+          type: 'session_meta',
+          payload: { id: 'codex_fork_title', forked_from_id: 'codex_cmd_t1' },
+        }) + '\n',
+      );
+      const forkSetNames: Array<{ threadId: string; name: string }> = [];
+      const fakeApp = {
+        threadMeta: async () => ({ path: forkFile, forkedFromId: 'codex_cmd_t1', status: 'idle' }),
+        history: async () => new Set<string>(),
+        setName: async (threadId: string, name: string) => {
+          forkSetNames.push({ threadId, name });
+        },
+        close: () => {},
+      } as unknown as import('../src/shared/codex-app.js').CodexApp;
+      await syncForkIfNeeded(store, 'codex_fork_title', { app: fakeApp });
+      expect(forkSetNames).toEqual([{ threadId: 'codex_fork_title', name: '法庭重命名 · 分支 1' }]);
+
+      // Deleting Codex's preset clears/falls back codexActivePresetId cleanly while keeping AGY's thirdPreset intact
+      store.deletePreset(codexPreset.id);
+      expect(store.getConfig().activePresetId).toBe(thirdPreset.id);
+      expect(store.getConfig().codexActivePresetId).not.toBe(codexPreset.id);
+    } finally {
+      if (prevSockEnv === undefined) delete process.env.AGY_TAVERN_CODEX_SOCKET;
+      else process.env.AGY_TAVERN_CODEX_SOCKET = prevSockEnv;
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   }, 15000);
 });

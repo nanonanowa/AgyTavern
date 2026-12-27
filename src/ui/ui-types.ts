@@ -383,6 +383,7 @@ export interface StudioState {
   config: {
     activeCampaignId: string;
     activePresetId: string;
+    codexActivePresetId?: string;
     fontSizePx: number;
     lineHeight: number;
     readerWidthPx?: number;

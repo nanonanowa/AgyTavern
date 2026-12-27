@@ -9,6 +9,8 @@ import {
   readSession,
   saveSession,
 } from '../shared/codex-session.js';
+import { trySetCodexThreadTitle } from '../shared/codex-app.js';
+import { formatCampaignConversationTitle } from '../shared/conversation-title.js';
 import { syncForkIfNeeded } from '../shared/codex-timeline.js';
 import { TavernStore } from '../shared/storage.js';
 import { scanStCatalog } from '../shared/st-importer.js';
@@ -518,7 +520,12 @@ export function trySilentBindForegroundConversation(
         session.ooc = opts.initialMode === 'chat';
         saveSession(store, session);
       }
-      return { silentBound: true, ...boundBranch(store, session) };
+      const bound = boundBranch(store, session);
+      void trySetCodexThreadTitle(
+        uiThread,
+        formatCampaignConversationTitle(bound.campaign, bound.branch),
+      );
+      return { silentBound: true, ...bound };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const reason = msg.includes('剧目已有绑定') ? 'campaign_already_bound' : msg;
@@ -690,10 +697,11 @@ export function buildStatePayload(
     store.ensureDefaultPreset();
     presets = store.listPresets();
   }
+  const defaultPresetId = store.getDefaultPresetId(isCodexUi ? 'codex' : 'agy');
   const activeCard = activeCampaign?.cardId ? store.getCard(activeCampaign.cardId) : null;
   const activePreset =
     (activeCampaign?.presetId ? store.getPreset(activeCampaign.presetId) : null) ||
-    (config.activePresetId ? store.getPreset(config.activePresetId) : null) ||
+    (defaultPresetId ? store.getPreset(defaultPresetId) : null) ||
     presets[0] ||
     null;
 

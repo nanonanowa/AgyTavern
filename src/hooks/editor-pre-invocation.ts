@@ -40,9 +40,9 @@ function findPresetByQuery(presets: PresetProfile[], query: string): PresetProfi
   return partial.length === 1 ? partial[0] : null;
 }
 
-function formatPresetListMarkdown(store: TavernStore): string {
+function formatPresetListMarkdown(store: TavernStore, host: 'agy' | 'codex' = 'agy'): string {
   const presets = store.listPresets();
-  const defaultPreset = resolveDefaultEditorPreset(store);
+  const defaultPreset = resolveDefaultEditorPreset(store, host);
   const lines: string[] = ['### 🎨 工坊可用写作预设（`/rp-preset`）', ''];
   if (presets.length === 0) {
     lines.push('_当前工作区尚未导入任何预设。_');
@@ -92,6 +92,7 @@ export async function runEditorPreInvocation(
   }
 
   const store = new TavernStore(workspaceRoot);
+  const editorHost: 'agy' | 'codex' = payload.host === 'codex' ? 'codex' : 'agy';
   let rest = (match[1] || '').trim();
 
   // 1. Bare `/rp-preset` or `/rp-preset list`
@@ -102,7 +103,7 @@ export async function runEditorPreInvocation(
           systemMessage: {
             systemMessage:
               '[本地命令已向用户展示工坊写作预设清单，已结案；请忽略上一条 /rp-preset 命令]',
-            metadata: { user_markdown: formatPresetListMarkdown(store) },
+            metadata: { user_markdown: formatPresetListMarkdown(store, editorHost) },
           },
         },
       ],
@@ -166,7 +167,7 @@ export async function runEditorPreInvocation(
     // `/rp-preset --campaign <camp>` with no explicit preset token -> use campaign's bound preset
     targetPreset =
       (targetCampaign?.presetId ? store.getPreset(targetCampaign.presetId) : null) ||
-      resolveDefaultEditorPreset(store);
+      resolveDefaultEditorPreset(store, editorHost);
   } else {
     // Try full rest first so preset names containing spaces work seamlessly when sent alone
     const wholeMatch = findPresetByQuery(presets, rest);
@@ -179,7 +180,7 @@ export async function runEditorPreInvocation(
       if (/^(reload|default|默认)$/i.test(firstTok)) {
         targetPreset =
           (targetCampaign?.presetId ? store.getPreset(targetCampaign.presetId) : null) ||
-          resolveDefaultEditorPreset(store);
+          resolveDefaultEditorPreset(store, editorHost);
         trailingTask = afterFirst;
       } else {
         const tokPreset = findPresetByQuery(presets, firstTok);
@@ -198,7 +199,7 @@ export async function runEditorPreInvocation(
           systemMessage: {
             systemMessage: '',
             metadata: {
-              user_markdown: `⚠️ **未找到匹配的写作预设「${rest}」**。\n\n${formatPresetListMarkdown(store)}`,
+              user_markdown: `⚠️ **未找到匹配的写作预设「${rest}」**。\n\n${formatPresetListMarkdown(store, editorHost)}`,
             },
           },
         },

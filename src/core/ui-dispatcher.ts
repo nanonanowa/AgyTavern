@@ -8,6 +8,7 @@ import {
   readSession,
   saveSession,
 } from '../shared/codex-session.js';
+import { extractCodexThreadId, trySetCodexThreadTitle } from '../shared/codex-app.js';
 import { sanitizeId } from '../shared/storage.js';
 import {
   parseCharacterCardFile,
@@ -180,6 +181,7 @@ export async function handleUiDispatch(
     rawAction === 'archive_ops' && args.action === 'save_taste' ? 'save_taste' : rawAction;
   const isCodexUi = sessionCtx.host === 'codex';
   const isAgySidecar = sessionCtx.host === 'agy-sidecar';
+  const presetHost: 'agy' | 'codex' = isCodexUi ? 'codex' : 'agy';
 
   if (isCodexUi) {
     if (action === 'check_update' || action === 'apply_update') {
@@ -410,13 +412,17 @@ export async function handleUiDispatch(
           ? store.getCampaign(store.getConfig().activeCampaignId)
           : null;
         const initialMode: RpMode = args.initialMode === 'chat' ? 'chat' : 'theater';
+        const defaultPresetForCreate = isCodexUi
+          ? store.getDefaultPresetId('codex')
+          : store.getDefaultPresetId('agy') || prevCamp?.presetId || '';
         let created = store.createCampaign({
           name: String(args.name || card.name),
           cardId: card.id,
           presetId:
-            typeof args.presetId === 'string'
-              ? args.presetId
-              : prevCamp?.presetId || undefined,
+            typeof args.presetId === 'string' && args.presetId.trim()
+              ? args.presetId.trim()
+              : defaultPresetForCreate || undefined,
+          host: presetHost,
           userName:
             typeof args.userName === 'string' ? args.userName : prevCamp?.userName || 'User',
           userPersona:
@@ -489,10 +495,17 @@ export async function handleUiDispatch(
         const baseName = card?.name || prev.name.replace(/\s+#\d+$/, '');
         const sameCardCount = store.listCampaigns().filter((c) => c.cardId === prev.cardId).length;
         const initialMode: RpMode = args.initialMode === 'chat' ? 'chat' : 'theater';
+        const prevHasCodexBranch = store
+          .listBranches(prev.id)
+          .some((b) => Boolean(b.conversationId?.startsWith('codex:')));
+        const codexOwnPreset = isCodexUi ? store.getConfig().codexActivePresetId?.trim() || '' : '';
+        const newRunPresetId =
+          isCodexUi && codexOwnPreset && !prevHasCodexBranch ? codexOwnPreset : prev.presetId;
         const created = store.createCampaign({
           name: `${baseName} #${sameCardCount + 1}`,
           cardId: prev.cardId,
-          presetId: prev.presetId,
+          presetId: newRunPresetId,
+          host: presetHost,
           userName: prev.userName,
           userPersona: prev.userPersona,
           activeWorldbookIds: [...prev.activeWorldbookIds],
@@ -578,11 +591,13 @@ export async function handleUiDispatch(
         const updatedCamp = store.saveCampaign({ ...target, name: nextName });
         for (const br of store.listBranches(target.id)) {
           if (br.conversationId) {
-            enqueueConversationTitleUpdate(
-              store,
-              br.conversationId,
-              formatCampaignConversationTitle(updatedCamp, br),
-            );
+            const nextTitle = formatCampaignConversationTitle(updatedCamp, br);
+            const codexTid = extractCodexThreadId(br.conversationId);
+            if (codexTid) {
+              await trySetCodexThreadTitle(codexTid, nextTitle);
+            } else {
+              enqueueConversationTitleUpdate(store, br.conversationId, nextTitle);
+            }
           }
         }
         invalidateDataWarningsCache(rt);
@@ -638,11 +653,13 @@ export async function handleUiDispatch(
         if (!nextLabel) throw new Error('分支名称不能为空');
         const updatedBranch = store.saveBranch(camp.id, { ...target, label: nextLabel });
         if (updatedBranch.conversationId) {
-          enqueueConversationTitleUpdate(
-            store,
-            updatedBranch.conversationId,
-            formatCampaignConversationTitle(camp, updatedBranch),
-          );
+          const nextTitle = formatCampaignConversationTitle(camp, updatedBranch);
+          const codexTid = extractCodexThreadId(updatedBranch.conversationId);
+          if (codexTid) {
+            await trySetCodexThreadTitle(codexTid, nextTitle);
+          } else {
+            enqueueConversationTitleUpdate(store, updatedBranch.conversationId, nextTitle);
+          }
         }
         invalidateDataWarningsCache(rt);
         const state = buildState({ campaignId: camp.id, branchId: target.id });
@@ -657,7 +674,7 @@ export async function handleUiDispatch(
         const presetId = String(args.presetId || '').trim();
         const preset = presetId ? store.getPreset(presetId) : null;
         if (!preset) throw new Error(`未找到预设：${presetId}`);
-        store.saveConfig({ activePresetId: preset.id });
+        store.setDefaultPresetId(preset.id, presetHost);
         const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
         if (camp) {
           store.saveCampaign({ ...camp, presetId: preset.id });
@@ -699,12 +716,11 @@ export async function handleUiDispatch(
           }
         }
       } else if (subAction === 'toggle_module') {
-        const cfg = store.getConfig();
         const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
         const presetId =
           (typeof args.presetId === 'string' && args.presetId) ||
           camp?.presetId ||
-          cfg.activePresetId;
+          store.getDefaultPresetId(presetHost);
         const preset = presetId ? store.getPreset(presetId) : null;
         if (!preset) throw new Error('未找到预设');
         const modId = String(args.moduleId || '');
@@ -971,7 +987,7 @@ export async function handleUiDispatch(
         }
       } else if (kind === 'preset') {
         const preset = store.savePreset(parseStPresetFile(fullPath));
-        store.saveConfig({ activePresetId: preset.id });
+        store.setDefaultPresetId(preset.id, presetHost);
         if (!isStandbyCall) {
           const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
           if (camp) {
@@ -1060,7 +1076,7 @@ export async function handleUiDispatch(
         };
       }
       if (kind === 'preset') {
-        const presetId = id || camp?.presetId || cfg.activePresetId || '';
+        const presetId = id || camp?.presetId || store.getDefaultPresetId(presetHost) || '';
         const preset = presetId ? store.getPreset(presetId) : null;
         if (!preset) throw new Error('未找到预设');
         return {
@@ -1096,7 +1112,7 @@ export async function handleUiDispatch(
       } else if (scope === 'card_preset') {
         const targetCardId = String(args.cardId || camp?.cardId || '').trim();
         const targetPresetId = String(
-          args.presetId || camp?.presetId || cfg.activePresetId || '',
+          args.presetId || camp?.presetId || store.getDefaultPresetId(presetHost) || '',
         ).trim();
         if (!targetCardId) throw new Error('当前剧目未绑定角色卡');
         if (!targetPresetId) throw new Error('未指定目标预设');
@@ -1758,7 +1774,7 @@ export async function handleUiDispatch(
           processorCode: parsed.processorCode,
         });
         const preset = savedRes.preset;
-        store.saveConfig({ activePresetId: preset.id });
+        store.setDefaultPresetId(preset.id, presetHost);
         if (!isStandbyCall) {
           const { campaign: camp } = resolveCampaignAndBranchForApp(store, args, sessionCtx);
           if (camp) {
@@ -1976,11 +1992,10 @@ export async function handleUiDispatch(
       }
 
       if (kind === 'preset_native_json' || kind === 'preset_st_json') {
-        const cfg = store.getConfig();
         const targetPresetId =
           (typeof args.presetId === 'string' && args.presetId.trim()) ||
           camp?.presetId ||
-          cfg.activePresetId ||
+          store.getDefaultPresetId(presetHost) ||
           '';
         const preset = targetPresetId ? store.getPreset(targetPresetId) : null;
         if (!preset) throw new Error('未找到可导出的预设');

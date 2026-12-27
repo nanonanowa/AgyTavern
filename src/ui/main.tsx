@@ -3035,20 +3035,22 @@ function AgyTavernApp() {
                                 <span>在对话流内回显本轮触发的世界书</span>
                               </label>
 
-                              <label className="check-label typo-check">
-                                <input
-                                  type="checkbox"
-                                  disabled={busy}
-                                  checked={state.config.hideHookNotices !== false}
-                                  onChange={(e) =>
-                                    callTool('rp_app_update_campaign', {
-                                      action: 'update_ui_config',
-                                      hideHookNotices: e.target.checked,
-                                    })
-                                  }
-                                />
-                                <span>隐藏主对话框的 Hook 与压缩重注提示</span>
-                              </label>
+                              {!state.codexReader && (
+                                <label className="check-label typo-check">
+                                  <input
+                                    type="checkbox"
+                                    disabled={busy}
+                                    checked={state.config.hideHookNotices !== false}
+                                    onChange={(e) =>
+                                      callTool('rp_app_update_campaign', {
+                                        action: 'update_ui_config',
+                                        hideHookNotices: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  <span>隐藏主对话框的 Hook 与压缩重注提示</span>
+                                </label>
+                              )}
                             </div>
                           )}
                         </div>

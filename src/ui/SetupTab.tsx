@@ -3721,39 +3721,41 @@ export const SetupTab: React.FC<SetupTabProps> = ({
           <p style={{ fontSize: 11.5, color: 'var(--text-muted)', margin: '0 0 8px' }}>
             发送 <code>/compact</code> 压缩后，会自动重新载入角色卡、预设、常驻世界书与最近 {parsedKeepTail} 轮原文。
           </p>
-          <div className="row" style={{ gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
-            <label className="check-label" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                disabled={busy}
-                checked={state.config.hideHookNotices !== false}
-                onChange={(e) =>
-                  callTool('rp_app_update_campaign', {
-                    action: 'update_ui_config',
-                    hideHookNotices: e.target.checked,
-                  })
-                }
-              />
-              <span>隐藏主对话框的 Hook 与压缩重注提示</span>
-            </label>
-            <label style={{ fontSize: 12 }}>
-              Stop 自动续跑上限：
-              <input
-                type="number"
-                min={0}
-                max={20}
-                disabled={busy}
-                value={stopLimitInput}
-                onChange={(e) => setStopLimitInput(e.target.value)}
-                onBlur={commitStopLimit}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') e.currentTarget.blur();
-                }}
-                style={{ width: 58, marginLeft: 4 }}
-              />
-              <span style={{ color: 'var(--text-muted)', marginLeft: 4 }}>轮（0=关闭）</span>
-            </label>
-          </div>
+          {!state.codexReader && (
+            <div className="row" style={{ gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
+              <label className="check-label" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={state.config.hideHookNotices !== false}
+                  onChange={(e) =>
+                    callTool('rp_app_update_campaign', {
+                      action: 'update_ui_config',
+                      hideHookNotices: e.target.checked,
+                    })
+                  }
+                />
+                <span>隐藏主对话框的 Hook 与压缩重注提示</span>
+              </label>
+              <label style={{ fontSize: 12 }}>
+                Stop 自动续跑上限：
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  disabled={busy}
+                  value={stopLimitInput}
+                  onChange={(e) => setStopLimitInput(e.target.value)}
+                  onBlur={commitStopLimit}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  style={{ width: 58, marginLeft: 4 }}
+                />
+                <span style={{ color: 'var(--text-muted)', marginLeft: 4 }}>轮（0=关闭）</span>
+              </label>
+            </div>
+          )}
           <textarea
             rows={3}
             disabled={!camp}

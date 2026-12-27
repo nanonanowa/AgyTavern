@@ -416,8 +416,15 @@ export class TavernStore {
     const remaining = this.listPresets();
     const fallbackId = remaining[0]?.id || '';
     const cfg = this.getConfig();
+    const cfgPatch: Partial<GlobalConfig> = {};
     if (cfg.activePresetId === safeId) {
-      this.saveConfig({ activePresetId: fallbackId });
+      cfgPatch.activePresetId = fallbackId;
+    }
+    if (cfg.codexActivePresetId === safeId) {
+      cfgPatch.codexActivePresetId = fallbackId || undefined;
+    }
+    if (Object.keys(cfgPatch).length > 0) {
+      this.saveConfig(cfgPatch);
     }
     for (const camp of this.listCampaigns()) {
       if (camp.presetId === safeId) {
@@ -805,10 +812,29 @@ export class TavernStore {
     return normalized;
   }
 
+  getDefaultPresetId(host: 'agy' | 'codex' = 'agy'): string {
+    const cfg = this.getConfig();
+    if (host === 'codex') {
+      return (cfg.codexActivePresetId || cfg.activePresetId || '').trim();
+    }
+    return (cfg.activePresetId || '').trim();
+  }
+
+  setDefaultPresetId(presetId: string, host: 'agy' | 'codex' = 'agy'): void {
+    const clean = String(presetId || '').trim();
+    if (!clean) return;
+    if (host === 'codex') {
+      this.saveConfig({ codexActivePresetId: clean });
+    } else {
+      this.saveConfig({ activePresetId: clean });
+    }
+  }
+
   createCampaign(input: {
     name: string;
     cardId: string;
     presetId?: string;
+    host?: 'agy' | 'codex';
     userName?: string;
     userPersona?: string;
     activeWorldbookIds?: string[];
@@ -830,7 +856,7 @@ export class TavernStore {
       id,
       name: input.name,
       cardId: input.cardId,
-      presetId: input.presetId || cfg.activePresetId || '',
+      presetId: input.presetId || this.getDefaultPresetId(input.host) || '',
       activeWorldbookIds: input.activeWorldbookIds || [],
       ...(resolvedExtensionIds.length > 0 ? { activeExtensionIds: resolvedExtensionIds } : {}),
       greetingIndex: 0,

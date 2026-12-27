@@ -30,14 +30,18 @@ export interface EditorSessionStartPayload {
 
 /**
  * Resolve the default writing preset for `rp-studio-editor`:
- * 1. Global `config.activePresetId`
- * 2. Active campaign's `presetId` (if any)
+ * 1. Host-specific default preset (`config.codexActivePresetId` on Codex, `config.activePresetId` on AGY)
+ * 2. Active campaign's `presetId` (AGY only, or fallback when unset)
  * 3. First available preset in `data/presets/`
  */
-export function resolveDefaultEditorPreset(store: TavernStore): PresetProfile | null {
+export function resolveDefaultEditorPreset(
+  store: TavernStore,
+  host: 'agy' | 'codex' = 'agy',
+): PresetProfile | null {
   const cfg = store.getConfig();
-  if (cfg.activePresetId) {
-    const active = store.getPreset(cfg.activePresetId);
+  const preferredId = store.getDefaultPresetId(host);
+  if (preferredId) {
+    const active = store.getPreset(preferredId);
     if (active) return active;
   }
   if (cfg.activeCampaignId) {
@@ -64,7 +68,7 @@ export async function runEditorSessionStart(
   injectSteps?: HookInjectStep[];
 }> {
   const store = new TavernStore(workspaceRoot);
-  const preset = resolveDefaultEditorPreset(store);
+  const preset = resolveDefaultEditorPreset(store, payload.host === 'codex' ? 'codex' : 'agy');
   const tasteAnchors = store.getGlobalTasteAnchors().trim();
 
   const bundle = buildEditorPresetBundle({

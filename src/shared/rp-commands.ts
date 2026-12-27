@@ -21,6 +21,7 @@ import {
   enqueueConversationTitleUpdate,
   formatCampaignConversationTitle,
 } from './conversation-title.js';
+import { extractCodexThreadId } from './codex-app.js';
 
 export const RP_SUBCOMMANDS = new Set([
   'help',
@@ -54,16 +55,30 @@ export const RP_SUBCOMMANDS = new Set([
 
 export interface RpSubcommandContext {
   store: TavernStore;
+  host?: 'agy' | 'codex';
   conversationId?: string;
   transcriptPath?: string;
   eligibility: { eligible: boolean; reason?: string };
   existingBound: { campaign: CampaignMeta; branch: CampaignBranch } | null;
+  /** Optional host override for whether an already-bound conversation can rebind before first turn (e.g. Codex session.turnCount === 0). */
+  canRebindPreTurn1?: boolean;
+  /** Optional host-specific binder for `/rp new` (Codex uses `bindDirector` + `session.ooc`). */
+  bindNewCampaign?: (
+    campaignId: string,
+    initialMode: 'theater' | 'chat',
+  ) => { ok: boolean; reason?: string; branch?: CampaignBranch };
+  /** Optional host override for effective mode displayed in `/rp status` (Codex tracks `session.ooc`). */
+  effectiveMode?: 'theater' | 'chat';
+  /** Optional host telemetry displayed in `/rp status` (Codex tracks `session.usage`). */
+  telemetryOverride?: { realContextTokens: number; cacheHitRatePct: number | null };
 }
 
 export interface RpSubcommandResult {
   handled: boolean;
   userMarkdown: string;
   systemMessage?: string;
+  /** Pending Codex thread title updates to flush via `trySetCodexThreadTitle` before Hook exits. */
+  codexTitleUpdates?: Array<{ threadId: string; title: string }>;
 }
 
 function resolveItemBySelector<T extends { id: string; name: string }>(
@@ -155,16 +170,21 @@ export function formatQuickCardsSnippet(store: TavernStore, maxItems = 10): stri
   ].join('\n');
 }
 
-export function formatRpHelpMarkdown(): string {
+export function formatRpHelpMarkdown(host: 'agy' | 'codex' = 'agy'): string {
+  const isCodex = host === 'codex';
   return [
     '### ✦ AgyTavern `/rp` 命令速查（本地执行，不消耗模型）',
     '',
     '**开局与浏览**',
-    '- `/rp` — 对齐侧边栏；空白对话同步会话并提示快捷命令',
+    isCodex
+      ? '- `/rp` — 打开阅读器；`/rp <剧目名或ID>` 绑定已有剧目'
+      : '- `/rp` — 对齐侧边栏；空白对话同步会话并提示快捷命令',
     '- `/rp cards` — 查看全部角色卡列表',
     '- `/rp new <编号或卡名> [ooc] [开场白序号]` — 在当前空白对话选卡开新局（例：`/rp new 1`、`/rp new 1 ooc`）',
     '- `/rp greeting [序号]` — 查看或切换开场白（开演前有效）',
-    '- `/sessions` / `/sessions all` — 列出分支并生成 `conversation://` 跳转链接',
+    isCodex
+      ? '- `/sessions` / `/sessions all` — 列出分支并生成 `codex://` 跳转链接'
+      : '- `/sessions` / `/sessions all` — 列出分支并生成 `conversation://` 跳转链接',
     '',
     '**剧目状态与模式**',
     '- `/rp status` — 查看当前剧目、分支、楼层、Token、预设、世界书、扩展与变量',
@@ -211,9 +231,9 @@ function parseValueLiteral(raw: string): unknown {
 function resolveActivePresetForContext(
   store: TavernStore,
   campaign: CampaignMeta | null,
+  host: 'agy' | 'codex' = 'agy',
 ): PresetProfile | null {
-  const cfg = store.getConfig();
-  const id = campaign?.presetId || cfg.activePresetId;
+  const id = campaign?.presetId || store.getDefaultPresetId(host);
   if (id) {
     const found = store.getPreset(id);
     if (found) return found;
@@ -247,12 +267,14 @@ export function executeRpSubcommand(
   if (!RP_SUBCOMMANDS.has(sub)) return { handled: false, userMarkdown: '' };
 
   const { store, existingBound, eligibility } = ctx;
+  const host: 'agy' | 'codex' = ctx.host === 'codex' ? 'codex' : 'agy';
+  const isCodex = host === 'codex';
   const camp = existingBound?.campaign || null;
   const branch = existingBound?.branch || null;
 
   // 1. /rp help
   if (sub === 'help' || sub === '?') {
-    return { handled: true, userMarkdown: formatRpHelpMarkdown() };
+    return { handled: true, userMarkdown: formatRpHelpMarkdown(host) };
   }
 
   // 2. /rp cards | list
@@ -298,8 +320,11 @@ export function executeRpSubcommand(
     }
 
     const convId = (ctx.conversationId || 'default').trim();
-    const convHookState = store.getConversationHookState(convId);
-    const canRebindPreTurn1 = Boolean(existingBound && convHookState?.sessionInjected === false);
+    const convHookState = isCodex ? null : store.getConversationHookState(convId);
+    const canRebindPreTurn1 =
+      typeof ctx.canRebindPreTurn1 === 'boolean'
+        ? ctx.canRebindPreTurn1
+        : Boolean(existingBound && convHookState?.sessionInjected === false);
 
     if (existingBound && !canRebindPreTurn1) {
       return {
@@ -310,8 +335,9 @@ export function executeRpSubcommand(
     if (!existingBound && !eligibility.eligible) {
       return {
         handled: true,
-        userMarkdown:
-          '⚠️ **仅支持在全新空白对话中开新局** — 当前对话已有其他聊天记录，请先新建空白对话，切到 `rp-director` 后发送 `/rp new <编号或卡名>`。',
+        userMarkdown: isCodex
+          ? '⚠️ **仅支持在全新空白线程中开新局** — 当前线程已有其他聊天记录，请先新建空白线程再发送 `/rp new <编号或卡名>`。'
+          : '⚠️ **仅支持在全新空白对话中开新局** — 当前对话已有其他聊天记录，请先新建空白对话，切到 `rp-director` 后发送 `/rp new <编号或卡名>`。',
       };
     }
 
@@ -355,13 +381,19 @@ export function executeRpSubcommand(
     const sameCardCount = store.listCampaigns().filter((c) => c.cardId === card.id).length;
     const campName = sameCardCount > 0 ? `${card.name} #${sameCardCount + 1}` : card.name;
 
+    const defaultPresetForNew = isCodex
+      ? store.getDefaultPresetId('codex')
+      : store.getDefaultPresetId('agy') || prevCamp?.presetId || '';
+
     let created = store.createCampaign({
       name: campName,
       cardId: card.id,
-      presetId: prevCamp?.presetId || cfg.activePresetId || undefined,
+      presetId: defaultPresetForNew || undefined,
+      host,
       userName: prevCamp?.userName || 'User',
       userPersona: prevCamp?.userPersona || '',
       activeWorldbookIds: [],
+      ...(isCodex ? { skipActivate: true } : {}),
     });
     created = store.saveCampaign({
       ...created,
@@ -373,22 +405,34 @@ export function executeRpSubcommand(
       ...(prevCamp?.personaId ? { personaId: prevCamp.personaId } : {}),
     });
 
-    const boundRes = preBindConversationToCampaign({
-      store,
-      conversationId: convId,
-      transcriptPath: ctx.transcriptPath,
-      campaignId: created.id,
-      cleanupEphemeralPrev: true,
-    });
+    const boundRes = ctx.bindNewCampaign
+      ? ctx.bindNewCampaign(created.id, initialMode)
+      : preBindConversationToCampaign({
+          store,
+          conversationId: convId,
+          transcriptPath: ctx.transcriptPath,
+          campaignId: created.id,
+          cleanupEphemeralPrev: true,
+        });
     if (!boundRes.ok) {
       store.deleteCampaign(created.id);
       return {
         handled: true,
-        userMarkdown: `⚠️ 绑定新剧目失败（原因：${boundRes.reason}）。请新建空白对话后重试。`,
+        userMarkdown: `⚠️ 绑定新剧目失败（原因：${boundRes.reason || 'unknown'}）。请新建空白对话后重试。`,
       };
     }
 
-    const activePreset = resolveActivePresetForContext(store, created);
+    const codexTidForNew = extractCodexThreadId(convId);
+    const codexTitleUpdates = codexTidForNew
+      ? [
+          {
+            threadId: codexTidForNew,
+            title: formatCampaignConversationTitle(created, boundRes.branch),
+          },
+        ]
+      : undefined;
+
+    const activePreset = resolveActivePresetForContext(store, created, host);
     const extNames = (created.activeExtensionIds || [])
       .map((id) => listAvailableExtensions(store).find((e) => e.id === id)?.name || id)
       .filter(Boolean);
@@ -409,7 +453,11 @@ export function executeRpSubcommand(
     if (greetingText) {
       lines.push('', '---', '', `### #0 开场白`, '', greetingText);
     }
-    return { handled: true, userMarkdown: lines.join('\n') };
+    return {
+      handled: true,
+      userMarkdown: lines.join('\n'),
+      ...(codexTitleUpdates ? { codexTitleUpdates } : {}),
+    };
   }
 
   // 3.5. /rp title | rename <新标题>
@@ -423,17 +471,26 @@ export function executeRpSubcommand(
       };
     }
 
+    const codexUpdates: Array<{ threadId: string; title: string }> = [];
+    const dispatchTitleSync = (targetConvId: string | undefined, title: string) => {
+      if (!targetConvId) return;
+      const codexTid = extractCodexThreadId(targetConvId);
+      if (codexTid) {
+        codexUpdates.push({ threadId: codexTid, title });
+      } else {
+        enqueueConversationTitleUpdate(store, targetConvId, title);
+      }
+    };
+
     if (camp && branch) {
       if (branch.kind === 'fork') {
         const updatedBranch = store.saveBranch(camp.id, { ...branch, label: nextTitle });
         const appliedTitle = formatCampaignConversationTitle(camp, updatedBranch);
-        const targetConvId = updatedBranch.conversationId || ctx.conversationId;
-        if (targetConvId) {
-          enqueueConversationTitleUpdate(store, targetConvId, appliedTitle);
-        }
+        dispatchTitleSync(updatedBranch.conversationId || ctx.conversationId, appliedTitle);
         return {
           handled: true,
           userMarkdown: `✦ 已重命名分支并同步对话标题：**${appliedTitle}**`,
+          ...(codexUpdates.length > 0 ? { codexTitleUpdates: codexUpdates } : {}),
         };
       }
       const updatedCamp = store.saveCampaign({ ...camp, name: nextTitle });
@@ -441,19 +498,16 @@ export function executeRpSubcommand(
       for (const br of store.listBranches(camp.id)) {
         if (br.conversationId) {
           seenConvs.add(br.conversationId);
-          enqueueConversationTitleUpdate(
-            store,
-            br.conversationId,
-            formatCampaignConversationTitle(updatedCamp, br),
-          );
+          dispatchTitleSync(br.conversationId, formatCampaignConversationTitle(updatedCamp, br));
         }
       }
       if (ctx.conversationId && !seenConvs.has(ctx.conversationId)) {
-        enqueueConversationTitleUpdate(store, ctx.conversationId, nextTitle);
+        dispatchTitleSync(ctx.conversationId, nextTitle);
       }
       return {
         handled: true,
         userMarkdown: `✦ 已重命名剧目并同步对话标题：**${nextTitle}**`,
+        ...(codexUpdates.length > 0 ? { codexTitleUpdates: codexUpdates } : {}),
       };
     }
 
@@ -463,10 +517,11 @@ export function executeRpSubcommand(
         userMarkdown: '⚠️ 未检测到当前对话 ID，无法修改对话标题。',
       };
     }
-    enqueueConversationTitleUpdate(store, ctx.conversationId, nextTitle);
+    dispatchTitleSync(ctx.conversationId, nextTitle);
     return {
       handled: true,
       userMarkdown: `✦ 已请求更新当前对话标题：**${nextTitle}**`,
+      ...(codexUpdates.length > 0 ? { codexTitleUpdates: codexUpdates } : {}),
     };
   }
 
@@ -475,7 +530,7 @@ export function executeRpSubcommand(
     const presets = store.listPresets();
     if (presets.length === 0) store.ensureDefaultPreset();
     const allPresets = store.listPresets();
-    const activePreset = resolveActivePresetForContext(store, camp);
+    const activePreset = resolveActivePresetForContext(store, camp, host);
 
     if (!rest) {
       const lines = [
@@ -511,7 +566,7 @@ export function executeRpSubcommand(
       if (!target) {
         return { handled: true, userMarkdown: `⚠️ 未找到预设「${arg}」。发送 \`/rp preset\` 查看列表。` };
       }
-      store.saveConfig({ activePresetId: target.id });
+      store.setDefaultPresetId(target.id, host);
       if (camp) {
         store.saveCampaign({ ...camp, presetId: target.id });
       }
@@ -555,7 +610,7 @@ export function executeRpSubcommand(
     // Shorthand: `/rp preset <selector>` switches preset directly
     const directTarget = resolveItemBySelector(allPresets, rest);
     if (directTarget) {
-      store.saveConfig({ activePresetId: directTarget.id });
+      store.setDefaultPresetId(directTarget.id, host);
       if (camp) store.saveCampaign({ ...camp, presetId: directTarget.id });
       return {
         handled: true,
@@ -655,13 +710,17 @@ export function executeRpSubcommand(
   // 6. /rp status
   if (sub === 'status') {
     const card = camp.cardId ? store.getCard(camp.cardId) : null;
-    const preset = resolveActivePresetForContext(store, camp);
+    const preset = resolveActivePresetForContext(store, camp, host);
     const ancestry = getBranchAncestryTurns({ store, campaign: camp, branch });
     const allTurns = ancestry.allAncestryTurns;
-    const tel = readTranscriptTelemetry(
-      ctx.transcriptPath || branch.transcriptPath,
-      ctx.conversationId || branch.conversationId,
-    );
+    const tel = ctx.telemetryOverride
+      ? ctx.telemetryOverride
+      : isCodex
+        ? null
+        : readTranscriptTelemetry(
+            ctx.transcriptPath || branch.transcriptPath,
+            ctx.conversationId || branch.conversationId,
+          );
     const archive = store.getArchive(camp.id, branch.id);
     const tail = store.getHandoffTail(camp.id, branch.id);
     const staticChars =
@@ -676,6 +735,7 @@ export function executeRpSubcommand(
         : estimateArcContextTokens(staticChars, ancestry.currentArcTurns, tail);
     const estK = estTokens >= 100000 ? `${Math.round(estTokens / 1000)}k` : `${(estTokens / 1000).toFixed(1)}k`;
     const cacheStr = tel?.cacheHitRatePct != null ? ` · 缓存 ${tel.cacheHitRatePct}%` : '';
+    const effectiveMode = ctx.effectiveMode ?? camp.mode;
 
     const wbs = camp.activeWorldbookIds
       .map((id) => store.getWorldbook(id)?.name || id)
@@ -693,7 +753,7 @@ export function executeRpSubcommand(
 
     const lines = [
       `### 📊 剧目状态：**${camp.name}**`,
-      `- **分支 / 模式**：${branchLabel} · ${camp.mode === 'chat' ? '💬 持久 OOC' : '🎭 剧场模式'}`,
+      `- **分支 / 模式**：${branchLabel} · ${effectiveMode === 'chat' ? '💬 持久 OOC' : '🎭 剧场模式'}`,
       `- **角色卡 / 玩家**：${card?.name || camp.cardId || '无'} · 玩家 **${camp.userName}**`,
       `- **楼层 / 上下文**：共 ${allTurns.length} 楼（本段 ${ancestry.currentArcTurns.length} 楼）· ${estK} / ${camp.warnTokenK || 300}k${cacheStr}`,
       `- **预设**：${preset ? `${preset.name}（${preset.modules.filter((m) => m.enabled).length}/${preset.modules.length} 模块启用）` : '未设置'}`,
@@ -1056,7 +1116,7 @@ export function executeRpSubcommand(
       filename = `${safeName}.agytavern-bundle.json`;
       content = JSON.stringify(exportCampaignBundle(store, camp.id), null, 2) + '\n';
     } else if (fmt === 'preset') {
-      const preset = resolveActivePresetForContext(store, camp);
+      const preset = resolveActivePresetForContext(store, camp, host);
       if (!preset) return { handled: true, userMarkdown: '⚠️ 当前没有可导出的预设。' };
       filename = `${preset.id}.agytavern-preset.json`;
       content = JSON.stringify(exportPresetToNativeJson(preset, { store }), null, 2) + '\n';

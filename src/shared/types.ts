@@ -528,6 +528,8 @@ export type CardSortOrder = 'recent' | 'name' | 'imported';
 export interface GlobalConfig {
   activeCampaignId: string;
   activePresetId: string;
+  /** Independent remembered default preset for Codex host (falls back to activePresetId when unset) */
+  codexActivePresetId?: string;
   fontSizePx: number;
   lineHeight: number;
   readerWidthPx: number;

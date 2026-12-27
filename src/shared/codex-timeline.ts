@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { CodexApp } from './codex-app.js';
+import { CodexApp, trySetCodexThreadTitle } from './codex-app.js';
+import { formatCampaignConversationTitle } from './conversation-title.js';
 import { acquireCodexLock, boundBranch, readSession, saveSession, type CodexSession } from './codex-session.js';
 import type { TavernStore } from './storage.js';
 import { getBranchAncestryTurns } from './branch-engine.js';
@@ -79,10 +80,24 @@ export async function syncHistory(store: TavernStore, threadId: string, file: st
   const client = app || await CodexApp.connect();
   try {
     const retained = await client.history(threadId);
+    let session: CodexSession;
     const release = acquireCodexLock(store, '_binding');
     try {
-      return projectHistory(store, source, threadId, file, retained);
+      session = projectHistory(store, source, threadId, file, retained);
     } finally {release();}
+    if (threadId !== source.threadId) {
+      try {
+        const { campaign, branch } = boundBranch(store, session);
+        await trySetCodexThreadTitle(
+          threadId,
+          formatCampaignConversationTitle(campaign, branch),
+          { app: client },
+        );
+      } catch {
+        // non-fatal best-effort title sync on fork
+      }
+    }
+    return session;
   } finally {if (!app) client.close();}
 }
 

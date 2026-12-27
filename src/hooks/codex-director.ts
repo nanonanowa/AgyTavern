@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { isCliEntrypoint, readBoundedStdin } from '../shared/hook-utils.js';
 import { acquireCodexLock, bindDirector, boundBranch, codexStore, finishActive, readerStateFile, readSession, saveSession, type CodexSession } from '../shared/codex-session.js';
+import { trySetCodexThreadTitle } from '../shared/codex-app.js';
+import { formatCampaignConversationTitle } from '../shared/conversation-title.js';
+import { executeRpSubcommand, isRpSubcommandInput } from '../shared/rp-commands.js';
 import { listCodexSessions, rolloutHeader, syncHistory } from '../shared/codex-timeline.js';
 import { getBranchAncestryTurns } from '../shared/branch-engine.js';
 import { buildPreInvocationTail, buildSessionStartSections, buildPostCheckpointRehydrationSections, estimateArcContextTokens } from '../shared/prompt-engine.js';
@@ -33,7 +36,7 @@ function local(reason: string) { return {decision:'block',reason}; }
 function settings(store: TavernStore, session: CodexSession) {
   const {campaign, branch} = boundBranch(store, session);
   const card = campaign.cardId ? store.getCard(campaign.cardId) : null;
-  const presetId = campaign.presetId || store.getConfig().activePresetId;
+  const presetId = campaign.presetId || store.getDefaultPresetId('codex');
   const preset = presetId ? store.getPreset(presetId) : null;
   const worldbooks = campaign.activeWorldbookIds.map(id=>store.getWorldbook(id)).filter(w=>w!==null);
   const {currentArcTurns} = getBranchAncestryTurns({store,campaign,branch});
@@ -52,7 +55,7 @@ function startup(store: TavernStore, session: CodexSession, common: ReturnType<t
         ? ''
         : store.getEffectiveTasteAnchors(campaign.id, {
             cardId: common.card?.id || campaign.cardId,
-            presetId: common.preset?.id || campaign.presetId || store.getConfig().activePresetId,
+            presetId: common.preset?.id || campaign.presetId || store.getDefaultPresetId('codex'),
           }),
   };
   return session.rehydrate
@@ -77,7 +80,7 @@ export async function runCodexDirector(store: TavernStore, rawEvent: unknown) {
   const {session_id: threadId, hook_event_name: kind} = event;
   const prompt = event.prompt?.trim() || '';
   const command = stripLeadingMentionsForCommand(prompt);
-  const start = /^\/rp(?:\s+(.+))?$/i.exec(command);
+  const start = /^\/rp(?:\s+([\s\S]+))?$/i.exec(command);
   const file = event.transcript_path || '';
   const release = acquireCodexLock(store,threadId);
   try {
@@ -131,16 +134,70 @@ export async function runCodexDirector(store: TavernStore, rawEvent: unknown) {
       }
     }
     if (start) {
-      if (start[1]) {
-        const target = resolveStart(store,start[1]);
-        session = bindDirector(store,threadId,target.campaignId,target.branchId);
+      const rpArg = (start[1] || '').trim();
+      if (rpArg && isRpSubcommandInput(rpArg)) {
+        const existingBound = session ? boundBranch(store, session) : null;
+        const usage = session?.usage;
+        const subRes = executeRpSubcommand(rpArg, {
+          store,
+          host: 'codex',
+          conversationId: 'codex:' + threadId,
+          transcriptPath: file || undefined,
+          eligibility: { eligible: !session || (!session.turnCount && !session.active) },
+          existingBound,
+          canRebindPreTurn1: Boolean(session && !session.turnCount && !session.active),
+          effectiveMode: session ? (session.ooc ? 'chat' : 'theater') : undefined,
+          ...(usage
+            ? {
+                telemetryOverride: {
+                  realContextTokens: usage.total_tokens,
+                  cacheHitRatePct: usage.input_tokens
+                    ? Math.round((100 * usage.cached_input_tokens) / usage.input_tokens)
+                    : null,
+                },
+              }
+            : {}),
+          bindNewCampaign: (campId, initialMode) => {
+            try {
+              const boundSession = bindDirector(store, threadId, campId, undefined, true, true);
+              if (initialMode === 'chat') {
+                boundSession.ooc = true;
+                saveSession(store, boundSession);
+              }
+              session = boundSession;
+              return { ok: true, branch: boundBranch(store, boundSession).branch };
+            } catch (err) {
+              return {
+                ok: false,
+                reason: err instanceof Error ? err.message : String(err),
+              };
+            }
+          },
+        });
+        if (subRes.handled) {
+          if (subRes.codexTitleUpdates && subRes.codexTitleUpdates.length > 0) {
+            for (const item of subRes.codexTitleUpdates) {
+              await trySetCodexThreadTitle(item.threadId, item.title);
+            }
+          }
+          return local(subRes.userMarkdown);
+        }
+      }
+      if (rpArg) {
+        const target = resolveStart(store, rpArg);
+        session = bindDirector(store, threadId, target.campaignId, target.branchId);
+        const bound = boundBranch(store, session);
+        await trySetCodexThreadTitle(
+          threadId,
+          formatCampaignConversationTitle(bound.campaign, bound.branch),
+        );
       }
       const message = session
         ? '已绑定剧目 ' + session.campaignId + ' 的 ' + session.branchId + ' 分支。'
         : '当前线程尚未绑定剧目。';
       if (process.env.AGY_TAVERN_READER === 'browser') {
         return inject(
-          message + '请打开阅读器链接选卡开局，或发送 /rp <剧目名或ID>。只简短确认就绪，不要生成剧情或调用工具。',
+          message + '请打开阅读器链接选卡开局，或发送 /rp <剧目名或ID>（/rp help 查看全部命令）。只简短确认就绪，不要生成剧情或调用工具。',
         );
       }
       return inject(
@@ -289,7 +346,12 @@ if (isCliEntrypoint(import.meta.url)) {
     const event = eventSchema.parse(JSON.parse(await readBoundedStdin()));
     const result = await runCodexDirector(store, event);
     const cmd = stripLeadingMentionsForCommand(event.prompt?.trim() || '');
-    if (event.hook_event_name === 'UserPromptSubmit' && /^\/rp(?:\s|$)/i.test(cmd) && process.env.AGY_TAVERN_READER === 'browser') {
+    if (
+      event.hook_event_name === 'UserPromptSubmit' &&
+      /^\/rp(?:\s|$)/i.test(cmd) &&
+      !('decision' in result) &&
+      process.env.AGY_TAVERN_READER === 'browser'
+    ) {
       const link = await launchReader(store, event.session_id);
       process.stdout.write(JSON.stringify({...result,systemMessage:'AgyTavern 阅读器 '+link}));
     } else process.stdout.write(JSON.stringify(result));

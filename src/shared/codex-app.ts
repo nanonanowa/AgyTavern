@@ -1,8 +1,24 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { AGY_TAVERN_VERSION } from './types.js';
+
+export function resolveCodexControlSocketPath(): string {
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  return process.env.AGY_TAVERN_CODEX_SOCKET || path.join(home, 'app-server-control/app-server-control.sock');
+}
+
+export function extractCodexThreadId(conversationId?: string): string | null {
+  const raw = String(conversationId || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('codex:')) {
+    const tid = raw.slice('codex:'.length).trim();
+    return tid || null;
+  }
+  return null;
+}
 
 const turnPage = z.object({
   data: z.array(z.object({id: z.string()})),
@@ -32,8 +48,7 @@ export class CodexApp {
     socket.on('close', gone);
   }
   static async connect(notify: (method: string, params: unknown) => void = () => {}) {
-    const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-    const file = process.env.AGY_TAVERN_CODEX_SOCKET || path.join(home, 'app-server-control/app-server-control.sock');
+    const file = resolveCodexControlSocketPath();
     if (!path.isAbsolute(file)) throw new Error('Codex 本地套接字需要绝对路径。');
     const socket = new WebSocket('ws+unix://' + file + ':/', { handshakeTimeout: 3000 });
     const app = new CodexApp(socket, notify);
@@ -101,5 +116,49 @@ export class CodexApp {
   async send(threadId: string, text: string) {
     if (await this.status(threadId) !== 'idle') throw new Error('会话未就绪或正在生成，请稍后再发送。');
     await this.request('turn/start', {threadId, input:[{type:'text',text}]});
+  }
+  async setName(threadId: string, name: string) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    await this.request('thread/name/set', { threadId, name: clean });
+  }
+}
+
+/**
+ * Best-effort sync of a Codex thread's sidebar title via App Server `thread/name/set`.
+ * Never throws; returns false immediately when running headless / without a live socket.
+ */
+export async function trySetCodexThreadTitle(
+  threadOrConversationId: string | undefined,
+  title: string,
+  opts?: { app?: CodexApp },
+): Promise<boolean> {
+  const rawId = String(threadOrConversationId || '').trim();
+  const threadId = rawId.startsWith('codex:') ? rawId.slice('codex:'.length).trim() : rawId;
+  const cleanTitle = String(title || '').trim();
+  if (!threadId || !cleanTitle) return false;
+
+  const inVitest = process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
+  if (!opts?.app && inVitest && !process.env.AGY_TAVERN_CODEX_SOCKET) {
+    return false;
+  }
+
+  let client = opts?.app;
+  let ownsClient = false;
+  try {
+    if (!client) {
+      const sock = resolveCodexControlSocketPath();
+      if (!path.isAbsolute(sock) || !fs.existsSync(sock)) {
+        return false;
+      }
+      client = await CodexApp.connect();
+      ownsClient = true;
+    }
+    await client.setName(threadId, cleanTitle);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (ownsClient) client?.close();
   }
 }

@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { TavernStore } from './storage.js';
 import { checkCampaignBindEligibility } from './session-binder.js';
+import { stripTrailingToolSwitchAnchor } from './telemetry.js';
 
 // A Codex thread may be loaded in multiple clients and served by several MCP
 // processes. Neither the foreground tab nor model arguments identify a writer.
@@ -266,6 +267,7 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
   const input = fs.createReadStream(active.transcript, { start: active.offset, end, encoding: 'utf8' });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const prose: string[] = [];
+  const preExtSegments: string[] = [];
   const execProse: string[] = [];
   let lastCommitExecProse: string[] | null = null;
   let sawCommitCall = false;
@@ -287,13 +289,23 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
         continue;
       if (item.type === 'function_call') {
         const isCommit = item.name === 'rp_commit_turn' || Boolean(item.name?.endsWith('__rp_commit_turn'));
+        const isMidTurnExt = item.name === 'rp_ext_call' || Boolean(item.name?.endsWith('__rp_ext_call'));
         if (callId && item.call_id === callId) {
           if (!isCommit) break;
-          if (prose.length > 1 || (!prose.length && !active.prefix)) throw new Error('未找到唯一的本轮正文，未归档。');
-          return (active.prefix || '') + (prose[0] || '');
+          if (prose.length > 1 || (!prose.length && !preExtSegments.length && !active.prefix)) {
+            throw new Error('未找到唯一的本轮正文，未归档。');
+          }
+          const allSegs = [...preExtSegments, ...prose].filter(Boolean);
+          return (active.prefix || '') + allSegs.join('\n\n');
         }
-        if (isCommit) sawCommitCall = true;
-        else {
+        if (isCommit) {
+          sawCommitCall = true;
+        } else if (isMidTurnExt && prose.length === 1) {
+          preExtSegments.push(prose[0]);
+          prose.length = 0;
+          sawCommitCall = false;
+        } else {
+          preExtSegments.length = 0;
           prose.length = 0;
           sawCommitCall = false;
         }
@@ -318,19 +330,22 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
       }
       if (item.role === 'user') {
         prose.length = 0;
+        preExtSegments.length = 0;
         execProse.length = 0;
         lastCommitExecProse = null;
         sawCommitCall = false;
         continue;
       }
       if (item.type !== 'message' || item.role !== 'assistant') continue;
-      const text = (item.content || [])
+      const rawText = (item.content || [])
         .map((b: { type: string; text?: string }) => (b.type === 'output_text' ? b.text : ''))
         .join('')
         .trim();
+      const text = stripTrailingToolSwitchAnchor(rawText);
       if (text && text !== '✦') {
         if (sawCommitCall) {
           prose.length = 0;
+          preExtSegments.length = 0;
           sawCommitCall = false;
         }
         prose.push(text);
@@ -360,6 +375,8 @@ async function readProse(active: NonNullable<CodexSession['active']>, callId?: s
     const segs = lastCommitExecProse && lastCommitExecProse.length > 0 ? lastCommitExecProse : execProse;
     if (segs.length >= 1) return (active.prefix || '') + segs.join('\n\n');
   }
-  if (!callId && prose.length === 1) return (active.prefix || '') + prose[0];
+  if (!callId && prose.length <= 1 && preExtSegments.length + prose.length >= 1) {
+    return (active.prefix || '') + [...preExtSegments, ...prose].join('\n\n');
+  }
   throw new Error('未找到对应的 Codex 工具调用，未归档。');
 }
