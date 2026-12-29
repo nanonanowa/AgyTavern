@@ -21,6 +21,133 @@ export const SESSION_START_MARKER_PREFIX = '[AgyTavern · 当前剧目：';
 export const CHECKPOINT_REHYDRATION_MARKER = '[AgyTavern · 原生压缩后自动重注]';
 export const STANDBY_WAKEUP_MARKER = '✦ AgyTavern 待命中';
 
+export interface TranscriptHeaderMeta {
+  campaignName: string;
+  arcNumber: number;
+  campaignId?: string;
+  branchId?: string;
+}
+
+const TRANSCRIPT_HEADER_SCAN_MAX_BYTES = 256 * 1024;
+
+/**
+ * Strip Antigravity's outer `<SYSTEM_MESSAGE>` envelope and hook-attribution prefix from a
+ * transcript `SYSTEM_MESSAGE.content` string so callers inspect only the genuine hook payload
+ * rather than matching quoted banners inside tool outputs, user messages, or subagent notices.
+ */
+export function unwrapHookSystemMessageContent(raw: string): string {
+  let text = String(raw || '').trimStart();
+  const envelopeMatch = text.match(
+    /^(?:The following is a <SYSTEM_MESSAGE>[\s\S]{0,400}?\r?\n\s*)?<SYSTEM_MESSAGE>\s*\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>\s*$|$)/i,
+  );
+  if (envelopeMatch) {
+    text = envelopeMatch[1].trimStart();
+  }
+  text = text.replace(
+    /^The following system message was injected by [^\n]{1,120}hook[^:\n]*:\s*\r?\n?/i,
+    '',
+  );
+  return text.trimStart();
+}
+
+export function isSessionStartSystemMessageContent(raw: string): boolean {
+  return unwrapHookSystemMessageContent(raw).startsWith(SESSION_START_MARKER_PREFIX);
+}
+
+export function parseSessionStartBannerFromSystemMessage(
+  rawContent: string,
+): TranscriptHeaderMeta | null {
+  const payload = unwrapHookSystemMessageContent(rawContent);
+  if (!payload.startsWith(SESSION_START_MARKER_PREFIX)) return null;
+  const endIdx = payload.indexOf(']');
+  const banner = payload.slice(0, endIdx === -1 ? 300 : endIdx + 1);
+
+  const mainMatch = banner.match(
+    /^\[AgyTavern\s*·\s*当前剧目：([^|\]]+?)\s*\|\s*第\s*(\d+)\s*[段幕]/,
+  );
+  if (!mainMatch) return null;
+  const campaignName = mainMatch[1].trim();
+  const arcNumber = Number(mainMatch[2]);
+  const idMatch = banner.match(/\|\s*id:([\p{L}\p{N}_-]+)/u);
+  const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
+
+  return {
+    campaignName,
+    arcNumber,
+    ...(idMatch ? { campaignId: idMatch[1] } : {}),
+    ...(brMatch ? { branchId: brMatch[1] } : {}),
+  };
+}
+
+/**
+ * Parse the SessionStart / PreInvocation banner strictly from active `SYSTEM_MESSAGE` JSONL
+ * records in an Antigravity transcript (`transcript.jsonl` / `transcript_full.jsonl`).
+ *
+ * Security invariant: NEVER matches raw substring occurrences inside `GENERIC` tool outputs,
+ * `USER_INPUT`, `PLANNER_RESPONSE`, or rewound steps — preventing normal coding conversations
+ * that inspect RP logs/source files from being mistaken for forks.
+ */
+export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
+  try {
+    const stat = fs.statSync(transcriptFile);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const readLen = Math.min(stat.size, TRANSCRIPT_HEADER_SCAN_MAX_BYTES);
+    const fd = fs.openSync(transcriptFile, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    let bytesRead = 0;
+    try {
+      while (bytesRead < readLen) {
+        const n = fs.readSync(fd, buf, bytesRead, readLen - bytesRead, bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    let head = buf.subarray(0, bytesRead).toString('utf8');
+    if (bytesRead < stat.size) {
+      const lastNl = head.lastIndexOf('\n');
+      if (lastNl === -1) return null;
+      head = head.slice(0, lastNl);
+    }
+
+    // Reconstruct active trajectory over the prefix so rewound Turn 0/1 injections are ignored
+    const activeSteps: Array<Record<string, unknown>> = [];
+    for (const line of head.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let obj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        obj = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (typeof obj.step_index === 'number') {
+        while (
+          activeSteps.length > 0 &&
+          typeof activeSteps[activeSteps.length - 1].step_index === 'number' &&
+          (activeSteps[activeSteps.length - 1].step_index as number) >= obj.step_index
+        ) {
+          activeSteps.pop();
+        }
+      }
+      activeSteps.push(obj);
+    }
+
+    for (const step of activeSteps) {
+      if (step.type !== 'SYSTEM_MESSAGE' || typeof step.content !== 'string') continue;
+      const meta = parseSessionStartBannerFromSystemMessage(step.content);
+      if (meta) return meta;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface TranscriptOocExcerpt {
   index: number;
   userMessage: string;
@@ -108,34 +235,48 @@ export function resolveTranscriptPath(
     return transcriptPath;
   }
   if (conversationId && /^[a-zA-Z0-9_-]{8,80}$/.test(conversationId)) {
-    const candidate = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity',
-      'brain',
-      conversationId,
-      '.system_generated',
-      'logs',
-      'transcript.jsonl',
-    );
-    if (fs.existsSync(candidate)) return candidate;
+    const home = os.homedir();
+    for (const productDir of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+      const candidate = path.join(
+        home,
+        '.gemini',
+        productDir,
+        'brain',
+        conversationId,
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
 
 const TURN_ID_RE = /\[id:(turn_[a-zA-Z0-9_-]+)\]/;
-const LEGACY_FLOOR_RE = /✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档|局部修订|修订)/;
+const LEGACY_FLOOR_RE = /^✦\s*第\s*#(\d+)\s*楼已(?:落笔至侧边栏|归档|局部修订|修订)/;
+
+function stripHostToolTimestampHeader(text: string): string {
+  return String(text || '')
+    .replace(/^(?:(?:Created At|Completed At):\s*[^\r\n]+\r?\n)+/i, '')
+    .trim();
+}
 
 export function parseCommittedRefFromText(
   text: string,
   stepIndex: number,
 ): CommittedTurnRef | null {
-  const idMatch = text.match(TURN_ID_RE);
-  const floorMatch = text.match(LEGACY_FLOOR_RE);
-  if (!idMatch && !floorMatch) return null;
+  const body = stripHostToolTimestampHeader(text);
+  if (!body) return null;
+  const firstLine = body.split(/\r?\n/, 1)[0].trim();
+  const floorMatch = firstLine.match(LEGACY_FLOOR_RE);
+  if (!floorMatch) return null;
+  // Receipt is a short tool return (never a multi-KB `read_file` dump quoting `[id:turn_...]`)
+  if (body.length > firstLine.length + 600) return null;
+  const idMatch = firstLine.match(TURN_ID_RE);
   return {
     ...(idMatch ? { turnId: idMatch[1] } : {}),
-    ...(floorMatch ? { floor: Number(floorMatch[1]) } : {}),
+    floor: Number(floorMatch[1]),
     stepIndex,
   };
 }
@@ -170,7 +311,7 @@ export function readTranscriptTelemetry(
         if (
           obj.type === 'SYSTEM_MESSAGE' &&
           typeof obj.content === 'string' &&
-          obj.content.includes(SESSION_START_MARKER_PREFIX)
+          isSessionStartSystemMessageContent(obj.content)
         ) {
           everHadSessionStart = true;
         }
@@ -224,7 +365,7 @@ export function readTranscriptTelemetry(
           if (out > 0) lastCheckpointOutputTokens = out;
         }
       } else if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
-        if (obj.content.includes(SESSION_START_MARKER_PREFIX)) {
+        if (isSessionStartSystemMessageContent(obj.content)) {
           hasActiveSessionStart = true;
         }
         if (obj.content.includes(CHECKPOINT_REHYDRATION_MARKER)) {
@@ -301,29 +442,20 @@ export function readTranscriptTelemetry(
   }
 }
 
-function parseCampaignArcFromTranscriptHead(
+function matchTranscriptCampaignArc(
   transcriptFile: string,
-  campaignName: string,
+  campaign: CampaignMeta,
 ): number | null {
-  try {
-    const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(32768);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    const head = buf.subarray(0, bytesRead).toString('utf8');
-    const marker = `[AgyTavern · 当前剧目：${campaignName} | 第 `;
-    const pos = head.indexOf(marker);
-    if (pos === -1) return null;
-    const tail = head.slice(pos + marker.length, pos + marker.length + 24);
-    const m = tail.match(/^(\d+)\s*[段幕]/);
-    return m ? Number(m[1]) : null;
-  } catch {
-    return null;
+  const meta = parseTranscriptHeaderMeta(transcriptFile);
+  if (!meta) return null;
+  if (meta.campaignId) {
+    return meta.campaignId === campaign.id ? meta.arcNumber : null;
   }
+  return meta.campaignName === campaign.name ? meta.arcNumber : null;
 }
 
 function transcriptMatchesCampaignArc(transcriptFile: string, campaign: CampaignMeta): boolean {
-  return parseCampaignArcFromTranscriptHead(transcriptFile, campaign.name) === campaign.arcNumber;
+  return matchTranscriptCampaignArc(transcriptFile, campaign) === campaign.arcNumber;
 }
 
 function extractFirstUserSnippet(transcriptFile: string): string {
@@ -402,7 +534,7 @@ export function discoverAllCampaignSessions(
         const convId = entry.name;
         const fp = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
         if (!fs.existsSync(fp)) continue;
-        const matchedArc = parseCampaignArcFromTranscriptHead(fp, campaign.name);
+        const matchedArc = matchTranscriptCampaignArc(fp, campaign);
         if (matchedArc === null) continue;
         const existing = byConv.get(convId);
         byConv.set(convId, {
@@ -738,23 +870,52 @@ function isLeakedCotParagraph(para: string, alreadyInsideLeak: boolean): boolean
   return false;
 }
 
+const TRAILING_INLINE_META_LEAK_RE =
+  /[ \t]*(?:\[\+\s*commit\b[^\]]*\][^\n]*|(?:Let['’]s|Now\s+let['’]s|I['’]ll|I\s+will|Time\s+to|Calling|Proceeding\s+to)\s+[^\n]*\b(?:rp_commit_turn|rp_ext_call|rp_search_lore|rp_read_reference|rp_recall_floors)\b[^\n]*)$/i;
+
+const TRAILING_PARA_TOOL_LEAK_RE =
+  /(?:\[\+\s*commit\b|\b(?:rp_commit_turn|rp_ext_call|rp_search_lore|rp_read_reference|rp_recall_floors)\b)/i;
+
 /**
- * Strip explicit `<thought>`/`<thinking>`/`<scratchpad>` XML tags and leading leaked
- * chain-of-thought callout blocks (e.g. `>[!NOTE] Wait: ... Let's roll 1d2...` emitted by
- * low-thinking models before chained dice/recall tool calls) while leaving all genuine
- * narrative prose and story dice blockquotes (`> **🎲 ...`) untouched.
+ * Strip explicit `<thought>`/`<thinking>`/`<scratchpad>` XML tags, leading leaked
+ * chain-of-thought callout blocks, and trailing leaked commit/tool meta-directives
+ * (e.g. `[+commit now] Let's call rp_commit_turn right now!`) while leaving all
+ * genuine narrative prose and story dice blockquotes (`> **🎲 ...`) untouched.
  */
 export function stripLeakedCotBlocks(raw: string): string {
   const withoutXml = String(raw || '').replace(EXPLICIT_THINKING_TAG_RE, '').trim();
   if (!withoutXml) return '';
   const parts = withoutXml.split(/\r?\n\s*\r?\n/);
-  let idx = 0;
-  while (idx < parts.length && isLeakedCotParagraph(parts[idx], idx > 0)) {
-    idx += 1;
+
+  // Strip inline trailing commit/tool meta-directives BEFORE paragraph-level CoT filtering
+  // so a genuine final story paragraph that accidentally ends with `[+commit now] Let's call
+  // rp_commit_turn...` keeps its narrative prose intact instead of being dropped wholesale.
+  while (parts.length > 0) {
+    const cleanedLast = parts[parts.length - 1]
+      .replace(TRAILING_INLINE_META_LEAK_RE, '')
+      .trimEnd();
+    if (cleanedLast) {
+      parts[parts.length - 1] = cleanedLast;
+      break;
+    }
+    parts.pop();
   }
-  if (idx === 0) return withoutXml;
-  if (idx >= parts.length) return '';
-  return parts.slice(idx).join('\n\n').trim();
+  if (parts.length === 0) return '';
+
+  let start = 0;
+  while (start < parts.length && isLeakedCotParagraph(parts[start], start > 0)) {
+    start += 1;
+  }
+  let end = parts.length;
+  while (
+    end > start &&
+    TRAILING_PARA_TOOL_LEAK_RE.test(parts[end - 1]) &&
+    isLeakedCotParagraph(parts[end - 1], false)
+  ) {
+    end -= 1;
+  }
+  if (start >= end) return '';
+  return parts.slice(start, end).join('\n\n').trim();
 }
 
 /**

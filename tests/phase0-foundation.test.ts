@@ -323,17 +323,40 @@ describe('Phase 0: Isolation, /rp-start gates, /compact fixes, pagination & cros
       expect(isPathInside(tmpRoot, path.join(tmpRoot, 'sub', 'a.json'))).toBe(true);
       expect(isPathInside(tmpRoot, path.join(tmpRoot, '..', 'escape.json'))).toBe(false);
 
-      // 32KB header scan + non-CJK Unicode ID (Japanese kana + Korean hangul)
+      // Prefix JSONL header scan (>15KB offset) + non-CJK Unicode ID (Japanese kana + Korean hangul)
       const trFp = path.join(tmpRoot, 'transcript.jsonl');
       const pad = 'x'.repeat(15000);
       fs.writeFileSync(
         trFp,
-        `${pad}\n[AgyTavern · 当前剧目：さくらカフェ | 第 1 段 | id:さくら_카페_01 | 分支:main_arc1]\n`,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: pad }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'SYSTEM_MESSAGE',
+            content:
+              'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n[AgyTavern · 当前剧目：さくらカフェ | 第 1 段 | id:さくら_카페_01 | 分支:main_arc1]\n</SYSTEM_MESSAGE>',
+          }),
+        ].join('\n') + '\n',
         'utf8',
       );
       const parsed = parseTranscriptHeaderMeta(trFp);
       expect(parsed?.campaignId).toBe('さくら_카페_01');
       expect(parsed?.branchId).toBe('main_arc1');
+
+      // Non-SYSTEM_MESSAGE / raw text occurrences MUST be ignored
+      const toolLeakFp = path.join(tmpRoot, 'tool-leak.jsonl');
+      fs.writeFileSync(
+        toolLeakFp,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: 'TOOL_CALL',
+            content: '[AgyTavern · 当前剧目：伪造泄漏 | 第 1 段 | id:fake_leak | 分支:main_arc1]',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      expect(parseTranscriptHeaderMeta(toolLeakFp)).toBeNull();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

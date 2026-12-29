@@ -35,9 +35,9 @@ description: >-
      - 把显式 `<think_nya>` 等外显思考标签改写为引导模型使用 **原生内部思考块**。
 
 3. **对齐流式 + 同轮提交输出契约（必须同步洗净顶层契约与全部 `modules/*.md` 子模块）**：
-   - `outputContractTheater`（`output_theater.md`）必须指示主对话框**逐字流式输出纯净 Markdown 正文**（严禁套 `<game>`/`<options>`/`<comment>` 外壳，严禁在正文中裸出 HTML `<div>`/`<style>`），正文写完后**在同一次响应内立即附带调用 `rp_commit_turn`** 仅提交元数据（`options`、`comment`、`summary`、`tags`、`panels`、`panelPatches`、`status`，绝不传 `game`）；`outputContractChat`（`output_chat.md`）指示自然回复且不调用 `rp_commit_turn`。
+   - `outputContractTheater`（`output_theater.md`）必须指示主对话框**逐字流式输出纯净 Markdown 正文**（严禁套 `<game>`/`<options>`/`<comment>` 外壳，严禁在正文中裸出 HTML `<div>`/`<style>`，正文末尾严禁写 `✦`），正文写完后**在同一次响应内立即附带调用 `rp_commit_turn`** 仅提交元数据（`options`、`comment`、`summary`、`tags`、`hud`、`panels`、`panelPatches`、`directorNotes`、`status`，绝不传 `game`）；`outputContractChat`（`output_chat.md`）指示自然回复且不调用 `rp_commit_turn`。
    - **逐个清查 `modules/*.md` 与 `pre_rules/*.md`**：把所有要求输出 `<game>`、`<options>`、`<comment>`、`<summary>` 等旧 XML 标签的指令或示例，逐一改写为填入同轮 `rp_commit_turn` 对应参数（纯 `<game>` 包裹模块移除或停用）。
-   - **状态栏与持久化面板**：原预设自带状态栏、场记卡、人物面板时，优先映射到 `rp_commit_turn.panels`（长期维护的状态看板推荐引导使用 `persist: true` + 后续轮次 `panelPatches` 增量更新）。注意：`panels` 的 HTML 在隔离 Shadow DOM 中渲染（需自带内联 `<style>` 或用 Markdown），而 `customCss: { shared, sidebar, turnBar }` 用于定制外层阅读器与底栏外壳皮肤。
+   - **状态栏与持久化面板**：原预设自带状态栏、场记卡、人物面板时，优先映射到 `rp_commit_turn.panels`（长期维护的状态看板引导首轮传 `persist: true` + 模板内用 `{{hud.<key>|默认值}}` 联动 `rp_commit_turn.hud` 更新高频数值 + 低频结构增删用 `panelPatches: [{ key, edits: [{ target, replacement }] }]` 精确替换；未公开的导演暗线伏笔引导使用 `directorNotes`）。注意：`panels` 的 HTML 在隔离 Shadow DOM 中渲染（需自带内联 `<style>` 或用 Markdown），而 `customCss: { shared, sidebar, turnBar }` 用于定制外层阅读器与底栏外壳皮肤。
 
 4. **单选档位用 `radioGroup`（如多套文风/人称/NSFW 档位归并同一 `radioGroup`），快捷控制用 `quickActions`**。
 

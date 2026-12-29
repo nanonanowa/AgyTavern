@@ -1,6 +1,7 @@
 import type { RpMode, StoryTurn } from './types.js';
 
 export const MAX_SAFE_MCP_RECALL_CHARS = 3400;
+export const MAX_MCP_TOOL_CHARS = 32000;
 
 export type FloorCoord = number | [number, number];
 

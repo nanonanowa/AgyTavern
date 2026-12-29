@@ -47,6 +47,7 @@ export interface TurnRevisionItem {
     summary?: string;
   };
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
   panels?: StoryPanel[];
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
@@ -145,6 +146,7 @@ export interface TurnItem {
     summary?: string;
   };
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
   panels?: StoryPanel[];
   amendsTurnId?: string;
   amendMode?: 'replace' | 'splice';

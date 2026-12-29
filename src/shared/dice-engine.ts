@@ -51,6 +51,8 @@ export interface DiceRollRequest {
   options?: string[];
   /** Hidden KP/DM roll */
   secret?: boolean;
+  /** Silent behind-the-screen roll (implies secret=true and omits from player-facing TurnBar dice panel) */
+  silent?: boolean;
   /** Optional spoiler-safe label shown to player in turn roll panel when secret=true (pass "" to hide label completely) */
   publicLabel?: string;
   /** Who initiated the roll ('player' | 'director') */
@@ -72,6 +74,7 @@ export interface DiceRollResult {
   matchedOptionIndex?: number;
   naturalD20?: number;
   secret?: boolean;
+  silent?: boolean;
   publicLabel?: string;
   roller: 'player' | 'director';
   timestamp: string;
@@ -501,11 +504,13 @@ export function rollDice(req: DiceRollRequest): DiceRollResult {
     tierLabel = ok ? `✅ 成功 (${total} ${op} ${target})` : `❌ 失败 (${total} vs ${op}${target})`;
   }
 
+  const isSilent = req.silent === true;
+  const isSecret = req.secret === true || isSilent;
   const normalizedExpr = `${expr}${target !== undefined ? `${comparator || '<='}${target}` : ''}`;
   const detail = terms.map((t, i) => formatTermDetail(t, i)).join('');
   const who = roller === 'player' ? '玩家' : '导游';
   const reasonTag = req.reason ? `【${req.reason}】` : '';
-  const summaryLine = `${req.secret ? '🔒[暗骰] ' : ''}${who}${reasonTag} \`${normalizedExpr}\` → ${detail} = **${total}**${
+  const summaryLine = `${isSecret ? '🔒[暗骰] ' : ''}${who}${reasonTag} \`${normalizedExpr}\` → ${detail} = **${total}**${
     tierLabel && tierLabel !== `结果 ${total}` ? ` · ${tierLabel}` : ''
   }`;
 
@@ -523,7 +528,8 @@ export function rollDice(req: DiceRollRequest): DiceRollResult {
     ...(matchedOption ? { matchedOption } : {}),
     ...(matchedOptionIndex !== undefined ? { matchedOptionIndex } : {}),
     ...(naturalD20 !== undefined ? { naturalD20 } : {}),
-    ...(req.secret ? { secret: true } : {}),
+    ...(isSecret ? { secret: true } : {}),
+    ...(isSilent ? { silent: true } : {}),
     ...(req.publicLabel !== undefined ? { publicLabel: req.publicLabel } : {}),
     roller,
     timestamp: new Date().toISOString(),
@@ -615,5 +621,407 @@ export function parseSlashRollArgs(argsText: string): {
     },
     trailingAction: rest,
     isAnkoInlineTable: false,
+  };
+}
+
+// ============================================================================
+// Generic True-Random Without-Replacement Draw Engine (Stateless & Named Decks)
+// ============================================================================
+
+const MAX_DRAW_POOL = 1000;
+const MAX_DRAW_COUNT = 50;
+
+export interface DiceDeckState {
+  /** Short hash fingerprint of pool contents so pool changes reset cleanly without storing text */
+  sig: string;
+  /** 0-based pool indices already drawn in the current cycle (or sliding window history) */
+  drawn: number[];
+  /** 0-based pool indices from the immediately preceding draw (avoids back-to-back on reshuffle) */
+  last: number[];
+  /** Total draw operations performed on this deck */
+  drawCount: number;
+  updatedAt: string;
+}
+
+export interface DiceDrawRequest {
+  /** Explicit candidate pool items (e.g. ["朴实直白", "热络外放", ...]) */
+  pool?: string[];
+  /** Shorthand integer pool 1..sides (e.g. sides: 6 -> ["1", "2", "3", "4", "5", "6"]) */
+  sides?: number;
+  /** Inclusive integer range [min, max] (e.g. [1, 6]) */
+  range?: [number, number];
+  /** Shorthand expression like "1d6", "d6", or "1-6" */
+  expr?: string;
+  /** Number of distinct items to draw (default 1; pass 0 with reset: true to reset a deck only) */
+  count?: number;
+  /** Temporary one-off exclusions for this draw (item string, leading number, or 1-based index) */
+  exclude?: Array<string | number>;
+  /** Optional named deck ID for branch-isolated cross-turn without-replacement memory */
+  deck?: string;
+  /** Optional sliding-window no-repeat size (avoids repeating the last N draws instead of full cycle) */
+  window?: number;
+  /** Clear existing deck history before drawing */
+  reset?: boolean;
+  /** Optional label/reason */
+  reason?: string;
+  /** Hidden KP/DM draw */
+  secret?: boolean;
+  /** Silent behind-the-screen draw (implies secret=true and omits from TurnBar panels) */
+  silent?: boolean;
+  /** Spoiler-safe TurnBar label when secret=true (without silent) */
+  publicLabel?: string;
+  /** Who initiated the draw */
+  roller?: 'player' | 'director';
+}
+
+export interface DiceDrawResult {
+  deck?: string;
+  reason?: string;
+  poolLabel: string;
+  poolSize: number;
+  drawn: string[];
+  drawnIndices: number[];
+  drawnNumbers?: number[];
+  remainingCount: number;
+  remaining?: string[];
+  reshuffled: boolean;
+  resetOnly?: boolean;
+  window?: number;
+  secret?: boolean;
+  silent?: boolean;
+  publicLabel?: string;
+  roller: 'player' | 'director';
+  timestamp: string;
+  summaryLine: string;
+  nextDeckState?: DiceDeckState;
+}
+
+function shuffleIndicesInPlace(arr: number[]): number[] {
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function computePoolSignature(pool: string[]): string {
+  return crypto.createHash('sha256').update(pool.join('\0')).digest('hex').slice(0, 12);
+}
+
+function resolveDrawPool(req: DiceDrawRequest): { pool: string[]; poolLabel: string } {
+  if (Array.isArray(req.pool) && req.pool.length > 0) {
+    const cleaned = req.pool.map((x) => String(x ?? '').trim()).filter(Boolean);
+    if (cleaned.length === 0) {
+      throw new Error('候选池 `pool` 不能为空。');
+    }
+    if (cleaned.length > MAX_DRAW_POOL) {
+      throw new Error(`候选池最多支持 ${MAX_DRAW_POOL} 项（收到 ${cleaned.length} 项）。`);
+    }
+    return { pool: cleaned, poolLabel: `${cleaned.length} 项候选池` };
+  }
+
+  if (typeof req.sides === 'number' && Number.isFinite(req.sides)) {
+    const n = Math.trunc(req.sides);
+    if (n < 2 || n > MAX_DRAW_POOL) {
+      throw new Error(`面数 \`sides\` 必须在 2~${MAX_DRAW_POOL} 之间（收到 ${req.sides}）。`);
+    }
+    return {
+      pool: Array.from({ length: n }, (_, i) => String(i + 1)),
+      poolLabel: `1..${n}`,
+    };
+  }
+
+  if (Array.isArray(req.range) && req.range.length === 2) {
+    const a = Math.trunc(Number(req.range[0]));
+    const b = Math.trunc(Number(req.range[1]));
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) {
+      throw new Error('区间 `range` 无效：需为 [min, max] 且 max > min。');
+    }
+    const len = b - a + 1;
+    if (len > MAX_DRAW_POOL) {
+      throw new Error(`区间 \`range\` 跨度不能超过 ${MAX_DRAW_POOL}（收到 ${len}）。`);
+    }
+    return {
+      pool: Array.from({ length: len }, (_, i) => String(a + i)),
+      poolLabel: `${a}..${b}`,
+    };
+  }
+
+  const expr = String(req.expr || '').trim().replace(/\s+/g, '');
+  if (expr) {
+    const dieMatch = expr.match(/^(?:1)?d(\d+)$/i);
+    if (dieMatch) {
+      const n = Number(dieMatch[1]);
+      if (!Number.isInteger(n) || n < 2 || n > MAX_DRAW_POOL) {
+        throw new Error(`表达式 \`${expr}\` 的面数必须在 2~${MAX_DRAW_POOL} 之间。`);
+      }
+      return {
+        pool: Array.from({ length: n }, (_, i) => String(i + 1)),
+        poolLabel: `1..${n}`,
+      };
+    }
+    const rangeMatch = expr.match(/^(-?\d+)[-~～–—](-?\d+)$/);
+    if (rangeMatch) {
+      const a = Number(rangeMatch[1]);
+      const b = Number(rangeMatch[2]);
+      if (b <= a || b - a + 1 > MAX_DRAW_POOL) {
+        throw new Error(`区间表达式 \`${expr}\` 无效或跨度超过 ${MAX_DRAW_POOL}。`);
+      }
+      return {
+        pool: Array.from({ length: b - a + 1 }, (_, i) => String(a + i)),
+        poolLabel: `${a}..${b}`,
+      };
+    }
+    throw new Error(`不支持的抽样表达式「${expr}」（请使用 sides、pool、range 或如 "1d6" / "1-6"）。`);
+  }
+
+  throw new Error('请提供候选池 `pool`、面数 `sides`、区间 `range` 或简写 `expr`（如 `"1d6"`）。');
+}
+
+function resolveExcludedIndices(pool: string[], exclude?: Array<string | number>): Set<number> {
+  const excluded = new Set<number>();
+  if (!Array.isArray(exclude) || exclude.length === 0) return excluded;
+
+  for (const raw of exclude) {
+    if (raw === null || raw === undefined) continue;
+    const str = String(raw).trim();
+    if (!str) continue;
+
+    let matched = false;
+    for (let i = 0; i < pool.length; i += 1) {
+      if (pool[i] === str) {
+        excluded.add(i);
+        matched = true;
+      }
+    }
+    if (matched) continue;
+
+    if (/^-?\d+$/.test(str)) {
+      const num = Number(str);
+      for (let i = 0; i < pool.length; i += 1) {
+        const range = parseOptionRange(pool[i]);
+        if (range && range[0] === num && range[1] === num) {
+          excluded.add(i);
+          matched = true;
+        }
+      }
+      if (!matched && num >= 1 && num <= pool.length) {
+        excluded.add(num - 1);
+      }
+    }
+  }
+  return excluded;
+}
+
+/**
+ * Draw `count` distinct items without replacement from a pool or numeric range using CSPRNG,
+ * optionally backed by a persistent branch-isolated deck state (full-cycle or sliding-window).
+ */
+export function drawFromPool(
+  req: DiceDrawRequest,
+  prevDeckState?: DiceDeckState | null,
+): DiceDrawResult {
+  const now = new Date().toISOString();
+  const roller = req.roller || 'director';
+  const deckName =
+    typeof req.deck === 'string' && req.deck.trim() ? req.deck.trim().slice(0, 64) : undefined;
+  const isSilent = req.silent === true;
+  const isSecret = req.secret === true || isSilent;
+  const rawCount = req.count === undefined ? 1 : Math.trunc(Number(req.count));
+
+  if (req.reset === true && rawCount === 0 && deckName) {
+    const summaryLine = `${isSecret ? '🔒[暗骰] ' : ''}♻️ 已重置牌堆 \`${deckName}\``;
+    return {
+      deck: deckName,
+      ...(req.reason ? { reason: req.reason } : {}),
+      poolLabel: '已重置',
+      poolSize: 0,
+      drawn: [],
+      drawnIndices: [],
+      remainingCount: 0,
+      reshuffled: true,
+      resetOnly: true,
+      ...(isSecret ? { secret: true } : {}),
+      ...(isSilent ? { silent: true } : {}),
+      ...(req.publicLabel !== undefined ? { publicLabel: req.publicLabel } : {}),
+      roller,
+      timestamp: now,
+      summaryLine,
+      nextDeckState: undefined,
+    };
+  }
+
+  const { pool, poolLabel } = resolveDrawPool(req);
+  const poolSig = computePoolSignature(pool);
+  const excludedSet = resolveExcludedIndices(pool, req.exclude);
+  const usableIndices: number[] = [];
+  for (let i = 0; i < pool.length; i += 1) {
+    if (!excludedSet.has(i)) usableIndices.push(i);
+  }
+
+  if (!Number.isInteger(rawCount) || rawCount < 1 || rawCount > MAX_DRAW_COUNT) {
+    throw new Error(`抽取数量 \`count\` 必须在 1~${MAX_DRAW_COUNT} 之间（收到 ${req.count}）。`);
+  }
+  if (rawCount > usableIndices.length) {
+    throw new Error(
+      `当前可用候选仅 ${usableIndices.length} 项（总池 ${pool.length} 项${
+        excludedSet.size > 0 ? `，已排除 ${excludedSet.size} 项` : ''
+      }），无法单次不放回抽取 ${rawCount} 项。`,
+    );
+  }
+
+  const requestedWindow =
+    typeof req.window === 'number' && Number.isFinite(req.window) && req.window > 0
+      ? Math.trunc(req.window)
+      : 0;
+  const effectiveWindow =
+    requestedWindow > 0
+      ? Math.min(requestedWindow, Math.max(0, usableIndices.length - rawCount))
+      : 0;
+
+  let pickedIndices: number[] = [];
+  let reshuffled = false;
+  let remainingCount = 0;
+  let remainingIndices: number[] = [];
+  let nextDeckState: DiceDeckState | undefined;
+
+  if (!deckName) {
+    const shuffled = shuffleIndicesInPlace([...usableIndices]);
+    pickedIndices = shuffled.slice(0, rawCount);
+    remainingIndices = shuffled.slice(rawCount);
+    remainingCount = remainingIndices.length;
+  } else {
+    const validPrev =
+      !req.reset &&
+      prevDeckState &&
+      prevDeckState.sig === poolSig &&
+      Array.isArray(prevDeckState.drawn)
+        ? {
+            drawn: prevDeckState.drawn.filter(
+              (i) => Number.isInteger(i) && i >= 0 && i < pool.length,
+            ),
+            last: Array.isArray(prevDeckState.last)
+              ? prevDeckState.last.filter((i) => Number.isInteger(i) && i >= 0 && i < pool.length)
+              : [],
+            drawCount: Number.isFinite(Number(prevDeckState.drawCount))
+              ? Math.trunc(Number(prevDeckState.drawCount))
+              : 0,
+          }
+        : {
+            drawn: [],
+            last: [],
+            drawCount: prevDeckState?.drawCount ? Math.trunc(Number(prevDeckState.drawCount)) : 0,
+          };
+
+    if (effectiveWindow > 0) {
+      const recentBlocked = new Set(validPrev.drawn.slice(-effectiveWindow));
+      const eligible = usableIndices.filter((i) => !recentBlocked.has(i));
+      const source = eligible.length >= rawCount ? eligible : usableIndices;
+      pickedIndices = shuffleIndicesInPlace([...source]).slice(0, rawCount);
+      const nextDrawn = [...validPrev.drawn, ...pickedIndices].slice(
+        -Math.max(effectiveWindow, rawCount),
+      );
+      const nextBlocked = new Set(nextDrawn.slice(-effectiveWindow));
+      remainingIndices = usableIndices.filter((i) => !nextBlocked.has(i));
+      remainingCount = remainingIndices.length;
+      nextDeckState = {
+        sig: poolSig,
+        drawn: nextDrawn,
+        last: [...pickedIndices],
+        drawCount: validPrev.drawCount + 1,
+        updatedAt: now,
+      };
+    } else {
+      const drawnSet = new Set(validPrev.drawn);
+      const eligible = usableIndices.filter((i) => !drawnSet.has(i));
+
+      let nextDrawn: number[];
+      if (eligible.length >= rawCount) {
+        pickedIndices = shuffleIndicesInPlace([...eligible]).slice(0, rawCount);
+        nextDrawn = [...validPrev.drawn, ...pickedIndices];
+        reshuffled = false;
+      } else {
+        const part1 = shuffleIndicesInPlace([...eligible]);
+        const needMore = rawCount - part1.length;
+        const part1Set = new Set(part1);
+        const lastSet = new Set(validPrev.last);
+
+        const freshWithoutLast = usableIndices.filter(
+          (i) => !part1Set.has(i) && !lastSet.has(i),
+        );
+        const freshFallback = usableIndices.filter((i) => !part1Set.has(i));
+        const freshSource =
+          freshWithoutLast.length >= needMore ? freshWithoutLast : freshFallback;
+        const part2 = shuffleIndicesInPlace([...freshSource]).slice(0, needMore);
+
+        pickedIndices = [...part1, ...part2];
+        nextDrawn = [...part2];
+        reshuffled = true;
+      }
+
+      const nextDrawnSet = new Set(nextDrawn);
+      remainingIndices = usableIndices.filter((i) => !nextDrawnSet.has(i));
+      remainingCount = remainingIndices.length;
+      nextDeckState = {
+        sig: poolSig,
+        drawn: nextDrawn,
+        last: [...pickedIndices],
+        drawCount: validPrev.drawCount + 1,
+        updatedAt: now,
+      };
+    }
+  }
+
+  const drawn = pickedIndices.map((i) => pool[i]);
+  const maybeNums = drawn.map((item) => {
+    if (/^-?\d+$/.test(item)) return Number(item);
+    const range = parseOptionRange(item);
+    return range && range[0] === range[1] ? range[0] : null;
+  });
+  const drawnNumbers = maybeNums.every((n): n is number => n !== null) ? maybeNums : undefined;
+
+  const who = roller === 'player' ? '玩家' : '导游';
+  const reasonTag = req.reason ? `【${req.reason}】` : '';
+  const deckTag = deckName
+    ? `牌堆 \`${deckName}\`（${poolLabel} 抽 ${rawCount}）`
+    : `不放回（${poolLabel} 抽 ${rawCount}）`;
+  const resultText = drawn.length === 1 ? `**${drawn[0]}**` : `**[${drawn.join(' / ')}]**`;
+  const statusBits: string[] = [];
+  if (req.reset) statusBits.push('已重洗');
+  else if (reshuffled) statusBits.push('♻️自动洗牌');
+  if (effectiveWindow > 0) {
+    statusBits.push(`滑窗避重 ${effectiveWindow}`);
+  } else if (deckName) {
+    statusBits.push(
+      remainingCount === 0
+        ? `余 0/${usableIndices.length}（下次自动重洗）`
+        : `余 ${remainingCount}/${usableIndices.length}`,
+    );
+  }
+  const summaryLine = `${isSecret ? '🔒[暗骰] ' : ''}${who}${reasonTag} ${deckTag} → ${resultText}${
+    statusBits.length > 0 ? ` · ${statusBits.join(' · ')}` : ''
+  }`;
+
+  return {
+    ...(deckName ? { deck: deckName } : {}),
+    ...(req.reason ? { reason: req.reason } : {}),
+    poolLabel,
+    poolSize: pool.length,
+    drawn,
+    drawnIndices: pickedIndices,
+    ...(drawnNumbers ? { drawnNumbers } : {}),
+    remainingCount,
+    ...(pool.length <= 24 ? { remaining: remainingIndices.map((i) => pool[i]) } : {}),
+    reshuffled,
+    ...(effectiveWindow > 0 ? { window: effectiveWindow } : {}),
+    ...(isSecret ? { secret: true } : {}),
+    ...(isSilent ? { silent: true } : {}),
+    ...(req.publicLabel !== undefined ? { publicLabel: req.publicLabel } : {}),
+    roller,
+    timestamp: now,
+    summaryLine,
+    ...(nextDeckState ? { nextDeckState } : {}),
   };
 }

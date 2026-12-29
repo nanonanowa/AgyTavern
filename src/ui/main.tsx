@@ -3379,6 +3379,7 @@ function AgyTavernApp() {
                         options: turn.options,
                         status: turn.status,
                         tags: turn.tags,
+                        hud: turn.hud,
                         panels: turn.panels,
                         amendMode: turn.amendMode,
                         amendAnchor: turn.amendAnchor,

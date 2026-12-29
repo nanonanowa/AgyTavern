@@ -20,8 +20,8 @@ export function createDefaultNarrativePreset(): PresetProfile {
     commentLabel: '💬 导演备注',
     outputContractTheater: [
       '【正文模式输出契约】',
-      '- 直接在主对话框逐字流式输出纯净自然排版的主剧情正文，不输出任何 `<game>` / `<options>` / `<comment>` 等旧 XML 外壳标签。',
-      '- 正文结束后调用 `rp_commit_turn` 提交元数据：若启用了行动选项模块则填 `options`（3 条具体、有张力的行动方向），按需填 `location` / `timeOfDay` / `mood` / `outfit` / `summary` 与 `tags` / `panels` / `comment`。',
+      '- 直接在主对话框逐字流式输出纯净自然排版的主剧情正文，不输出任何 `<game>` / `<options>` / `<comment>` 等旧 XML 外壳标签，正文末尾严禁写 `✦`。',
+      '- 正文结束后直接调用 `rp_commit_turn` 提交元数据：若启用了行动选项模块则填 `options`（3 条具体、有张力的行动方向），按需填 `location` / `timeOfDay` / `mood` / `outfit` / `summary` 与 `tags` / `hud` / `panels`（`panelPatches`） / `comment`；若有未揭晓的长线伏笔或场外暗线打算，可顺手记入 `directorNotes`（或 `directorNoteEdits`）。',
       '- 将场景推演、角色内心算计与一致性核对全部保留在原生内部思考块内，不要泄露到正文中。',
     ].join('\n'),
     outputContractChat: [

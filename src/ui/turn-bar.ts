@@ -44,6 +44,7 @@ interface TurnBarTurn {
     summary?: string;
   };
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
   panels?: StoryPanel[];
   starred?: boolean;
   starNote?: string;

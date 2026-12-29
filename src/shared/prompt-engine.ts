@@ -19,9 +19,18 @@ import {
 } from './lore-engine.js';
 import { CHECKPOINT_REHYDRATION_MARKER } from './telemetry.js';
 import {
+  DIRECTOR_NOTES_VAR_KEY,
+  formatDirectorNotesForRehydration,
   formatPersistedPanelsForRehydration,
+  PERSISTED_PANELS_VAR_KEY,
+  readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
 } from './panel-ledger.js';
+import {
+  formatLiveHudForRehydration,
+  LIVE_HUD_VAR_KEY,
+  readLiveHudFromVars,
+} from './hud-state.js';
 
 export const SIX_DIM_ARCHIVE_TEMPLATE = [
   '【世界观基线、OOC 协商共识与 Taste 约束】（长期常驻，只做冲突覆写与增量合并，严禁抽象稀释）',
@@ -285,11 +294,11 @@ export function buildSessionStartSections(params: {
       '【当前输出通道：主对话框逐字流式（最高优先级，覆盖旧酒馆 XML/JSON 标签要求）】',
       '- 正文模式下，请直接在主聊天框逐字流式输出**纯净自然排版**的主剧情正文，**严禁输出 `<game>`、`</game>`、`<options>`、`<comment>` 等旧酒馆 XML 外壳标签**，也不要把正文隐藏到工具参数里。',
       ...(params.host === 'codex' ? [
-        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签和面板等元数据。不要重复传入正文或玩家输入。持久面板首次提交 key 和 persist，之后只提交 panelPatches。',
+        '- 在同一条可见消息中写完正文，随即调用一次 `rp_commit_turn` 提交选项、摘要、标签、`hud`、面板补丁（`panelPatches`）与可选幕后手记（`directorNotes`）等元数据，不要重复传入正文或玩家输入。持久面板首次提交 `key` 和 `persist: true`（高频变动数值写成 `{{hud.<key>}}` 并通过 `hud` 增量更新；低频结构增删传 `panelPatches: [{ key, edits: [{ target, replacement }] }]`）。',
         '- 归档成功即结束本轮，无需额外回复。归档失败时如实告知玩家。',
       ] : [
-        '- 正文写完后，**在正文末尾另起一行落单个 `✦` 并立刻在同一响应内附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`panels`/`panelPatches` 等，**无需重复传入 `game`**；长期账本/人物面板首轮带 `key` + `persist: true` 传一次完整内容，后续无变化直接省略自动继承，局部变动仅用 `panelPatches` 增量更新；**不要写“本轮正文已完成，以下提交元数据”等预告语**）。',
-        '- 工具返回后，**仅输出单个 `✦` 结束本轮**。',
+        '- 正文写完后（**正文段末与末尾严禁写 `✦`**），**必须在同一次响应内立即附带调用一次** `mcp_agy-tavern_agy-tavern_rp_commit_turn`（即 `rp_commit_turn`）仅提交元数据（按当前预设契约按需填写 `options`、`comment`、`status`、`tags`、`hud`、`panels`/`panelPatches`、可选私密 `directorNotes`/`directorNoteEdits` 等，**无需重复传入 `game`**；长期账本/状态栏面板首轮带 `key` + `persist: true` 传一次模板，高频数值在模板内写 `{{hud.<key>|默认值}}` 并通过 `hud` 增量更新，低频结构变动用 `panelPatches: [{ key, edits: [{ target, replacement }] }]` 精确替换，无变化直接省略自动继承；**不要写“本轮正文已完成，以下提交元数据”等预告语**）。',
+        '- 提交后本轮将自动结束（若宿主未自动结束，仅输出单个 `✦` 结束本轮，不要再输出任何正文、总结或道歉）。',
       ]),
       '- 用户若以 `/ooc ...` 发言，表示单轮临时场外讨论（直接自然回复，无需调用 `rp_commit_turn`，下一轮自动恢复剧场）。',
     ].join('\n'),
@@ -362,11 +371,27 @@ export function buildSessionStartSections(params: {
     );
   }
 
+  const liveHud = readLiveHudFromVars(campaignVars);
+  if (Object.keys(liveHud).length > 0) {
+    const renderedHud = formatLiveHudForRehydration(liveHud);
+    if (renderedHud) {
+      sections.push(renderedHud);
+    }
+  }
+
   const persistedPanels = readPersistedPanelsFromVars(campaignVars);
   if (persistedPanels.length > 0) {
     const renderedPersisted = formatPersistedPanelsForRehydration(persistedPanels);
     if (renderedPersisted) {
       sections.push(renderedPersisted);
+    }
+  }
+
+  const directorNotes = readDirectorNotesFromVars(campaignVars);
+  if (directorNotes) {
+    const renderedNotes = formatDirectorNotesForRehydration(sub(directorNotes));
+    if (renderedNotes) {
+      sections.push(renderedNotes);
     }
   }
 
@@ -575,8 +600,8 @@ export function buildPreInvocationTail(params: {
       params.host === 'codex'
         ? '直接在主聊天中写正文，写完同轮调用一次 `rp_commit_turn`，只交元数据。成功后结束本轮。'
         : hasActiveExtensions
-          ? `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；中途停笔调用扩展工具（\`rp_ext_call\`）时在段末另起一行落 \`✦\` 并立刻同轮调用，拿到结果后继续续写；整楼写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`
-          : `[本轮锚点 · 正文流式模式（必守）] 直接在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签）；写完末尾另起一行落 \`✦\` 并同轮附带调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，工具返回后仅输出 \`✦\`。`,
+          ? `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签，**正文段末与末尾严禁写 \`✦\`**）；若中途需调用扩展工具（\`rp_ext_call\`），直接在该处停笔并在同一次回复内附带调用，拿到结果后继续续写；整楼写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，提交后本轮自动结束（未自动结束时仅输出单个 \`✦\`）。`
+          : `[本轮锚点 · 正文流式模式（必守）] 先在主框流式输出纯净正文（勿带 \`<game>\`/\`<options>\` 等旧 XML 标签，**正文末尾严禁写 \`✦\`**），写完后**必须在同一次回复内直接附带调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（\`rp_commit_turn\`）提交元数据${routeHint}，提交后本轮自动结束（未自动结束时仅输出单个 \`✦\`）。`,
     );
     if (suggestAmendHint) {
       ruleLines.push(
@@ -872,6 +897,9 @@ export function buildPostCheckpointRehydrationSections(params: {
       userMessage: t.userMessage,
       game: t.game,
       comment: t.comment || undefined,
+      ...(t.status ? { status: t.status } : {}),
+      ...(t.tags && Object.keys(t.tags).length > 0 ? { tags: t.tags } : {}),
+      ...(t.hud && Object.keys(t.hud).length > 0 ? { hud: t.hud } : {}),
     });
   }
   const mergedTail =

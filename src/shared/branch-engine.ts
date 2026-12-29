@@ -11,19 +11,16 @@ import type {
 import type { TavernStore } from './storage.js';
 import { foldAmendedTurns } from './amend.js';
 import {
+  parseTranscriptHeaderMeta,
   projectArcTurnsForTimeline,
   readTranscriptTelemetry,
   resolveTranscriptPath,
   sanitizeHostUserMessage,
   type LiveTranscriptTelemetry,
+  type TranscriptHeaderMeta,
 } from './telemetry.js';
 
-export interface TranscriptHeaderMeta {
-  campaignName: string;
-  arcNumber: number;
-  campaignId?: string;
-  branchId?: string;
-}
+export { parseTranscriptHeaderMeta, type TranscriptHeaderMeta };
 
 export interface BranchTreeSummary {
   id: string;
@@ -45,40 +42,6 @@ export interface BranchTreeSummary {
   isPendingNext: boolean;
   lastActiveAt: string;
   lastSummary?: string;
-}
-
-/**
- * Parse the SessionStart / `/rp-start` banner from the first 32KB of an Antigravity transcript.jsonl.
- * Supports both new headers (`| id:camp_xxx | 分支:br_xxx`) and legacy headers (`[AgyTavern · 当前剧目：NAME | 第 N 段]`).
- */
-export function parseTranscriptHeaderMeta(transcriptFile: string): TranscriptHeaderMeta | null {
-  try {
-    const fd = fs.openSync(transcriptFile, 'r');
-    const buf = Buffer.alloc(32768);
-    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    const head = buf.subarray(0, bytesRead).toString('utf8');
-    const startIdx = head.indexOf('[AgyTavern · 当前剧目：');
-    if (startIdx === -1) return null;
-    const endIdx = head.indexOf(']', startIdx);
-    const banner = head.slice(startIdx, endIdx === -1 ? startIdx + 300 : endIdx + 1);
-
-    const mainMatch = banner.match(/\[AgyTavern\s*·\s*当前剧目：([^|\]]+?)\s*\|\s*第\s*(\d+)\s*[段幕]/);
-    if (!mainMatch) return null;
-    const campaignName = mainMatch[1].trim();
-    const arcNumber = Number(mainMatch[2]);
-    const idMatch = banner.match(/\|\s*id:([\p{L}\p{N}_-]+)/u);
-    const brMatch = banner.match(/\|\s*分支:([a-zA-Z0-9_-]+)/);
-
-    return {
-      campaignName,
-      arcNumber,
-      ...(idMatch ? { campaignId: idMatch[1] } : {}),
-      ...(brMatch ? { branchId: brMatch[1] } : {}),
-    };
-  } catch {
-    return null;
-  }
 }
 
 function extractFirstUserPreview(transcriptFile: string): string {
@@ -148,6 +111,93 @@ function pickBestParentBranchForFork(
     if (exact) return exact;
   }
   return sameArcBranches[0] || branches[branches.length - 1];
+}
+
+function computeForkSeedVars(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  parentBranch: CampaignBranch;
+  storedArcTurns: StoryTurn[];
+  forkHead: StoryTurn | undefined;
+}): Record<string, unknown> {
+  const { store, campaign, parentBranch, storedArcTurns, forkHead } = params;
+  if (forkHead) {
+    return { ...(forkHead.varsSnapshot ?? {}) };
+  }
+
+  // 0 surviving floors in the forked transcript:
+  // - If parent already has committed floors, the user rewound/forked BEFORE Floor #1 -> restore Floor-0 `initialVars`.
+  // - If parent itself has 0 committed floors (e.g. OOC Session 0 character creation / `/rp vars` / `/r` prep),
+  //   inherit parent's live `vars.json` so prep work is NOT wiped by `initialVars: {}`!
+  const parentHasCommittedTurns = storedArcTurns.some((t) =>
+    t.branchId ? t.branchId === parentBranch.id : parentBranch.id.startsWith('main_'),
+  );
+  if (parentHasCommittedTurns && parentBranch.initialVars !== undefined) {
+    return { ...parentBranch.initialVars };
+  }
+  return { ...store.getCampaignVars(campaign.id, parentBranch.id) };
+}
+
+function inheritParentConvHookStateForFork(params: {
+  store: TavernStore;
+  campaign: CampaignMeta;
+  parentBranch: CampaignBranch;
+  childConversationId: string;
+  childTranscriptPath?: string;
+  tel: LiveTranscriptTelemetry | null;
+}): void {
+  const {
+    store,
+    campaign,
+    parentBranch,
+    childConversationId,
+    childTranscriptPath,
+    tel,
+  } = params;
+  if (!childConversationId) return;
+  if (store.getConversationHookState(childConversationId)) return;
+
+  const parentConvId = parentBranch.conversationId;
+  const parentState = parentConvId ? store.getConversationHookState(parentConvId) : null;
+  if (!parentState || parentState.campaignId !== campaign.id) return;
+
+  const priorCompletedUserTurns = tel
+    ? tel.lastRecordType === 'USER_INPUT'
+      ? Math.max(0, tel.totalUserTurns - 1)
+      : tel.totalUserTurns
+    : parentState.turnCounter || 0;
+  const cutoff = Math.max(0, Math.floor(priorCompletedUserTurns));
+
+  const injectedLoreUids: Record<string, number> = {};
+  for (const [k, turnNum] of Object.entries(parentState.injectedLoreUids || {})) {
+    if (turnNum === 0 || (cutoff > 0 && turnNum <= cutoff)) {
+      injectedLoreUids[k] = turnNum;
+    }
+  }
+  const triggeredLoreLog = (parentState.triggeredLoreLog || []).filter(
+    (rec) => rec.constant || rec.turnNum === 0 || (cutoff > 0 && rec.turnNum <= cutoff),
+  );
+  const queriedLoreLog = (parentState.queriedLoreLog || []).filter(
+    (rec) => cutoff > 0 && typeof rec.turnNum === 'number' && rec.turnNum <= cutoff,
+  );
+  const queriedReferencesLog = (parentState.queriedReferencesLog || []).filter(
+    (rec) => cutoff > 0 && typeof rec.turnNum === 'number' && rec.turnNum <= cutoff,
+  );
+  const inheritedTurnCounter = Math.min(parentState.turnCounter || 0, cutoff);
+
+  store.saveConversationHookState(childConversationId, {
+    campaignId: campaign.id,
+    arcNumber: parentBranch.arcNumber,
+    injectedLoreUids,
+    triggeredLoreLog,
+    ...(queriedLoreLog.length > 0 ? { queriedLoreLog } : {}),
+    ...(queriedReferencesLog.length > 0 ? { queriedReferencesLog } : {}),
+    turnCounter: inheritedTurnCounter,
+    lastInjectedAt: new Date().toISOString(),
+    ...(childTranscriptPath ? { transcriptPath: childTranscriptPath } : {}),
+    sessionInjected: parentState.sessionInjected ?? true,
+    ...(parentState.sessionAnchored ? { sessionAnchored: true } : {}),
+  });
 }
 
 function registerForkBranchFromTranscript(params: {
@@ -257,14 +307,26 @@ function registerForkBranchFromTranscript(params: {
     ...(forkHead ? { lastSyncedHeadTurnId: forkHead.id } : {}),
   });
 
-  // Seed starting archive/handoffTail from parentBranch (same arc start!) + varsSnapshot from exact fork point
-  const seedVars = forkHead
-    ? { ...(forkHead.varsSnapshot ?? {}) }
-    : { ...(parentBranch.initialVars ?? store.getCampaignVars(campaign.id, parentBranch.id)) };
+  // Seed starting archive/handoffTail from parentBranch (same arc start!) + exact fork-point vars
+  const seedVars = computeForkSeedVars({
+    store,
+    campaign,
+    parentBranch,
+    storedArcTurns,
+    forkHead,
+  });
   store.seedForkBranchState(campaign.id, parentBranch.id, forkBranch.id, seedVars);
   if (survivingTurns.length === 0) {
     store.saveBranch(campaign.id, { ...forkBranch, initialVars: seedVars });
   }
+  inheritParentConvHookStateForFork({
+    store,
+    campaign,
+    parentBranch,
+    childConversationId: conversationId,
+    childTranscriptPath: transcriptPath,
+    tel,
+  });
 
   store.upsertCampaignSession(campaign.id, {
     conversationId,
@@ -377,6 +439,11 @@ export function resolveOrRegisterConversationBranch(params: {
    * coding/editor conversations are NEVER hijacked by AgyTavern.
    */
   allowFallback?: boolean;
+  /**
+   * When false (e.g. inside PreToolUse / Stop), only resolves already-registered branches
+   * without mutating `branches.json` as a side effect.
+   */
+  allowAutoRegister?: boolean;
 }): { campaign: CampaignMeta; branch: CampaignBranch; isNewlyForked: boolean } | null {
   const {
     store,
@@ -385,6 +452,7 @@ export function resolveOrRegisterConversationBranch(params: {
     fallbackCampaignId,
     hookState,
     allowFallback = false,
+    allowAutoRegister = true,
   } = params;
   const allCampaigns = store.listCampaigns();
   if (allCampaigns.length === 0) return null;
@@ -405,7 +473,7 @@ export function resolveOrRegisterConversationBranch(params: {
 
   // 2. Freshly Forked (or legacy unregistered) conversation: inspect its transcript header!
   const resolvedFp = resolveTranscriptPath(transcriptPath, conversationId);
-  if (conversationId && resolvedFp) {
+  if (allowAutoRegister && conversationId && resolvedFp) {
     const header = parseTranscriptHeaderMeta(resolvedFp);
     if (header) {
       const matchedCamp =

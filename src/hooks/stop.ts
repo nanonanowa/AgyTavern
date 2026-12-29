@@ -8,6 +8,8 @@ import {
 import { resolveOrRegisterConversationBranch } from '../shared/branch-engine.js';
 import { runPostCommitProcessor } from '../shared/processor.js';
 import { mergeAmendProse } from '../shared/amend.js';
+import { readPersistedPanelsFromVars } from '../shared/panel-ledger.js';
+import { clearRecentTurnCommit } from '../shared/turn-commit-marker.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface StopPayload {
@@ -29,22 +31,28 @@ function buildStopContinuationReason(params: {
   const route = `\`campaignId: "${campaignId}", branchId: "${branchId}"\``;
 
   if (hasActiveExtensions) {
-    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写（之后若再遇中途停笔调用，在段末另起一行落 \`✦\` 并同轮调用）；② 若整楼正文已全部写完，请立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+    return `[系统自动补录] 本轮正文尚未提交 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出已写过的前文或道歉文字**：① 若当前停在中途需调用扩展工具的节点且还需续写下一段，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_ext_call\` 并顺着结果续写；② 若整楼正文已全部写完，请立即调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（${route}，勿传 \`game\`）提交元数据。`;
   }
 
-  return `[系统自动补录] 你刚才已在主对话框输出完本轮剧情正文，但漏掉了最后一步调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）。请**绝对不要重复输出任何正文或道歉文字**，现在立刻调用一次 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（务必带上 ${route}）提交本轮元数据（按当前预设契约填写 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\` 及 \`panels\`/\`panelPatches\`——已有持久化面板无变化直接省略、局部变动仅传 \`panelPatches\`，无需传 \`game\`），工具返回后仅输出单个 \`✦\` 结束本轮。`;
+  return `[系统自动补录] 正文已输出，请勿重复正文或道歉，立即调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（${route}，勿传 \`game\`）提交元数据。`;
 }
 
 /**
  * Stop hook: strictly active ONLY on bound AgyTavern RP conversations (`allowFallback: false`).
  * Captures the full untruncated streamed assistant prose from `transcript_full.jsonl` and
- * backfills it into the turn committed on this branch during this turn.
+ * backfills it into the turn committed on this branch during this turn (including when
+ * `PreInvocation` terminated post-commit with `TERMINAL_CUSTOM_HOOK`).
  */
 export async function runStop(
   payload: StopPayload,
   workspaceRoot?: string,
 ): Promise<{ decision?: 'continue'; reason?: string }> {
-  if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
+  const isCustomHookTerminate = payload.terminationReason === 'TERMINAL_CUSTOM_HOOK';
+  if (
+    payload.terminationReason &&
+    payload.terminationReason !== 'NO_TOOL_CALL' &&
+    !isCustomHookTerminate
+  ) {
     return {};
   }
 
@@ -62,6 +70,7 @@ export async function runStop(
     fallbackCampaignId: cfg.activeCampaignId,
     hookState,
     allowFallback: false,
+    allowAutoRegister: false,
   });
   if (!resolved) return {};
 
@@ -78,6 +87,9 @@ export async function runStop(
       : undefined,
   );
   if (!captured?.streamedProse) {
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
@@ -136,6 +148,7 @@ export async function runStop(
 
   if (
     !captured.latestCommittedTurnId &&
+    !isCustomHookTerminate &&
     allowAutoCommitRetry &&
     expectCommit &&
     !isSlashUtility &&
@@ -158,13 +171,21 @@ export async function runStop(
   }
 
   if (!captured.latestCommittedTurnId) {
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
 
   const arcTurns = store.readArcTurns(campaign.id, branch.arcNumber);
   const target = arcTurns.find((t) => t.id === captured.latestCommittedTurnId);
-  if (!target) return {};
+  if (!target) {
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
+    return {};
+  }
 
   const cleanCapturedUser = sanitizeHostUserMessage(captured.userMessage);
   const cleanCapturedProse = stripLegacyStoryWrappers(captured.streamedProse);
@@ -209,6 +230,9 @@ export async function runStop(
       delete convState.pendingUserStepIndex;
       store.saveConversationHookState(payload.conversationId, convState);
     }
+    if (payload.conversationId) {
+      clearRecentTurnCommit(store.dataDir, payload.conversationId);
+    }
     store.markConversationTurnFinished(payload.conversationId);
     return {};
   }
@@ -224,10 +248,20 @@ export async function runStop(
   const nextUser = existingUserClean || cleanCapturedUser;
   let nextComment = target.comment;
   let nextTags = target.tags || {};
+  let nextHud = target.hud ? { ...target.hud } : undefined;
   let nextPanels = target.panels || [];
   let nextVarsSnapshot = target.varsSnapshot;
 
   if ((!existingGame || isSplicePrefixOnly) && needsProseBackfill) {
+    // Re-seed persisted panel templates from varsSnapshot so if `afterCommitTurn` updates `hud`,
+    // `{{hud.*}}` placeholders re-interpolate against the updated HUD values.
+    const rawTemplatesByKey = new Map(
+      readPersistedPanelsFromVars(target.varsSnapshot).map((r) => [r.key, r]),
+    );
+    const panelsForProc = nextPanels.map((p) => {
+      const tpl = p.key ? rawTemplatesByKey.get(p.key) : undefined;
+      return tpl ? { ...p, title: tpl.title, content: tpl.content } : p;
+    });
     const processed = await runPostCommitProcessor({
       store,
       campaign,
@@ -241,12 +275,17 @@ export async function runStop(
         options: target.options || [],
         comment: target.comment || '',
         tags: { ...nextTags },
-        panels: [...nextPanels],
+        ...(nextHud ? { hud: { ...nextHud } } : {}),
+        panels: panelsForProc,
       },
     });
     nextGame = stripLegacyStoryWrappers(processed.draft.game);
     nextComment = processed.draft.comment;
     nextTags = processed.draft.tags;
+    nextHud =
+      processed.draft.hud && Object.keys(processed.draft.hud).length > 0
+        ? processed.draft.hud
+        : undefined;
     nextPanels = processed.draft.panels;
     nextVarsSnapshot = processed.vars;
   }
@@ -257,6 +296,7 @@ export async function runStop(
     game: nextGame,
     comment: nextComment,
     ...(Object.keys(nextTags).length > 0 ? { tags: nextTags } : {}),
+    ...(nextHud && Object.keys(nextHud).length > 0 ? { hud: nextHud } : {}),
     ...(nextPanels.length > 0 ? { panels: nextPanels } : {}),
     varsSnapshot: nextVarsSnapshot ? { ...nextVarsSnapshot } : {},
   });
@@ -264,6 +304,9 @@ export async function runStop(
   if (payload.conversationId && convState?.pendingUserStepIndex !== undefined) {
     delete convState.pendingUserStepIndex;
     store.saveConversationHookState(payload.conversationId, convState);
+  }
+  if (payload.conversationId) {
+    clearRecentTurnCommit(store.dataDir, payload.conversationId);
   }
   store.markConversationTurnFinished(payload.conversationId);
 

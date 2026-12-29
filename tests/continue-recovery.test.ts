@@ -607,14 +607,15 @@ describe('/continue quota & network interruption recovery', () => {
       // Works for ANY mounted extension (not hardcoded to dice)
       store.saveCampaign({ ...camp, activeExtensionIds: ['custom-ext'] });
 
-      // PreInvocation anchor includes universal ✦ mid-turn & end-of-turn tool-switch hint
+      // PreInvocation anchor forbids premature ✦ and notes automatic post-commit termination
       const pre = await runPreInvocation(
         { conversationId: convId, invocationNum: 0, lastUserInput: '先去第一东京律师协会', transcriptPath },
         root,
       );
       const preText = (pre.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
-      expect(preText).toContain('中途停笔调用扩展工具（`rp_ext_call`）时在段末另起一行落 `✦`');
-      expect(preText).toContain('整楼写完末尾另起一行落 `✦`');
+      expect(preText).toContain('中途需调用扩展工具（`rp_ext_call`）');
+      expect(preText).toContain('正文段末与末尾严禁写 `✦`');
+      expect(preText).toContain('提交后本轮自动结束');
 
       // Step 1: Part 1 ends at an unrolled 1d10 table with tcs=[]
       const part1 = [

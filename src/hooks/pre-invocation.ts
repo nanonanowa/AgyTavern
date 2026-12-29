@@ -40,6 +40,10 @@ import {
   formatCampaignConversationTitle,
   requestConversationTitleSync,
 } from '../shared/conversation-title.js';
+import {
+  clearRecentTurnCommit,
+  readRecentTurnCommit,
+} from '../shared/turn-commit-marker.js';
 import { isCliEntrypoint, logHookError, readBoundedStdin } from '../shared/hook-utils.js';
 
 export interface PreInvocationPayload {
@@ -126,8 +130,21 @@ export async function runPreInvocation(
         ? latestUserInfo.stepIndex > existingConv.lastHandledUserStepIndex
         : !latestUserInfo.hasStepsAfter);
     if (!isNewQueuedUserTurn) {
+      // Post-commit zero-token termination: once `rp_commit_turn` has committed this user turn,
+      // terminate the executor loop immediately instead of burning a full-context API round-trip
+      // just to emit a single `✦`.
+      if (payload.conversationId) {
+        const recentCommit = readRecentTurnCommit(store.dataDir, payload.conversationId);
+        if (recentCommit) {
+          return { terminationBehavior: 'terminate' };
+        }
+      }
       return {};
     }
+  }
+
+  if (payload.conversationId) {
+    clearRecentTurnCommit(store.dataDir, payload.conversationId);
   }
 
   const cfg = store.getConfig();
@@ -766,6 +783,16 @@ export async function runPreInvocation(
           (rec) => rec.turnNum === 0 || rec.turnNum < currentTurnNum,
         );
       }
+      if (Array.isArray(convState.queriedLoreLog)) {
+        convState.queriedLoreLog = convState.queriedLoreLog.filter(
+          (rec) => typeof rec.turnNum !== 'number' || rec.turnNum === 0 || rec.turnNum < currentTurnNum,
+        );
+      }
+      if (Array.isArray(convState.queriedReferencesLog)) {
+        convState.queriedReferencesLog = convState.queriedReferencesLog.filter(
+          (rec) => typeof rec.turnNum !== 'number' || rec.turnNum === 0 || rec.turnNum < currentTurnNum,
+        );
+      }
       convState.turnCounter = Math.max(0, currentTurnNum - 1);
     }
   }
@@ -848,6 +875,8 @@ export async function runPreInvocation(
     for (const k of rehydration.constantKeys) resetLoreUids[k] = 0;
     convState.injectedLoreUids = resetLoreUids;
     convState.triggeredLoreLog = rehydration.constantRecords;
+    convState.queriedLoreLog = [];
+    convState.queriedReferencesLog = [];
   } else if (liveTelemetry) {
     delete convState.lastRehydrationAttemptCheckpointStep;
     delete convState.rehydrationAttemptCount;
@@ -927,19 +956,19 @@ export async function runPreInvocation(
     if (proseLen === 0) {
       recoveryLines.push(
         `- 检测到上一轮玩家行动「${origActionSnippet || '（见上一条玩家消息）'}」因额度或网络中断尚未生成任何剧情正文。`,
-        `- 请直接针对该上一轮玩家行动，在主对话框逐字流式输出本轮完整纯净剧情正文（严禁输出 \`<game>\`、\`<options>\` 等旧 XML 标签），写完后**必须在同一次响应内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}）提交元数据（无需传 \`game\` 与 \`userMessage\`，服务端会自动绑定上一轮玩家原输入），工具返回后仅输出单个 \`✦\` 结束。`,
+        `- 请直接针对该上一轮玩家行动，在主对话框逐字流式输出本轮完整纯净剧情正文（严禁输出 \`<game>\`、\`<options>\` 等旧 XML 标签，**正文末尾严禁写 \`✦\`**），写完后**必须在同一次响应内直接调用** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}）提交元数据（无需传 \`game\` 与 \`userMessage\`，服务端会自动绑定上一轮玩家原输入），提交后本轮自动结束。`,
       );
     } else if (pending.hadTransitionNote) {
       recoveryLines.push(
         `- 检测到上一轮你已在主对话框完整输出了本轮剧情正文（共 ${proseLen} 字，末尾停在「…${tailAnchor}」后的元数据预告处），仅因额度中断漏掉了 \`rp_commit_turn\` 调用。`,
-        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`/\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），工具返回后仅输出单个 \`✦\` 结束本轮。`,
+        `- **严禁重复输出、改写或续写任何剧情正文，也不要输出解释或道歉**！现在请**立即直接调用一次** \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`，务必带上 ${continueRouteHint}），按当前预设契约完整填写上一轮对应的 \`options\`、\`comment\`、\`location\`/\`timeOfDay\`/\`mood\`/\`outfit\`/\`summary\`、\`tags\`、\`hud\`、\`panels\`/\`panelPatches\` 等元数据（**切勿传入 \`game\` 或 \`userMessage\`**，服务端会自动抓取上一轮已输出的完整正文与玩家原输入并写入阅读器），提交后本轮自动结束。`,
       );
     } else {
       recoveryLines.push(
         `- 检测到上一轮已输出 ${proseLen} 字剧情正文但尚未调用 \`rp_commit_turn\` 归档（已输出部分末尾停在：「…${tailAnchor}」）。`,
         `- 请先判断该末尾落点：`,
-        `  1) **若上一轮剧情场景其实已自然收尾**（只差提交元数据）：**绝对不要重复输出任何正文**，立即直接调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`），工具返回后仅输出单个 \`✦\`；`,
-        `  2) **若上一轮正文在句子、扩展工具调用节点或段落中途被中断**：若末尾停在待调用扩展工具（如 \`rp_ext_call\`）的节点请先调用工具再顺着结果续写，否则**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字）；整楼写完末尾另起一行落 \`✦\` 并**在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与续写部分拼接为同一楼写入阅读器），工具返回后仅输出单个 \`✦\`。`,
+        `  1) **若上一轮剧情场景其实已自然收尾**（只差提交元数据）：**绝对不要重复输出任何正文**，立即直接调用 \`mcp_agy-tavern_agy-tavern_rp_commit_turn\`（即 \`rp_commit_turn\`）提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`），提交后本轮自动结束；`,
+        `  2) **若上一轮正文在句子、扩展工具调用节点或段落中途被中断**：若末尾停在待调用扩展工具（如 \`rp_ext_call\`）的节点请先调用工具再顺着结果续写，否则**紧接「…${tailAnchor}」之后无缝续写剩余部分**（严禁重复前半段已输出文字，**正文末尾严禁写 \`✦\`**）；整楼写完后**在同一次响应内直接调用 \`rp_commit_turn\`** 提交本轮元数据（切勿传 \`game\` 或 \`userMessage\`，服务端会自动将前半段与续写部分拼接为同一楼写入阅读器），提交后本轮自动结束。`,
       );
     }
     if (continueExtra) {

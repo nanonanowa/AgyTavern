@@ -17,6 +17,13 @@ import {
   runExtensionsBeforeTurn,
   runExtensionsSessionStart,
 } from './extensions.js';
+import {
+  applyHudPatch,
+  hudRecordsEqual,
+  interpolatePanelsWithHud,
+  LIVE_HUD_VAR_KEY,
+  normalizeHudPatchInput,
+} from './hud-state.js';
 
 export interface PresetProcessorModule {
   beforeSessionStart?: (ctx: {
@@ -79,6 +86,7 @@ export interface PostCommitDraft {
   comment: string;
   commentLabel?: string;
   tags: Record<string, string>;
+  hud?: Record<string, string>;
   panels: StoryPanel[];
   status?: StoryTurn['status'];
 }
@@ -387,10 +395,18 @@ export async function runPostCommitProcessor(params: {
   draft = applyPostExtractTagRules(draft, preset?.postExtractTags);
 
   const proc = await loadCompanionProcessor(store, preset);
+  const initialHud = params.draft.hud ? { ...params.draft.hud } : {};
   if (proc?.afterCommitTurn && preset) {
     try {
       const res = await proc.afterCommitTurn({ ...draft }, { campaign, card, preset, vars });
       if (res) {
+        let nextHud = draft.hud;
+        if (res.hud && typeof res.hud === 'object') {
+          const parsed = normalizeHudPatchInput(res.hud);
+          if (parsed.hasInput) {
+            nextHud = applyHudPatch(draft.hud || {}, parsed.patch).nextHud;
+          }
+        }
         draft = {
           ...draft,
           ...(typeof res.game === 'string' ? { game: res.game } : {}),
@@ -398,6 +414,7 @@ export async function runPostCommitProcessor(params: {
           ...(typeof res.comment === 'string' ? { comment: res.comment } : {}),
           ...(typeof res.commentLabel === 'string' ? { commentLabel: res.commentLabel } : {}),
           ...(res.tags && typeof res.tags === 'object' ? { tags: res.tags } : {}),
+          ...(nextHud !== undefined ? { hud: nextHud } : {}),
           ...(Array.isArray(res.panels) ? { panels: res.panels } : {}),
         };
         if (res.varsPatch && typeof res.varsPatch === 'object') {
@@ -421,6 +438,21 @@ export async function runPostCommitProcessor(params: {
   });
   draft = extPost.draft;
   vars = extPost.vars;
+
+  const finalHud = draft.hud || {};
+  if (!hudRecordsEqual(initialHud, finalHud)) {
+    vars = store.mergeCampaignVars(
+      campaign.id,
+      { [LIVE_HUD_VAR_KEY]: Object.keys(finalHud).length > 0 ? finalHud : null },
+      branchId,
+    );
+  }
+  if (Array.isArray(draft.panels) && draft.panels.length > 0) {
+    draft = {
+      ...draft,
+      panels: interpolatePanelsWithHud(draft.panels, finalHud),
+    };
+  }
 
   return { draft, vars };
 }

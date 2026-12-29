@@ -73,6 +73,20 @@ export interface CgSecrets {
 
 export type SelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
 
+export interface QueriedLoreRecord {
+  key: string;
+  comment: string;
+  source: string;
+  turnNum?: number;
+  summaryOnly?: boolean;
+}
+
+export interface QueriedReferenceRecord {
+  relPath: string;
+  query?: string;
+  turnNum?: number;
+}
+
 export type BuiltinThemeId = 'auto' | 'dark-ink' | 'warm-paper' | 'clean-light';
 
 export interface CustomCssBundle {
@@ -275,8 +289,15 @@ export interface StoryPanel {
   persist?: boolean;
 }
 
+export interface PanelEditOp {
+  /** Exact substring in the existing panel content to replace (use "" to append at the end) */
+  target: string;
+  /** Replacement text (use "" to delete target) */
+  replacement: string;
+}
+
 export interface PanelPatch {
-  /** Stable panel key targeting an existing persisted/ancestor panel (or creating a new one with `title`) */
+  /** Stable panel key targeting an existing persisted/ancestor panel (or creating a new one with `title` + `content`) */
   key: string;
   /** Optional updated display title (or initial title when creating a new persisted panel via patch) */
   title?: string;
@@ -286,16 +307,8 @@ export interface PanelPatch {
   remove?: boolean;
   /** Full content replacement shorthand for an existing persisted panel */
   content?: string;
-  /** Replace or append entire `### <Heading>` Markdown sections (null or empty deletes the section) */
-  upsertSections?: Record<string, string | null>;
-  /** Delete entire `### <Heading>` Markdown sections by heading name */
-  removeSections?: string[];
-  /** Upsert bullet items (`- **Label**：value`) inside specific `### <Heading>` sections (null deletes item) */
-  upsertItems?: Record<string, Record<string, string | null>>;
-  /** Upsert top-level bullet items inside the root/preamble block (for panels without `###` headings) */
-  upsertRootItems?: Record<string, string | null>;
-  /** Append lines to specific `### <Heading>` sections without replacing existing content */
-  appendToSections?: Record<string, string>;
+  /** Exact substring replacements applied sequentially (same semantics as native edit_file; never fuzzy-deletes sections) */
+  edits?: PanelEditOp[];
 }
 
 export interface PersistedPanelRecord {
@@ -323,6 +336,7 @@ export interface StoryTurnRevision {
   options: string[];
   status?: TurnStatusSnapshot;
   tags?: Record<string, string>;
+  hud?: Record<string, string>;
   panels?: StoryPanel[];
   amendMode?: 'replace' | 'splice';
   amendAnchor?: string;
@@ -344,6 +358,8 @@ export interface StoryTurn {
   status?: TurnStatusSnapshot;
   /** Open key-value header badges (e.g. { "地点": "...", "好感": "72" }) */
   tags?: Record<string, string>;
+  /** Persistent incremental live HUD snapshot interpolated into persisted panels via `{{hud.<key>}}` */
+  hud?: Record<string, string>;
   /** Open structured blocks rendered below prose (status cards, summaries, inner thoughts, etc.) */
   panels?: StoryPanel[];
   /** Codex host identity is independent of story floors, including revisions. */
@@ -388,6 +404,9 @@ export interface HandoffTailTurn {
   userMessage: string;
   game: string;
   comment?: string;
+  status?: TurnStatusSnapshot;
+  tags?: Record<string, string>;
+  hud?: Record<string, string>;
 }
 
 export type BranchKind = 'root' | 'compaction' | 'fork';
@@ -447,6 +466,8 @@ export interface ExtensionActionSpec {
   description: string;
   /** Compact argument hint for AI & UI display */
   parameters?: string;
+  /** Optional parameter name aliases normalized before handler execution */
+  argAliases?: Record<string, string>;
 }
 
 export interface AgyExtensionManifest {
@@ -588,6 +609,8 @@ export interface ConversationHookState {
   arcNumber: number;
   injectedLoreUids: Record<string, number>;
   triggeredLoreLog?: TriggeredLoreRecord[];
+  queriedLoreLog?: QueriedLoreRecord[];
+  queriedReferencesLog?: QueriedReferenceRecord[];
   turnCounter: number;
   lastInjectedAt: string;
   transcriptPath?: string;

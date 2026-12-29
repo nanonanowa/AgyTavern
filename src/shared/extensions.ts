@@ -13,8 +13,12 @@ import type { TavernStore } from './storage.js';
 import { isPathInside } from './storage.js';
 import type { PostCommitDraft } from './processor.js';
 import {
+  drawFromPool,
   parseSlashRollArgs,
   rollDice,
+  type DiceDeckState,
+  type DiceDrawRequest,
+  type DiceDrawResult,
   type DiceRollRequest,
   type DiceRollResult,
 } from './dice-engine.js';
@@ -101,63 +105,103 @@ export interface LoadedExtension {
 interface DiceVarsBucket {
   pendingRolls?: DiceRollResult[];
   recentRolls?: DiceRollResult[];
+  decks?: Record<string, DiceDeckState>;
 }
+
+const MAX_PERSISTED_DICE_DECKS = 32;
 
 function readDiceBucket(vars: Record<string, unknown>): {
   pendingRolls: DiceRollResult[];
   recentRolls: DiceRollResult[];
+  decks: Record<string, DiceDeckState>;
 } {
   const raw = vars._dice;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { pendingRolls: [], recentRolls: [] };
+    return { pendingRolls: [], recentRolls: [], decks: {} };
   }
   const obj = raw as DiceVarsBucket;
+  const decks: Record<string, DiceDeckState> = {};
+  if (obj.decks && typeof obj.decks === 'object' && !Array.isArray(obj.decks)) {
+    for (const [k, v] of Object.entries(obj.decks)) {
+      if (
+        k.trim() &&
+        v &&
+        typeof v === 'object' &&
+        typeof v.sig === 'string' &&
+        Array.isArray(v.drawn)
+      ) {
+        decks[k.trim()] = {
+          sig: v.sig,
+          drawn: [...v.drawn],
+          last: Array.isArray(v.last) ? [...v.last] : [],
+          drawCount: Number.isFinite(Number(v.drawCount)) ? Math.trunc(Number(v.drawCount)) : 0,
+          updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+        };
+      }
+    }
+  }
   return {
     pendingRolls: Array.isArray(obj.pendingRolls) ? [...obj.pendingRolls] : [],
     recentRolls: Array.isArray(obj.recentRolls) ? [...obj.recentRolls] : [],
+    decks,
+  };
+}
+
+function pruneDiceDecks(decks: Record<string, DiceDeckState>): Record<string, DiceDeckState> {
+  const entries = Object.entries(decks);
+  if (entries.length <= MAX_PERSISTED_DICE_DECKS) return decks;
+  entries.sort((a, b) => (b[1].updatedAt || '').localeCompare(a[1].updatedAt || ''));
+  const out: Record<string, DiceDeckState> = {};
+  for (const [k, v] of entries.slice(0, MAX_PERSISTED_DICE_DECKS)) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function buildDiceVarsPatch(params: {
+  pendingRolls: DiceRollResult[];
+  recentRolls: DiceRollResult[];
+  decks: Record<string, DiceDeckState>;
+}): Record<string, unknown> {
+  const prunedDecks = pruneDiceDecks(params.decks);
+  return {
+    _dice: {
+      pendingRolls: params.pendingRolls,
+      recentRolls: params.recentRolls,
+      ...(Object.keys(prunedDecks).length > 0 ? { decks: prunedDecks } : {}),
+    },
   };
 }
 
 function appendPendingRolls(
   vars: Record<string, unknown>,
   added: DiceRollResult[],
+  decksOverride?: Record<string, DiceDeckState>,
 ): Record<string, unknown> {
   const bucket = readDiceBucket(vars);
   const nextPending = [...bucket.pendingRolls, ...added].slice(-25);
-  return {
-    _dice: {
-      pendingRolls: nextPending,
-      recentRolls: bucket.recentRolls,
-    },
-  };
+  return buildDiceVarsPatch({
+    pendingRolls: nextPending,
+    recentRolls: bucket.recentRolls,
+    decks: decksOverride ?? bucket.decks,
+  });
 }
 
 const DICE_EXTENSION_PROMPT = [
   '## 🎲 扩展规则：安科 / 跑团骰子（`dice`）',
-  '本剧目已挂载骰子扩展。凡是需要随机裁决、安科选项表、数值判定或技能检定时，**严禁自行口头编造点数**，必须调用 `rp_ext_call` 获取点数后再按结果续写剧情：',
-  '',
-  '### 1. 工具调用方式（`rp_ext_call`）',
-  '- 单次掷骰：`rp_ext_call({ extension: "dice", action: "roll", args: { expr: "1d10", reason: "推开门看到谁", options: ["1-3 青梅竹马", "4-6 神秘商人", "7-8 巡逻卫兵", "9 空房间", "10 大成功/大失败"] } })`',
-  '- 批量连掷（已知的多项判定可一次掷完）：`rp_ext_call({ extension: "dice", action: "roll", args: { rolls: [{ expr: "1d100<=65", reason: "侦查检定", ruleset: "coc" }, { expr: "1d6", reason: "伤害" }] } })`',
-  '- **中途停笔掷骰（完全支持）**：流式写正文到分叉或检定瞬间时，**在段末另起一行落单个 `✦` 并立刻在同一响应内调用 `rp_ext_call` 掷骰**，拿到点数后在下一步继续续写后半段正文；待整楼全部写完，在末尾另起一行落 `✦` 并调用 `rp_commit_turn`（系统会自动把本轮多段正文无缝拼成同一楼并清理停笔符）。',
-  '- 查看最近骰点记录：`rp_ext_call({ extension: "dice", action: "history" })`',
-  '',
-  '### 2. 支持的三类玩法',
-  '- **安科（Anko）**：先清晰列出选项表（可带区间前缀如 `1-3`、`4-6`、`10 大成功/大失败`），再传 `options` 调用 `dice.roll`；若命中 `10`（大成功/大失败位），可紧接着补掷一次 `{ expr: "1d2", reason: "大成功/大失败判定" }`（`1=大成功，2=大失败`）。必须严格服从骰点结果，哪怕走向出人意料也绝不暗改点数！',
-  '- **COC 7 版**：支持 `1d100<=目标值`（自动判定大成功 / 极难 / 困难 / 常规 / 失败 / 大失败）与奖惩骰（`1d100b1<=65` / `1d100p1<=65`，或参数 `bonusDice` / `penaltyDice`）。',
-  '- **D&D 5e**：支持 `1d20+加值>=DC`、优劣势（`2d20kh1` / `2d20kl1` 或参数 `advantage: true` / `disadvantage: true`）以及自然 20 / 自然 1 判定；亦支持 `4d6kh3`、`3d6+2`、`1d8+1d4` 等任意复合骰式；暗骰可传 `secret: true`（若 `reason` 含未揭晓底牌，可附传 `publicLabel: "DM 幕后暗骰"` 或 `""` 防止底栏面板向玩家剧透事由）。',
-  '',
-  '### 3. 玩家手动掷骰',
-  '- 玩家可随时在输入框发 `/r 1d100`、`/r 1d100<=65 我试着撬门` 或 `/r anko 选项A | 选项B | 选项C`；当本轮注入了 `[本轮玩家骰点结果]` 时，直接以该点数为准续写，无需重复掷骰。',
-  '- 本轮所有明骰会在 `rp_commit_turn` 提交时自动汇总为折叠的 `🎲 本轮骰点记录` 面板供玩家核验。',
+  '本剧目已挂载真随机骰子扩展。凡随机裁决、安科选项表、不放回抽样、数值判定或技能检定，**严禁自行口头编造点数**，必调 `rp_ext_call` 获取真实结果（支持正文写到分叉处直接停笔调用工具再续写，完整参数可调 `action: "help"`）：',
+  '- **掷骰（`dice.roll`）**：单次 `{ expr, reason, ruleset?, options?, advantage?, disadvantage?, bonusDice?, penaltyDice?, secret?, publicLabel?, silent? }`，已知多项判定优先合并为 `{ rolls: [...] }` 一次掷完；查看历史用 `action: "history"`。',
+  '- **不放回抽取 / 记忆牌堆（`dice.draw`）**：支持 `pool` / `sides` / `range: [a,b]`、`count`、`exclude`、`window`、`reset`、`silent` 及批量 `{ draws: [...] }`；命名 `deck` 随分支记忆，抽空自动重洗且防首尾连撞。',
+  '- **玩法要点**：安科先列选项表再传 `options`（命中 `10` 补掷 `1d2`：`1=大成功，2=大失败`），绝不暗改点数；COC 7 版支持 `1d100<=目标值` 及奖惩骰 `b1/p1`；D&D 5e 支持 `1d20+加值>=DC`、优劣势及复合骰式（`4d6kh3` 等）。暗骰传 `secret: true`（可附 `publicLabel` 防剧透事由）；屏风后完全静默不写入底栏面板传 `silent: true`。',
+  '- **玩家手动掷骰**：支持 `/r 1d100`、`/r 1d100<=65 撬门`、`/r anko A | B | C`；注入 `[本轮玩家骰点结果]` 时直接沿用，勿重掷。本轮明骰自动汇总进 `🎲 本轮骰点记录` 面板。',
 ].join('\n');
 
 const DICE_MANIFEST: AgyExtensionManifest = {
   id: 'dice',
   name: '安科与跑团骰子',
-  version: '1.0.0',
+  version: '1.1.0',
   description:
-    '支持安科选项表（含大成功/大失败补掷）、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、/r 手动掷骰，并在楼层中附上骰点记录。',
+    '支持安科选项表（含大成功/大失败补掷）、不放回抽取与命名记忆牌堆、COC 7 版检定与奖惩骰、D&D 5e 优劣势与 DC 判定、/r 手动掷骰，并在楼层中附上骰点记录。',
   icon: '🎲',
   builtin: true,
   slashCommands: [
@@ -173,7 +217,14 @@ const DICE_MANIFEST: AgyExtensionManifest = {
       name: 'roll',
       description: '单次或批量掷骰（支持安科选项表、COC 奖惩骰、D&D 优劣势与暗骰）',
       parameters:
-        '{ expr?: string, reason?: string, publicLabel?: string, ruleset?: "auto"|"anko"|"coc"|"dnd"|"plain", target?: number, bonusDice?: 1|2, penaltyDice?: 1|2, advantage?: boolean, disadvantage?: boolean, options?: string[], secret?: boolean, rolls?: RollRequest[] }',
+        '{ expr?: string, reason?: string, publicLabel?: string, ruleset?: "auto"|"anko"|"coc"|"dnd"|"plain", target?: number, bonusDice?: 1|2, penaltyDice?: 1|2, advantage?: boolean, disadvantage?: boolean, options?: string[], secret?: boolean, silent?: boolean, rolls?: RollRequest[] }',
+    },
+    {
+      name: 'draw',
+      description:
+        '真随机不放回抽取（支持单次批量连抽互不重复、临时排除 exclude、以及命名牌堆 deck 跨轮分支记忆与抽空自动洗牌）',
+      parameters:
+        '{ pool?: string[], sides?: number, range?: [number, number], expr?: string, count?: number, exclude?: (string|number)[], deck?: string, window?: number, reset?: boolean, reason?: string, publicLabel?: string, secret?: boolean, silent?: boolean, draws?: DrawRequest[] }',
     },
     {
       name: 'history',
@@ -182,16 +233,45 @@ const DICE_MANIFEST: AgyExtensionManifest = {
     },
     {
       name: 'clear_history',
-      description: '清空当前分支的骰点记录',
+      description: '清空当前分支的骰点记录与牌堆状态',
       parameters: '{}',
     },
   ],
 };
 
-function parseSingleRollArg(raw: Record<string, unknown>): DiceRollRequest {
+function parseSingleRollArg(
+  raw: Record<string, unknown>,
+  defaults?: { secret?: boolean; silent?: boolean; publicLabel?: string },
+): DiceRollRequest {
+  const rawExpr =
+    typeof raw.expr === 'string'
+      ? raw.expr
+      : typeof raw.expression === 'string'
+        ? raw.expression
+        : typeof raw.formula === 'string'
+          ? raw.formula
+          : undefined;
+  const rawReason =
+    typeof raw.reason === 'string'
+      ? raw.reason.trim()
+      : typeof raw.label === 'string'
+        ? raw.label.trim()
+        : undefined;
+  const rawTarget =
+    typeof raw.target === 'number' && Number.isFinite(raw.target)
+      ? raw.target
+      : typeof raw.dc === 'number' && Number.isFinite(raw.dc)
+        ? raw.dc
+        : undefined;
+  const hasExplicitDc = typeof raw.dc === 'number' && Number.isFinite(raw.dc);
+  const isSilent = raw.silent !== undefined ? raw.silent === true : defaults?.silent === true;
+  const isSecret =
+    isSilent || (raw.secret !== undefined ? raw.secret === true : defaults?.secret === true);
+  const publicLabel =
+    typeof raw.publicLabel === 'string' ? raw.publicLabel.trim() : defaults?.publicLabel;
   return {
-    expr: typeof raw.expr === 'string' ? raw.expr : typeof raw.expression === 'string' ? raw.expression : undefined,
-    reason: typeof raw.reason === 'string' ? raw.reason.trim() : undefined,
+    expr: rawExpr,
+    reason: rawReason,
     ruleset:
       raw.ruleset === 'anko' ||
       raw.ruleset === 'coc' ||
@@ -199,23 +279,128 @@ function parseSingleRollArg(raw: Record<string, unknown>): DiceRollRequest {
       raw.ruleset === 'plain' ||
       raw.ruleset === 'auto'
         ? raw.ruleset
-        : 'auto',
-    target: typeof raw.target === 'number' && Number.isFinite(raw.target) ? raw.target : undefined,
+        : hasExplicitDc
+          ? 'dnd'
+          : 'auto',
+    target: rawTarget,
     comparator:
       raw.comparator === '<=' ||
       raw.comparator === '<' ||
       raw.comparator === '>=' ||
       raw.comparator === '>'
         ? raw.comparator
-        : undefined,
+        : hasExplicitDc
+          ? '>='
+          : undefined,
     bonusDice: typeof raw.bonusDice === 'number' ? raw.bonusDice : undefined,
     penaltyDice: typeof raw.penaltyDice === 'number' ? raw.penaltyDice : undefined,
     advantage: raw.advantage === true,
     disadvantage: raw.disadvantage === true,
     options: Array.isArray(raw.options) ? raw.options.map(String) : undefined,
-    secret: raw.secret === true,
-    ...(typeof raw.publicLabel === 'string' ? { publicLabel: raw.publicLabel.trim() } : {}),
+    secret: isSecret,
+    ...(isSilent ? { silent: true } : {}),
+    ...(publicLabel !== undefined ? { publicLabel } : {}),
     roller: raw.roller === 'player' ? 'player' : 'director',
+  };
+}
+
+function parseSingleDrawArg(
+  raw: Record<string, unknown>,
+  defaults?: { secret?: boolean; silent?: boolean; publicLabel?: string },
+): DiceDrawRequest {
+  const rawPool = Array.isArray(raw.pool)
+    ? raw.pool
+    : Array.isArray(raw.options)
+      ? raw.options
+      : Array.isArray(raw.items)
+        ? raw.items
+        : undefined;
+  const rawSides =
+    typeof raw.sides === 'number' && Number.isFinite(raw.sides) ? raw.sides : undefined;
+  const rawRange =
+    Array.isArray(raw.range) && raw.range.length === 2
+      ? ([Number(raw.range[0]), Number(raw.range[1])] as [number, number])
+      : undefined;
+  const rawExpr =
+    typeof raw.expr === 'string'
+      ? raw.expr
+      : typeof raw.expression === 'string'
+        ? raw.expression
+        : typeof raw.formula === 'string'
+          ? raw.formula
+          : undefined;
+  const rawCount =
+    raw.count !== undefined
+      ? Number(raw.count)
+      : raw.n !== undefined
+        ? Number(raw.n)
+        : undefined;
+  const rawExclude = Array.isArray(raw.exclude)
+    ? raw.exclude
+    : Array.isArray(raw.skip)
+      ? raw.skip
+      : undefined;
+  const rawDeck =
+    typeof raw.deck === 'string'
+      ? raw.deck.trim()
+      : typeof raw.deckId === 'string'
+        ? raw.deckId.trim()
+        : undefined;
+  const rawWindow =
+    typeof raw.window === 'number' && Number.isFinite(raw.window)
+      ? raw.window
+      : typeof raw.keepRecent === 'number' && Number.isFinite(raw.keepRecent)
+        ? raw.keepRecent
+        : undefined;
+  const rawReason =
+    typeof raw.reason === 'string'
+      ? raw.reason.trim()
+      : typeof raw.label === 'string'
+        ? raw.label.trim()
+        : undefined;
+
+  const isSilent = raw.silent !== undefined ? raw.silent === true : defaults?.silent === true;
+  const isSecret =
+    isSilent || (raw.secret !== undefined ? raw.secret === true : defaults?.secret === true);
+  const publicLabel =
+    typeof raw.publicLabel === 'string' ? raw.publicLabel.trim() : defaults?.publicLabel;
+
+  return {
+    ...(rawPool ? { pool: rawPool.map(String) } : {}),
+    ...(rawSides !== undefined ? { sides: rawSides } : {}),
+    ...(rawRange ? { range: rawRange } : {}),
+    ...(rawExpr ? { expr: rawExpr } : {}),
+    ...(rawCount !== undefined && Number.isFinite(rawCount) ? { count: rawCount } : {}),
+    ...(rawExclude ? { exclude: rawExclude as Array<string | number> } : {}),
+    ...(rawDeck ? { deck: rawDeck } : {}),
+    ...(rawWindow !== undefined ? { window: rawWindow } : {}),
+    ...(raw.reset === true ? { reset: true } : {}),
+    ...(rawReason ? { reason: rawReason } : {}),
+    ...(isSecret ? { secret: true } : {}),
+    ...(isSilent ? { silent: true } : {}),
+    ...(publicLabel !== undefined ? { publicLabel } : {}),
+    roller: raw.roller === 'player' ? 'player' : 'director',
+  };
+}
+
+function drawResultToRollRecord(res: DiceDrawResult): DiceRollResult {
+  const firstNum = res.drawnNumbers?.[0] ?? res.drawnIndices[0] + 1;
+  return {
+    expression: res.deck ? `draw:${res.deck}(${res.poolLabel})` : `draw(${res.poolLabel})`,
+    normalizedExpr: res.poolLabel,
+    ...(res.reason ? { reason: res.reason } : {}),
+    ruleset: 'plain',
+    total: Number.isFinite(firstNum) ? firstNum : 0,
+    terms: [],
+    tier: 'info',
+    tierLabel: res.drawn.join(' / '),
+    ...(res.drawn.length === 1 ? { matchedOption: res.drawn[0] } : {}),
+    ...(res.secret ? { secret: true } : {}),
+    ...(res.silent ? { silent: true } : {}),
+    ...(res.publicLabel !== undefined ? { publicLabel: res.publicLabel } : {}),
+    roller: res.roller,
+    timestamp: res.timestamp,
+    summaryLine: res.summaryLine,
   };
 }
 
@@ -267,11 +452,16 @@ const DICE_MODULE: AgyExtensionModule = {
     roll(args, ctx) {
       try {
         const batchRaw = Array.isArray(args.rolls) ? args.rolls : null;
+        const defaults = {
+          silent: args.silent === true,
+          secret: args.secret === true || args.silent === true,
+          ...(typeof args.publicLabel === 'string' ? { publicLabel: args.publicLabel.trim() } : {}),
+        };
         const requests: DiceRollRequest[] = batchRaw
           ? batchRaw
               .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
               .slice(0, 12)
-              .map(parseSingleRollArg)
+              .map((item) => parseSingleRollArg(item, defaults))
           : [parseSingleRollArg(args)];
 
         if (requests.length === 0) {
@@ -297,6 +487,69 @@ const DICE_MODULE: AgyExtensionModule = {
         return {
           isError: true,
           text: `掷骰失败：${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    },
+
+    draw(args, ctx) {
+      try {
+        const batchRaw = Array.isArray(args.draws) ? args.draws : null;
+        const defaults = {
+          silent: args.silent === true,
+          secret: args.secret === true || args.silent === true,
+          ...(typeof args.publicLabel === 'string' ? { publicLabel: args.publicLabel.trim() } : {}),
+        };
+        const requests: DiceDrawRequest[] = batchRaw
+          ? batchRaw
+              .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+              .slice(0, 12)
+              .map((item) => parseSingleDrawArg(item, defaults))
+          : [parseSingleDrawArg(args)];
+
+        if (requests.length === 0) {
+          return {
+            isError: true,
+            text: '请提供候选池 `pool`、面数 `sides`、区间 `range`、简写 `expr` 或批量数组 `draws`。',
+          };
+        }
+
+        const bucket = readDiceBucket(ctx.vars);
+        const nextDecks: Record<string, DiceDeckState> = { ...bucket.decks };
+        const results: DiceDrawResult[] = [];
+        const rollRecords: DiceRollResult[] = [];
+
+        for (const req of requests) {
+          const prevDeck = req.deck ? nextDecks[req.deck] : undefined;
+          const res = drawFromPool(req, prevDeck);
+          results.push(res);
+          if (req.deck) {
+            if (res.resetOnly) {
+              delete nextDecks[req.deck];
+            } else if (res.nextDeckState) {
+              nextDecks[req.deck] = res.nextDeckState;
+            }
+          }
+          if (!res.resetOnly) {
+            rollRecords.push(drawResultToRollRecord(res));
+          }
+        }
+
+        const varsPatch = appendPendingRolls(ctx.vars, rollRecords, nextDecks);
+        const textLines = [
+          `🃏 **不放回抽取结果（${results.length} 项）**：`,
+          ...results.map((r, i) => `${results.length > 1 ? `${i + 1}. ` : ''}${r.summaryLine}`),
+        ];
+        const cleanData = results.map(({ nextDeckState: _internal, ...pub }) => pub);
+
+        return {
+          text: textLines.join('\n'),
+          data: cleanData.length === 1 ? cleanData[0] : cleanData,
+          varsPatch,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          text: `不放回抽取失败：${err instanceof Error ? err.message : String(err)}`,
         };
       }
     },
@@ -329,7 +582,19 @@ const DICE_MODULE: AgyExtensionModule = {
     const bucket = readDiceBucket(ctx.vars);
     if (bucket.pendingRolls.length === 0) return;
 
-    const lines = bucket.pendingRolls.map((r, idx) => {
+    const visibleRolls = bucket.pendingRolls.filter((r) => !r.silent);
+    const nextRecent = [...bucket.recentRolls, ...bucket.pendingRolls].slice(-30);
+    const varsPatch = buildDiceVarsPatch({
+      pendingRolls: [],
+      recentRolls: nextRecent,
+      decks: bucket.decks,
+    });
+
+    if (visibleRolls.length === 0) {
+      return { varsPatch };
+    }
+
+    const lines = visibleRolls.map((r, idx) => {
       if (r.secret) {
         const shownLabel = r.publicLabel !== undefined ? r.publicLabel : (r.reason || '');
         return `${idx + 1}. 🔒 **暗骰**${shownLabel ? `【${shownLabel}】` : ''}（点数已由导游留档）`;
@@ -339,23 +604,17 @@ const DICE_MODULE: AgyExtensionModule = {
 
     const panel: StoryPanel = {
       key: 'ext_dice_rolls',
-      title: `🎲 本轮骰点记录（${bucket.pendingRolls.length} 次）`,
+      title: `🎲 本轮骰点记录（${visibleRolls.length} 次）`,
       content: lines.join('\n'),
       collapsible: true,
       defaultCollapsed: false,
     };
 
     const existingWithoutDice = draft.panels.filter((p) => p.key !== 'ext_dice_rolls');
-    const nextRecent = [...bucket.recentRolls, ...bucket.pendingRolls].slice(-30);
 
     return {
       panels: [...existingWithoutDice, panel],
-      varsPatch: {
-        _dice: {
-          pendingRolls: [],
-          recentRolls: nextRecent,
-        },
-      },
+      varsPatch,
     };
   },
 };
@@ -724,6 +983,66 @@ export async function runExtensionsAfterCommit(params: {
   return { draft, vars };
 }
 
+function formatExtensionHelpMarkdown(
+  manifest: AgyExtensionManifest,
+  filterAction?: string,
+): string {
+  const actions = manifest.actions || [];
+  const wanted = filterAction?.trim().toLowerCase();
+  const matched = wanted
+    ? actions.filter((a) => a.name.toLowerCase() === wanted)
+    : actions;
+  const shown = matched.length > 0 ? matched : actions;
+
+  const lines: string[] = [
+    `### ${manifest.icon || '🧩'} ${manifest.name}（\`${manifest.id}\`）动作与参数参考`,
+  ];
+  if (manifest.description) {
+    lines.push(manifest.description);
+  }
+  if (shown.length === 0) {
+    lines.push('_该扩展未声明可调用动作。_');
+  } else {
+    lines.push('');
+    for (const a of shown) {
+      lines.push(`- **\`${a.name}\`**：${a.description}`);
+      if (a.parameters) {
+        lines.push(`  - 参数：\`${a.parameters}\``);
+      }
+    }
+  }
+  if (!wanted && Array.isArray(manifest.slashCommands) && manifest.slashCommands.length > 0) {
+    lines.push('', '**快捷斜杠命令**：');
+    for (const sc of manifest.slashCommands) {
+      lines.push(`- \`${sc.usage}\` — ${sc.description}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function normalizeActionArgsWithAliases(
+  rawArgs: Record<string, unknown>,
+  argAliases?: Record<string, string>,
+): Record<string, unknown> {
+  const effectiveArgs: Record<string, unknown> = { ...(rawArgs || {}) };
+  if (!argAliases || typeof argAliases !== 'object') {
+    return effectiveArgs;
+  }
+  for (const [aliasKey, canonicalKey] of Object.entries(argAliases)) {
+    if (!aliasKey || !canonicalKey || aliasKey === canonicalKey) continue;
+    if (!(aliasKey in effectiveArgs) || effectiveArgs[aliasKey] === undefined) continue;
+    const aliasVal = effectiveArgs[aliasKey];
+    const existingVal = effectiveArgs[canonicalKey];
+    if (existingVal === undefined) {
+      effectiveArgs[canonicalKey] = aliasVal;
+    } else if (Array.isArray(existingVal) && Array.isArray(aliasVal)) {
+      effectiveArgs[canonicalKey] = [...existingVal, ...aliasVal];
+    }
+    delete effectiveArgs[aliasKey];
+  }
+  return effectiveArgs;
+}
+
 /**
  * Invoke an extension action from the unified MCP tool `rp_ext_call`.
  */
@@ -740,7 +1059,6 @@ export async function invokeExtensionAction(params: {
   const { store, campaign, branchId, card, preset, extensionId, actionName, args } = params;
   const exts = await loadActiveCampaignExtensions(store, campaign);
 
-  // Utility listing when extensionId is empty or actionName === 'list'
   if (!extensionId || extensionId === 'list') {
     if (exts.length === 0) {
       return {
@@ -749,7 +1067,7 @@ export async function invokeExtensionAction(params: {
       };
     }
     const lines = [
-      `当前剧目已挂载 ${exts.length} 个扩展：`,
+      `当前剧目已挂载 ${exts.length} 个扩展（可传 \`action: "help"\` 查看任意扩展的完整参数签名）：`,
       ...exts.map((e) => {
         const acts = (e.manifest.actions || []).map((a) => `\`${a.name}\``).join(', ') || '无动作';
         return `- ${e.manifest.icon || '🧩'} **${e.manifest.name}** (\`${e.manifest.id}\`) · 动作：${acts}`;
@@ -773,20 +1091,43 @@ export async function invokeExtensionAction(params: {
     };
   }
 
-  const fn = target.module?.actions?.[actionName];
+  const normalizedAction = String(actionName || '').trim();
+  const fn = target.module?.actions?.[normalizedAction];
+
+  if (
+    !fn &&
+    (!normalizedAction ||
+      normalizedAction === 'help' ||
+      normalizedAction === 'schema' ||
+      normalizedAction === 'describe')
+  ) {
+    const filterAction =
+      args && typeof args.action === 'string' ? args.action.trim() : undefined;
+    return {
+      text: formatExtensionHelpMarkdown(target.manifest, filterAction),
+      data: {
+        extension: target.manifest.id,
+        actions: target.manifest.actions || [],
+      },
+    };
+  }
+
   if (!fn) {
     const availActions = Object.keys(target.module?.actions || {});
     return {
       isError: true,
-      text: `扩展「${target.manifest.name}」不存在动作 \`${actionName}\`。可用动作：${
+      text: `扩展「${target.manifest.name}」不存在动作 \`${normalizedAction}\`。可用动作：${
         availActions.map((a) => `\`${a}\``).join('、') || '无'
-      }。`,
+      }。\n提示：调用 \`action: "help"\` 可查看全部动作的完整参数签名。`,
     };
   }
 
+  const actionSpec = (target.manifest.actions || []).find((a) => a.name === normalizedAction);
+  const effectiveArgs = normalizeActionArgsWithAliases(args || {}, actionSpec?.argAliases);
+
   const vars = store.getCampaignVars(campaign.id, branchId);
   try {
-    const result = await fn(args || {}, {
+    const result = await fn(effectiveArgs, {
       store,
       campaign,
       branchId,
@@ -801,7 +1142,7 @@ export async function invokeExtensionAction(params: {
   } catch (err) {
     return {
       isError: true,
-      text: `扩展「${target.manifest.name}」执行 \`${actionName}\` 失败：${
+      text: `扩展「${target.manifest.name}」执行 \`${normalizedAction}\` 失败：${
         err instanceof Error ? err.message : String(err)
       }`,
     };

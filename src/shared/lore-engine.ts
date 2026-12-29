@@ -4,7 +4,11 @@ import type {
   StoryTurn,
   WorldbookData,
 } from './types.js';
-import { MAX_SAFE_MCP_RECALL_CHARS, tokenizeForRecall } from './recall.js';
+import {
+  MAX_MCP_TOOL_CHARS,
+  MAX_SAFE_MCP_RECALL_CHARS,
+  tokenizeForRecall,
+} from './recall.js';
 
 const LORE_CJK_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
 
@@ -458,7 +462,7 @@ export function searchLoreEntriesHybrid(
   const summaryOnly = Boolean(opts.summaryOnly);
   const maxChars = Math.max(
     240,
-    Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(opts.maxChars ?? MAX_SAFE_MCP_RECALL_CHARS)),
+    Math.min(MAX_MCP_TOOL_CHARS, Math.floor(opts.maxChars ?? MAX_SAFE_MCP_RECALL_CHARS)),
   );
 
   // Mode 1: Direct single- or batch-entry reader with intra-entry charOffset continuation

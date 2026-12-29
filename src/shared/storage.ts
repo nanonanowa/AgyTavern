@@ -1037,6 +1037,7 @@ export class TavernStore {
         | 'game'
         | 'comment'
         | 'tags'
+        | 'hud'
         | 'panels'
         | 'varsSnapshot'
         | 'amendInstruction'
@@ -1501,6 +1502,9 @@ export class TavernStore {
             userMessage: t.userMessage,
             game: t.game,
             comment: t.comment || undefined,
+            ...(t.status ? { status: t.status } : {}),
+            ...(t.tags && Object.keys(t.tags).length > 0 ? { tags: t.tags } : {}),
+            ...(t.hud && Object.keys(t.hud).length > 0 ? { hud: t.hud } : {}),
           }))
         : [];
 

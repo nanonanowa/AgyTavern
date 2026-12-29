@@ -431,7 +431,7 @@ switch (cmd) {
       if (/<UpdateVariable>|<StatusPlaceHolderImpl\s*\/?>|<CardStatus\s*\/?>/i.test(greetingsBlob)) {
         warnings.push({
           type: 'mvu_tags_in_greetings',
-          hint: 'Strip <UpdateVariable>/<StatusPlaceHolderImpl/> from greetings and migrate state boards to persist:true panels + panelPatches.',
+          hint: 'Strip <UpdateVariable>/<StatusPlaceHolderImpl/> from greetings and migrate state boards to persist:true panels ({{hud.*}} + rp_commit_turn.hud / panelPatches edits).',
         });
       }
       const htmlGameRegexes = (parsed.card.postRegex || [])

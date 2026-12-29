@@ -62,6 +62,7 @@ import {
 } from '../shared/cg-engine.js';
 import type { CgProviderKind, TurnCgCue } from '../shared/types.js';
 import {
+  MAX_MCP_TOOL_CHARS,
   MAX_SAFE_MCP_RECALL_CHARS,
   recallFloorsHybrid,
   type RecallOptions,
@@ -76,11 +77,23 @@ import {
   validateDataDirectory,
 } from '../shared/data-guard.js';
 import {
+  DIRECTOR_NOTES_VAR_KEY,
   normalizePanelPatchesInput,
   PERSISTED_PANELS_VAR_KEY,
+  readDirectorNotesFromVars,
   readPersistedPanelsFromVars,
   resolveCommitPanelsAndPersistedState,
+  resolveDirectorNotesUpdate,
 } from '../shared/panel-ledger.js';
+import {
+  applyHudPatch,
+  hudRecordsEqual,
+  interpolatePanelsWithHud,
+  LIVE_HUD_VAR_KEY,
+  normalizeHudPatchInput,
+  readLiveHudFromVars,
+} from '../shared/hud-state.js';
+import { recordRecentTurnCommit } from '../shared/turn-commit-marker.js';
 import {
   resolveAllowedImageDomains,
   resolveEffectiveCustomCss,
@@ -544,10 +557,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             additionalProperties: { type: 'string' },
             description: 'Optional open key-value header badges (e.g. location, mood, affection, time).',
           },
+          hud: {
+            type: 'object',
+            additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+            description:
+              'Persistent incremental live state values referenced inside persisted panels via `{{hud.<key>}}` or `{{hud.<key>|fallback}}` (e.g. { "HP": "22/34", "现金": "12,760 贝币", "战场态势": null }). Omitted keys carry forward automatically; pass null or "" to delete.',
+          },
           panels: {
             type: 'array',
             description:
-              'Optional structured/collapsible blocks rendered below prose (status panel, summary card, inner thoughts, etc.). For long-lived character/relationship ledgers, submit the full panel ONCE with a stable `key` and `persist: true`; on subsequent turns omit unchanged persisted panels (auto-carried forward) or update only changed entries via `panelPatches`.',
+              'Optional structured/collapsible blocks rendered below prose (Markdown or HTML status cards). For long-lived character/relationship ledgers or HTML status bars, submit ONCE with a stable `key` and `persist: true` (using `{{hud.<key>|default}}` placeholders for volatile numbers); on subsequent turns omit unchanged persisted panels, update volatile numbers via `hud`, and update structural lines via `panelPatches`.',
             items: {
               type: 'object',
               required: ['title', 'content'],
@@ -560,7 +579,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                 persist: {
                   type: 'boolean',
                   description:
-                    'Set true (with a stable `key`) to persist this panel across subsequent turns on this branch and enable incremental `panelPatches`.',
+                    'Set true (with a stable `key`) to persist this panel template across subsequent turns on this branch.',
                 },
               },
             },
@@ -568,46 +587,54 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           panelPatches: {
             type: 'array',
             description:
-              'Incremental delta updates for persisted panels (avoids rewriting unchanged character stats / NPCs every turn). Unmentioned sections and items stay intact and auto-carry forward.',
+              'Incremental exact-substring updates for persisted panels (same mental model as native `edit_file`; works on both Markdown and HTML panels and never fuzzy-deletes sections).',
             items: {
               type: 'object',
               required: ['key'],
               properties: {
                 key: { type: 'string', description: 'Target persisted panel key (e.g. "character_ledger").' },
-                title: { type: 'string', description: 'Optional updated panel title (or initial title if creating new).' },
+                title: { type: 'string', description: 'Optional updated panel title.' },
                 collapsible: { type: 'boolean' },
                 defaultCollapsed: { type: 'boolean' },
                 remove: { type: 'boolean', description: 'Set true to remove and stop persisting this panel.' },
                 content: { type: 'string', description: 'Optional full-content replacement shorthand.' },
-                upsertSections: {
-                  type: 'object',
-                  additionalProperties: { type: ['string', 'null'] },
-                  description: 'Replace or add entire `### <Heading>` sections (null deletes the section).',
-                },
-                removeSections: {
+                edits: {
                   type: 'array',
-                  items: { type: 'string' },
-                  description: 'Delete entire `### <Heading>` sections by heading name.',
-                },
-                upsertItems: {
-                  type: 'object',
-                  additionalProperties: {
-                    type: 'object',
-                    additionalProperties: { type: ['string', 'null'] },
-                  },
                   description:
-                    'Update or append `- **Label**：value` items inside named `### <Heading>` sections: { "人物关系网": { "角色名": "新数值与近况" } } (null deletes the item).',
+                    'Sequential `{ target, replacement }` exact substring replacements (pass `target: ""` to append a new line at the end; pass `replacement: ""` to delete matched lines).',
+                  items: {
+                    type: 'object',
+                    required: ['target', 'replacement'],
+                    properties: {
+                      target: {
+                        type: 'string',
+                        description: 'Exact substring in the persisted panel template to replace (or "" to append).',
+                      },
+                      replacement: {
+                        type: 'string',
+                        description: 'Replacement string (or "" to delete `target`).',
+                      },
+                    },
+                  },
                 },
-                upsertRootItems: {
-                  type: 'object',
-                  additionalProperties: { type: ['string', 'null'] },
-                  description: 'Update or append top-level `- **Label**：value` items for flat panels without `###` headings.',
-                },
-                appendToSections: {
-                  type: 'object',
-                  additionalProperties: { type: 'string' },
-                  description: 'Append extra lines to named `### <Heading>` sections without overwriting existing lines.',
-                },
+              },
+            },
+          },
+          directorNotes: {
+            type: ['string', 'null'],
+            description:
+              'Optional private backstage director notes (never shown in player UI; preserved across Fork/Revert and rehydrated after `/compact`). Use sparingly (3-5 concise lines) for unrevealed foreshadowing, hidden NPC agendas, or pacing plans; omit when unchanged, pass null or "" to clear.',
+          },
+          directorNoteEdits: {
+            type: 'array',
+            description:
+              'Optional incremental `{ target, replacement }` edits applied to existing `directorNotes` (pass `target: ""` to append a new note).',
+            items: {
+              type: 'object',
+              required: ['target', 'replacement'],
+              properties: {
+                target: { type: 'string' },
+                replacement: { type: 'string' },
               },
             },
           },
@@ -714,7 +741,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           maxChars: {
             type: 'number',
-            description: `Output character budget (default and max ${MAX_SAFE_MCP_RECALL_CHARS}).`,
+            description: `Output character budget (default ${MAX_SAFE_MCP_RECALL_CHARS}, max ${MAX_MCP_TOOL_CHARS}).`,
           },
           campaignId: {
             type: 'string',
@@ -766,7 +793,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           maxChars: {
             type: 'number',
-            description: `Strict output character budget (default & hard cap ${MAX_SAFE_MCP_RECALL_CHARS}).`,
+            description: `Output character budget (default ${MAX_SAFE_MCP_RECALL_CHARS}, max ${MAX_MCP_TOOL_CHARS}).`,
           },
           campaignId: {
             type: 'string',
@@ -791,7 +818,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           action: {
             type: 'string',
-            description: 'Action name defined by the extension (e.g. "roll", "history", "clear_history").',
+            description:
+              'Action name defined by the extension (e.g. "roll", "draw", "history", "clear_history", or "help" to inspect action schemas).',
           },
           args: {
             type: 'object',
@@ -1306,22 +1334,20 @@ async function handleTool(req: CallToolRequest) {
           }
         }
 
-        // Resolve persisted panels + incremental `panelPatches` BEFORE post-commit processor
+        // Resolve persisted panels + incremental `panelPatches` + `hud` + `directorNotes` BEFORE post-commit processor
         // so inline turn-bar UI, Reader, branch vars.json, Revert rollback, and `/compact` rehydration
         // all share the exact merged snapshot (and deferred Stop backfill never double-applies patches).
         const hasExplicitPanelOps = panels.length > 0 || panelPatches.length > 0;
         let basePersistedVars = reconciledCommit.vars;
+        let preAmendBaselineVars: Record<string, unknown> = reconciledCommit.vars;
         let patchAncestryTurns = allAncestry;
         if (amendTarget) {
           const targetIdx = allAncestry.findIndex((t) => t.id === amendTarget.id);
           const preAmendTurn = targetIdx > 0 ? allAncestry[targetIdx - 1] : undefined;
+          preAmendBaselineVars = preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {};
           if (hasExplicitPanelOps) {
-            // Re-apply new panels/patches cleanly against pre-amend baseline so appendToSections never duplicates
-            const preBase = readPersistedPanelsFromVars(
-              preAmendTurn?.varsSnapshot ?? branch.initialVars ?? {},
-            );
+            const preBase = readPersistedPanelsFromVars(preAmendBaselineVars);
             const targetBase = readPersistedPanelsFromVars(amendTarget.varsSnapshot);
-            // If a patch updates a panel that was first created on amendTarget itself, keep that key reachable
             const mergedBaseMap = new Map(preBase.map((r) => [r.key, r]));
             for (const p of panelPatches) {
               if (!mergedBaseMap.has(p.key)) {
@@ -1350,10 +1376,76 @@ async function handleTool(req: CallToolRequest) {
         if (resolvedPanels.persistedChanged || (amendTarget && hasExplicitPanelOps)) {
           store.mergeCampaignVars(
             camp.id,
-            { [PERSISTED_PANELS_VAR_KEY]: resolvedPanels.nextPersisted },
+            {
+              [PERSISTED_PANELS_VAR_KEY]:
+                resolvedPanels.nextPersisted.length > 0 ? resolvedPanels.nextPersisted : null,
+            },
             branch.id,
           );
         }
+
+        // Persistent incremental live HUD (`vars._liveHud`) — amend-safe against pre-amend baseline
+        const parsedHud = normalizeHudPatchInput(args.hud);
+        const baseHud = amendTarget
+          ? parsedHud.hasInput
+            ? readLiveHudFromVars(preAmendBaselineVars)
+            : amendTarget.varsSnapshot
+              ? readLiveHudFromVars(amendTarget.varsSnapshot)
+              : { ...(amendTarget.hud || {}) }
+          : readLiveHudFromVars(reconciledCommit.vars);
+        const hudResolved = parsedHud.hasInput
+          ? applyHudPatch(baseHud, parsedHud.patch)
+          : { nextHud: baseHud, changed: false, updatedKeys: [], deletedKeys: [] };
+        const shouldPersistHudVar =
+          hudResolved.changed ||
+          (Boolean(amendTarget) &&
+            !hudRecordsEqual(readLiveHudFromVars(reconciledCommit.vars), hudResolved.nextHud));
+        if (shouldPersistHudVar) {
+          store.mergeCampaignVars(
+            camp.id,
+            {
+              [LIVE_HUD_VAR_KEY]:
+                Object.keys(hudResolved.nextHud).length > 0 ? hudResolved.nextHud : null,
+            },
+            branch.id,
+          );
+        }
+
+        // Private director backstage notes (`vars._directorNotes`) — amend-safe against pre-amend baseline
+        const hasNotesInput =
+          args.directorNotes === null ||
+          typeof args.directorNotes === 'string' ||
+          (Array.isArray(args.directorNoteEdits) && args.directorNoteEdits.length > 0);
+        const baseDirectorNotes = amendTarget
+          ? hasNotesInput
+            ? readDirectorNotesFromVars(preAmendBaselineVars)
+            : readDirectorNotesFromVars(amendTarget.varsSnapshot ?? reconciledCommit.vars)
+          : readDirectorNotesFromVars(reconciledCommit.vars);
+        const notesResolved = resolveDirectorNotesUpdate({
+          baseNotes: baseDirectorNotes,
+          rawDirectorNotes: args.directorNotes,
+          rawDirectorNoteEdits: args.directorNoteEdits,
+        });
+        const shouldPersistNotesVar =
+          notesResolved.changed ||
+          (Boolean(amendTarget) &&
+            notesResolved.nextNotes !== readDirectorNotesFromVars(reconciledCommit.vars));
+        if (shouldPersistNotesVar) {
+          store.mergeCampaignVars(
+            camp.id,
+            {
+              [DIRECTOR_NOTES_VAR_KEY]: notesResolved.nextNotes ? notesResolved.nextNotes : null,
+            },
+            branch.id,
+          );
+        }
+
+        // When `rawGame` is present, `runPostCommitProcessor` runs right below and interpolates `{{hud.*}}`
+        // AFTER `afterCommitTurn` (so companion processors modifying `hud` still reflect in panels).
+        // When `rawGame` is empty (deferred to Stop hook backfill), interpolate immediately for the TurnBar card.
+        const panelsForDraft = rawGame
+          ? resolvedPanels.mergedPanels
+          : interpolatePanelsWithHud(resolvedPanels.mergedPanels, hudResolved.nextHud);
 
         const baseDraft = {
           mode,
@@ -1366,7 +1458,8 @@ async function handleTool(req: CallToolRequest) {
             preset?.commentLabel ||
             undefined,
           tags,
-          panels: resolvedPanels.mergedPanels,
+          ...(Object.keys(hudResolved.nextHud).length > 0 ? { hud: hudResolved.nextHud } : {}),
+          panels: panelsForDraft,
           status,
         };
 
@@ -1411,6 +1504,9 @@ async function handleTool(req: CallToolRequest) {
             ...(processed.draft.commentLabel ? { commentLabel: processed.draft.commentLabel } : {}),
             ...(processed.draft.status ? { status: processed.draft.status } : {}),
             ...(Object.keys(processed.draft.tags).length > 0 ? { tags: processed.draft.tags } : {}),
+            ...(processed.draft.hud && Object.keys(processed.draft.hud).length > 0
+              ? { hud: processed.draft.hud }
+              : {}),
             ...(processed.draft.panels.length > 0 ? { panels: processed.draft.panels } : {}),
             ...(parsedCgCue ? { cgCue: parsedCgCue } : {}),
             branchId: branch.id,
@@ -1528,6 +1624,14 @@ async function handleTool(req: CallToolRequest) {
         if (effConvId) {
           if (!codex) {
             recordPendingCommit(effConvId, turn.id);
+            recordRecentTurnCommit(store.dataDir, {
+              conversationId: effConvId,
+              campaignId: camp.id,
+              branchId: branch.id,
+              turnId: turn.id,
+              floor: turn.floor,
+              arcNumber: branch.arcNumber,
+            });
             store.markConversationTurnFinished(effConvId);
           }
           store.upsertCampaignSession(camp.id, {
@@ -1544,12 +1648,37 @@ async function handleTool(req: CallToolRequest) {
         }
         invalidateDataWarningsCache();
 
+        const unmatchedSummaryParts: string[] = [];
+        if (resolvedPanels.unmatchedEdits.length > 0) {
+          unmatchedSummaryParts.push(
+            ...resolvedPanels.unmatchedEdits
+              .slice(0, 3)
+              .map((u) => `panel(${u.key}): "${u.target.replace(/\s+/g, ' ').slice(0, 36)}"`),
+          );
+        }
+        if (notesResolved.unmatchedTargets.length > 0) {
+          unmatchedSummaryParts.push(
+            ...notesResolved.unmatchedTargets
+              .slice(0, 2)
+              .map((t) => `directorNotes: "${t.replace(/\s+/g, ' ').slice(0, 36)}"`),
+          );
+        }
+        const unmatchedHint =
+          unmatchedSummaryParts.length > 0
+            ? `\n⚠️ 部分增量替换未匹配到原文（原内容已安全保留）：${unmatchedSummaryParts.join('；')}`
+            : '';
+
         if (codex) {
           // Codex feeds structuredContent back into the model. Do not echo the
           // story, variable snapshot or presentation data after every commit.
           bumpStateMutationNonce();
           return {
-            content: [{ type: 'text', text: `第 #${turn.floor} 楼已${amendTarget ? '修订' : '归档'} [id:${turn.id}]。本轮结束。` }],
+            content: [
+              {
+                type: 'text',
+                text: `第 #${turn.floor} 楼已${amendTarget ? '修订' : '归档'} [id:${turn.id}]。本轮结束。${unmatchedHint}`,
+              },
+            ],
           };
         }
 
@@ -1588,7 +1717,7 @@ async function handleTool(req: CallToolRequest) {
             ? `已局部修订 v${revisionNumber}`
             : `已修订 v${revisionNumber}`
           : '已归档';
-        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}；请仅输出单个 \`✦\` 结束本轮，不要再输出任何正文、总结或道歉） [id:${turn.id}]`;
+        const commitText = `✦ 第 #${turn.floor} 楼${actionVerb}（第 ${turn.arc} 段${branchTag}${badge ? ` · ${badge}` : ''}） [id:${turn.id}]${unmatchedHint}`;
 
         const turnForBar = initialAutoCgAsset
           ? { ...turn, cgAssets: [...(turn.cgAssets || []), initialAutoCgAsset] }
@@ -1654,11 +1783,9 @@ async function handleTool(req: CallToolRequest) {
           rawOffset !== undefined ? Math.max(0, Math.floor(rawOffset)) : 0;
         const summaryOnly = args.summaryOnly === true;
         const rawMaxChars = toFiniteNumber(args.maxChars);
-        // Hard-cap output to <= MAX_SAFE_MCP_RECALL_CHARS (3400) so Antigravity never truncates
-        // the MCP response into an unreadable file:// path for `rp-director` (`tools: []`).
         const maxChars =
           rawMaxChars !== undefined
-            ? Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(rawMaxChars)))
+            ? Math.max(240, Math.min(MAX_MCP_TOOL_CHARS, Math.floor(rawMaxChars)))
             : MAX_SAFE_MCP_RECALL_CHARS;
 
         // Synthesize transcript `/ooc` exchanges when searching OOC (`mode === 'chat'`) or keyword queries
@@ -1758,9 +1885,53 @@ async function handleTool(req: CallToolRequest) {
           summaryOnly: args.summaryOnly === true,
           maxChars:
             rawMaxChars !== undefined
-              ? Math.max(240, Math.min(MAX_SAFE_MCP_RECALL_CHARS, Math.floor(rawMaxChars)))
+              ? Math.max(240, Math.min(MAX_MCP_TOOL_CHARS, Math.floor(rawMaxChars)))
               : MAX_SAFE_MCP_RECALL_CHARS,
         });
+        // Dedup full-entry `rp_search_lore` reads with `PreInvocation` so already-read entries
+        // are not redundantly re-injected on subsequent turns.
+        if (
+          !codex &&
+          !editorHost &&
+          args.summaryOnly !== true &&
+          mode !== 'toc' &&
+          res.matchedEntries &&
+          res.matchedEntries.length > 0
+        ) {
+          const effConvId =
+            routingTicket?.conversationId ||
+            (typeof args.conversationId === 'string' ? args.conversationId.trim() : '');
+          if (effConvId) {
+            const convState = store.getConversationHookState(effConvId);
+            if (convState && convState.campaignId === camp.id) {
+              const turnNum = convState.turnCounter || 1;
+              convState.injectedLoreUids = { ...(convState.injectedLoreUids || {}) };
+              const qLog = Array.isArray(convState.queriedLoreLog)
+                ? [...convState.queriedLoreLog]
+                : [];
+              let mutated = false;
+              for (const m of res.matchedEntries) {
+                if (convState.injectedLoreUids[m.key] === undefined) {
+                  convState.injectedLoreUids[m.key] = turnNum;
+                  mutated = true;
+                }
+                if (!qLog.some((x) => x.key === m.key)) {
+                  qLog.push({
+                    key: m.key,
+                    comment: m.comment,
+                    source: m.source,
+                    turnNum,
+                  });
+                  mutated = true;
+                }
+              }
+              if (mutated) {
+                convState.queriedLoreLog = qLog;
+                store.saveConversationHookState(effConvId, convState);
+              }
+            }
+          }
+        }
         return { content: [{ type: 'text', text: res.formattedText }] };
       }
 

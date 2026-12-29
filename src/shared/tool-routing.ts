@@ -12,6 +12,7 @@ export const AGY_TAVERN_ROUTED_TOOLS = new Set([
   'rp_inspect_campaign_index',
   'rp_read_reference',
   'rp_validate_data',
+  'rp_cg_studio',
 ]);
 
 export interface ToolRoutingTicket {
@@ -207,12 +208,13 @@ export function claimToolRoutingTicket(
 
     if (name.startsWith(exactPrefix)) {
       exactCandidates.push({ fp, ticket });
-    } else if (name.startsWith(toolPrefix) && ageMs <= 5_000) {
+    } else if (name.startsWith(toolPrefix) && ageMs <= 3_000) {
       toolCandidates.push({ fp, ticket });
     }
   }
 
   // Prefer exact `(toolName, argsHash)` FIFO match
+  exactCandidates.sort((a, b) => a.ticket.createdAtMs - b.ticket.createdAtMs);
   for (const cand of exactCandidates) {
     try {
       fs.unlinkSync(cand.fp);
@@ -222,13 +224,29 @@ export function claimToolRoutingTicket(
     }
   }
 
-  // Unambiguous single-ticket fallback if host coerced default args slightly (< 5s old)
+  // Unambiguous single-ticket fallback if host coerced default args slightly (< 3s old),
+  // strictly refusing any ticket contradicted by explicit routing args from another conversation.
   if (toolCandidates.length === 1) {
-    try {
-      fs.unlinkSync(toolCandidates[0].fp);
-      return toolCandidates[0].ticket;
-    } catch {
-      // already claimed
+    const cand = toolCandidates[0];
+    const reqConvId = typeof args?.conversationId === 'string' ? args.conversationId.trim() : '';
+    const reqCampId = typeof args?.campaignId === 'string' ? args.campaignId.trim() : '';
+    const reqBranchId = typeof args?.branchId === 'string' ? args.branchId.trim() : '';
+    const conflictsConv = Boolean(
+      reqConvId && cand.ticket.conversationId && reqConvId !== cand.ticket.conversationId,
+    );
+    const conflictsCamp = Boolean(
+      reqCampId && cand.ticket.campaignId && reqCampId !== cand.ticket.campaignId,
+    );
+    const conflictsBranch = Boolean(
+      reqBranchId && cand.ticket.branchId && reqBranchId !== cand.ticket.branchId,
+    );
+    if (!conflictsConv && !conflictsCamp && !conflictsBranch) {
+      try {
+        fs.unlinkSync(cand.fp);
+        return cand.ticket;
+      } catch {
+        // already claimed
+      }
     }
   }
 

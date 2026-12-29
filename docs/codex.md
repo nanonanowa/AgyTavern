@@ -46,7 +46,7 @@ node scripts/codex-config.mjs editor /path/to/workspace
    - `/ooc on`（或 `开启`/`锁定`）：切入持久 OOC；`/ooc off`（或 `关闭`/`退出`）或 `/theater`：切回剧场；`/theater <行动>`：一步切回剧场并执行该行动；单独发 `/ooc` 查看当前模式与帮助。
    - OOC 回复的字节范围记录在运行态索引中，供工坊 `rp_recall_floors(mode: "chat")` / `/extract-taste` 回溯。
 4. **流式正文、修订与持久面板**：
-   - 剧场正文直接输出到主聊天，模型随后在同一轮调用 `rp_commit_turn` 提交元数据（选项、摘要、标签、面板与 `panelPatches`），正文由服务端从本轮输出中自动采集。
+   - 剧场正文直接输出到主聊天，模型随后在同一轮调用 `rp_commit_turn` 提交元数据（选项、摘要、标签、`hud`、面板与 `panelPatches` `edits`、可选私密 `directorNotes`），正文由服务端从本轮输出中自动采集。
    - 支持整楼重写（`amend: true`）与局部续改（`amend: true, amendAfterAnchor: "..."`），保留原楼号、原行动与历史版本；锚点未命中时同轮重试无需重输正文。
 5. **扩展、掷骰与断点续传**：
    - 启用 `dice` 扩展后支持 `/r`、`/roll` 本地掷骰或带行动掷骰，以及模型调用 `rp_ext_call`。
